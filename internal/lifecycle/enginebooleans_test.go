@@ -397,6 +397,15 @@ func dumpJSON(digest, rows string) string {
 
 // TestTheLoaderRefusesWhatTheGeneratorWouldNotHaveWritten: static data is
 // strict, and a build without the pinned image's dump does not start.
+// dumpInvJSON is a dump with optional booleans enable-x and enable-v, a store_true disable-y, and the given
+// inverseNames rows.
+func dumpInvJSON(digest, inverses string) string {
+	flags := `{"name": "disable-y", "kind": "store_true", "default": false}, {"name": "enable-v", "kind": "BooleanOptionalAction", "default": null}, {"name": "enable-x", "kind": "BooleanOptionalAction", "default": false}`
+	j := dumpJSON(digest, flags)
+	i := strings.LastIndex(j, "}")
+	return j[:i] + `, "inverseNames": [` + inverses + `]}`
+}
+
 func TestTheLoaderRefusesWhatTheGeneratorWouldNotHaveWritten(t *testing.T) {
 	dig := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
 	ok := `{"name": "a-flag", "kind": "store_true", "default": false}`
@@ -417,6 +426,12 @@ func TestTheLoaderRefusesWhatTheGeneratorWouldNotHaveWritten(t *testing.T) {
 		{"two files for one digest", fstest.MapFS{"a.json": {Data: []byte(dumpJSON(dig("1"), ok))}, "b.json": {Data: []byte(dumpJSON(dig("1"), ok))}}, "also the digest"},
 		{"another format", fstest.MapFS{"a.json": {Data: []byte(strings.Replace(dumpJSON(dig("1"), ok), "booleans/1", "booleans/2", 1))}}, "format"},
 		{"no files", fstest.MapFS{"a.txt": {Data: []byte("x")}}, "no *.json"},
+		{"an inverse name that is also a flag", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "enable-x", "of": "enable-x"}`))}}, "also a flag"},
+		{"an inverse of a store_true flag", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "enable-y", "of": "disable-y"}`))}}, "no optional boolean"},
+		{"an inverse of no flag", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "disable-z", "of": "enable-z"}`))}}, "no optional boolean"},
+		{"an inverse that does not swap the prefix", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "disable-w", "of": "enable-x"}`))}}, "prefix swapped"},
+		{"unsorted inverse names", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "disable-x", "of": "enable-x"}, {"name": "disable-v", "of": "enable-v"}`))}}, "sorted"},
+		{"an empty inverseNames", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), ``))}}, "present but empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := loadBooleanDumps(tc.fsys)
@@ -552,9 +567,30 @@ func TestTheV0350DumpIsSelectedByItsDigest(t *testing.T) {
 			t.Errorf("0.35.0: %s has kind %q, want store_true", name, d.kinds[name])
 		}
 	}
-	for _, name := range []string{"disable-auto-tool-choice", "disable-prefix-caching", "enable-custom-all-reduce"} {
-		if k, ok := d.kinds[name]; ok {
-			t.Errorf("0.35.0: the inverse name %s is recorded with kind %q; only given names are", name, k)
+	// The inverse names are not flags of the file, and each is recorded apart with the flag it negates
+	// (HBEP-3, the refused spellings, amended 2026-12-16, #817), typed here by the class's rule
+	// (argparse_utils.py:127-140): --enable-x gains --disable-x, and --disable-x gains --enable-x.
+	for inverse, of := range map[string]string{"disable-auto-tool-choice": "enable-auto-tool-choice", "disable-prefix-caching": "enable-prefix-caching",
+		"disable-chunked-prefill": "enable-chunked-prefill", "enable-custom-all-reduce": "disable-custom-all-reduce"} {
+		if k, ok := d.kinds[inverse]; ok {
+			t.Errorf("0.35.0: the inverse name %s is a flag row with kind %q; only given names are", inverse, k)
+		}
+		if got := d.inverses[inverse]; got != of {
+			t.Errorf("0.35.0: inverse name %s negates %q in the file, want %q", inverse, got, of)
+		}
+	}
+	// A store_true flag has no inverse, and neither has an optional boolean without an enable-/disable- prefix.
+	for _, name := range []string{"enable-log-stats", "untrust-remote-code"} {
+		if of, ok := d.inverses[name]; ok {
+			t.Errorf("0.35.0: %s is recorded as the inverse of %s", name, of)
+		}
+	}
+	if len(d.inverses) != len(d.InverseNames) || len(d.inverses) == 0 {
+		t.Errorf("0.35.0: %d inverse names loaded from %d rows", len(d.inverses), len(d.InverseNames))
+	}
+	for _, v := range []string{"0.32.0", "0.26.0", "0.15.0"} {
+		if f := engineBooleanDumps.byDigest[shippedDumpDigests[v]]; f == nil || len(f.InverseNames) != 0 {
+			t.Errorf("vLLM %s: inverse names recorded, but its parser has no EnableDisableAction", v)
 		}
 	}
 	got := boolArgs(t, boolMD(testV0350Digest, specFlag("enable-auto-tool-choice", "true"), specFlag("enable-chunked-prefill", "false"),

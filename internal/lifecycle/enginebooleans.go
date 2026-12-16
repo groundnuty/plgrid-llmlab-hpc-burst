@@ -57,6 +57,17 @@ type booleanRow struct {
 	Default *bool       `json:"default"`
 }
 
+// inverseRow is one inverse name of an optional boolean: from vLLM v0.35.0 the
+// parser's EnableDisableAction lets --disable-<x> negate --enable-<x> and the
+// reverse (vllm/utils/argparse_utils.py:120-141). Name is the inverse spelling
+// and Of the recorded flag it negates. HBEP-3 refuses an inverse name as an
+// alias (the refused spellings, amended 2026-12-16, #817); a name the dump lists
+// as a flag in its own right is not one, and the generator leaves it out.
+type inverseRow struct {
+	Name string `json:"name"`
+	Of   string `json:"of"`
+}
+
 // booleanDump is one engine image's parser dump.
 type booleanDump struct {
 	Format       string `json:"format"`
@@ -74,8 +85,13 @@ type booleanDump struct {
 	Python         string       `json:"python"`
 	Generator      string       `json:"generator"`
 	Flags          []booleanRow `json:"flags"`
+	// InverseNames are the image's inverse names, sorted, each with the flag
+	// it negates; absent for an image whose parser has none (v0.32.0 and older).
+	InverseNames []inverseRow `json:"inverseNames"`
 
 	kinds map[string]booleanKind
+	// inverses maps each inverse name to the flag it negates.
+	inverses map[string]string
 	// sum is the SHA-256 of the file's bytes, in lowercase hex.
 	sum string
 }
@@ -108,7 +124,7 @@ var expectedBooleanDumps = map[string]string{
 	pinnedEngineImageDigest: "b28cfc0bf7377849edceaf8b11f600c57af7318853d9113e2d712a6d9f67dda1", // vLLM 0.32.0
 	"sha256:ffb2d59b1c059a5bd8d781320c9f5189de8293693b7d95da54befddaa54abf52": "a8156f8cdab52cc75434673475be1fd5ba7b2a9181e197d011ebc15016917ab2", // vLLM 0.26.0
 	"sha256:7764931211e5b408a10d6e289ab9eca8d6ecd105e9239cb2d528c2c4d0ad67b0": "bcdb680f8bc7e8b1471df7519cf69b656d35aa241c971406abd83857bd088f1d", // vLLM 0.15.0
-	"sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56": "51c791e15758e185959b1e91aefa13b0dcac48e3c3e4c4ea8051afd63a85c000", // vLLM 0.35.0
+	"sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56": "58cfe5939cf5974aa53c76fcf04071cd7da9646e8d09b9b6864a0b8c9531c9b9", // vLLM 0.35.0
 }
 
 // mustLoadBooleanDumps loads the dumps under dir and panics on any problem or
@@ -238,7 +254,41 @@ func (f *booleanDump) validate() error {
 		}
 		f.kinds[r.Name] = r.Kind
 	}
+	if f.InverseNames != nil && len(f.InverseNames) == 0 {
+		return fmt.Errorf("inverseNames is present but empty")
+	}
+	f.inverses = make(map[string]string, len(f.InverseNames))
+	for i, v := range f.InverseNames {
+		if !dumpNameRE.MatchString(v.Name) {
+			return fmt.Errorf("inverse name %q is not a dashed lower-case name", v.Name)
+		}
+		if i > 0 && f.InverseNames[i-1].Name >= v.Name {
+			return fmt.Errorf("inverse name %q is not after %q: names must be sorted and unique", v.Name, f.InverseNames[i-1].Name)
+		}
+		if _, ok := f.kinds[v.Name]; ok {
+			return fmt.Errorf("inverse name %q is also a flag of the file", v.Name)
+		}
+		if f.kinds[v.Of] != kindOptionalBoolean {
+			return fmt.Errorf("inverse name %q negates %q, which is no optional boolean of the file", v.Name, v.Of)
+		}
+		if swapEnableDisable(v.Of) != v.Name {
+			return fmt.Errorf("inverse name %q is not %q with its enable-/disable- prefix swapped", v.Name, v.Of)
+		}
+		f.inverses[v.Name] = v.Of
+	}
 	return nil
+}
+
+// swapEnableDisable is name with its enable-/disable- prefix swapped, the
+// inverse vLLM's EnableDisableAction makes of it, or "" when it has neither.
+func swapEnableDisable(name string) string {
+	if rest, ok := strings.CutPrefix(name, "enable-"); ok {
+		return "disable-" + rest
+	}
+	if rest, ok := strings.CutPrefix(name, "disable-"); ok {
+		return "enable-" + rest
+	}
+	return ""
 }
 
 // booleanRules are the boolean rules in force for one engine image.
