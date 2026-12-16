@@ -87,6 +87,8 @@ func TestWorkerExecLeavesHomeUntouched(t *testing.T) {
 		"TRITON_CACHE_DIR=/hpcburst/cache/triton",
 		"FLASHINFER_WORKSPACE_BASE=/hpcburst/cache/flashinfer",
 		"CUDA_CACHE_PATH=/hpcburst/cache/cuda",
+		"VLLM_NO_USAGE_STATS=1",
+		"DO_NOT_TRACK=1",
 	} {
 		if !slices.Contains(ex.Env, want) {
 			t.Errorf("the engine's environment lacks %s: %q", want, ex.Env)

@@ -82,6 +82,8 @@ func TestWorkerExecEnvironmentIsTheLaunchs(t *testing.T) {
 		"APPTAINERENV_TRITON_CACHE_DIR=/hpcburst/cache/triton",
 		"APPTAINERENV_FLASHINFER_WORKSPACE_BASE=/hpcburst/cache/flashinfer",
 		"APPTAINERENV_CUDA_CACHE_PATH=/hpcburst/cache/cuda",
+		"APPTAINERENV_VLLM_NO_USAGE_STATS=1",
+		"APPTAINERENV_DO_NOT_TRACK=1",
 		"APPTAINERENV_VLLM_API_KEY=" + testKey}
 	if !reflect.DeepEqual(env, want) {
 		t.Fatalf("env:\n got %q\nwant %q", env, want)
@@ -110,6 +112,67 @@ func TestWorkerExecLaunchCacheVariableWins(t *testing.T) {
 	if !slices.Contains(env, "APPTAINERENV_TRITON_CACHE_DIR=/hpcburst/cache/triton") {
 		t.Errorf("the other cache variables are no longer set: %q", env)
 	}
+}
+
+// Every engine runs with vLLM's usage statistics off, set by the agent outside
+// the serving spec (the science agent's ruling, 16 Dec 2026, issue #735): for
+// one worker, for each worker of several (each with its own device slice), and
+// with any launch variables. A launch that sets one of the two itself keeps its
+// own value, as for the cache variables, since the launch's variables are the
+// spec's. The values are typed here from the ruling, not read from the code.
+func TestEveryEngineRunsWithUsageStatsOff(t *testing.T) {
+	want := []string{"APPTAINERENV_VLLM_NO_USAGE_STATS=1", "APPTAINERENV_DO_NOT_TRACK=1"}
+	withVar := testLaunch()
+	withVar.Env = append(withVar.Env, agentapi.EnvVar{Name: "EXAMPLE_VAR", Value: "1"})
+	for _, tc := range []struct {
+		name string
+		w    WorkerExec
+	}{
+		{"one worker", WorkerExec{Launch: testLaunch(), Key: testKey}},
+		{"one of several workers", WorkerExec{Launch: testLaunch(), Key: testKey, Devices: []string{"1"}, BaseEnv: []string{"CUDA_VISIBLE_DEVICES=0,1"}}},
+		{"a launch with variables of its own", WorkerExec{Launch: withVar, Key: testKey}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, err := tc.w.Env()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, kv := range want {
+				if n := countOf(env, kv); n != 1 {
+					t.Errorf("%s appears %d times in the engine's environment, want once: %q", kv, n, env)
+				}
+			}
+		})
+	}
+	own := testLaunch()
+	own.Env = append(own.Env, agentapi.EnvVar{Name: "DO_NOT_TRACK", Value: "0"})
+	env, err := (WorkerExec{Launch: own, Key: testKey}).Env()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "APPTAINERENV_DO_NOT_TRACK=") {
+			got = append(got, kv)
+		}
+	}
+	if w := []string{"APPTAINERENV_DO_NOT_TRACK=0"}; !reflect.DeepEqual(got, w) {
+		t.Errorf("DO_NOT_TRACK carried as %q, want only the launch's %q", got, w)
+	}
+	if countOf(env, "APPTAINERENV_VLLM_NO_USAGE_STATS=1") != 1 {
+		t.Errorf("the other telemetry variable is no longer set: %q", env)
+	}
+}
+
+// countOf counts kv in env.
+func countOf(env []string, kv string) int {
+	n := 0
+	for _, e := range env {
+		if e == kv {
+			n++
+		}
+	}
+	return n
 }
 
 func TestWorkerExecRefusesKeyVariableInLaunchEnv(t *testing.T) {

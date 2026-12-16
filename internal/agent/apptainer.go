@@ -87,10 +87,26 @@ var engineCacheVars = []struct{ name, sub string }{
 	{"CUDA_CACHE_PATH", "cuda"},
 }
 
+// engineTelemetryVars turn vLLM's usage statistics off in every engine (the
+// science agent's ruling, 16 Dec 2026, issue #735). vLLM reports usage unless
+// VLLM_NO_USAGE_STATS or DO_NOT_TRACK is set (vllm/usage/usage_lib.py,
+// is_usage_stats_enabled, lines 50-68 in v0.32.0 and v0.35.0; DO_NOT_TRACK is
+// read through VLLM_DO_NOT_TRACK, vllm/envs.py line 859 in v0.35.0), and its
+// report also tries to write under the container's read-only home, which the
+// engine's log then shows as a traceback. Like engineCacheVars they are set by
+// the agent, outside the serving spec, so they are not deployment-ID inputs
+// (HBEP-7, What it runs); a launch that sets one keeps its own value, since the
+// launch's variables are the spec's.
+var engineTelemetryVars = []struct{ name, value string }{
+	{"VLLM_NO_USAGE_STATS", "1"},
+	{"DO_NOT_TRACK", "1"},
+}
+
 // Env returns the environment apptainer runs with: the agent's own, without
 // any variable Apptainer would carry into the container, plus
 // APPTAINERENV_<name> for each of the launch's variables, for each cache
-// variable the launch does not set (engineCacheVars) and for the key
+// variable the launch does not set (engineCacheVars), for each telemetry
+// variable the launch does not set (engineTelemetryVars) and for the key
 // variable. With --cleanenv the container sees only those (and Apptainer's
 // own defaults). It refuses a launch variable whose name could not be
 // carried, and a key variable that the launch's Env also sets.
@@ -135,6 +151,11 @@ func (w WorkerExec) Env() ([]string, error) {
 	for _, c := range engineCacheVars {
 		if !seen[c.name] {
 			env = append(env, apptainerEnvPrefixes[0]+c.name+"="+agentapi.ContainerCacheDir+"/"+c.sub)
+		}
+	}
+	for _, t := range engineTelemetryVars {
+		if !seen[t.name] {
+			env = append(env, apptainerEnvPrefixes[0]+t.name+"="+t.value)
 		}
 	}
 	if w.Launch.KeyEnv != "" {
