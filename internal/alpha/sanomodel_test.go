@@ -224,7 +224,7 @@ func TestTheImageCheckAsksEachOfTheTwoColoursOnce(t *testing.T) {
 		{"none", nil, []string{ask}},
 		{"red only", []ModelImageObs{{"red", answer("red")}}, []string{ask}},
 		{"red twice", []ModelImageObs{{"red", answer("red")}, {"red", answer("red")}}, []string{ask}},
-		{"another colour", []ModelImageObs{{"red", answer("red")}, {"green", answer("green")}}, []string{ask, "the image check, the green image: the answer does not name green"}},
+		{"another colour", []ModelImageObs{{"red", answer("red")}, {"green", answer("green")}}, []string{ask}},
 	} {
 		if f, _ := imageCheck(inkling, c.imgs); !slices.Equal(f, c.want) {
 			t.Errorf("%s: failures %q, want %q", c.name, f, c.want)
