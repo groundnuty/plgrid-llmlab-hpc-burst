@@ -15,9 +15,12 @@
 # Every engine flag is in the flags list below and nowhere else, so a later move to LLMLab's flags
 # changes this list alone. They are vLLM's recipe for this model with reasoning and tool calling on
 # (tensor-parallel-size 1, the inkling reasoning parser, auto tool choice and the inkling tool-call
-# parser), and max-model-len 262144, the recipe's cap on an 80 GB H100. The recipe's speculative
-# decoding and an FP8 KV cache are left out: neither is in LLMLab-like defaults. With
-# enable-auto-tool-choice, the Instance's start-up checks include a tool call.
+# parser), and max-model-len 262144, the recipe's cap on an 80 GB H100. gpu-memory-utilization is
+# 0.92, v0.32.0's default, set here because, left unset, v0.35.0's extensible KV cache budgets
+# the whole GPU (vllm/config/cache.py, resolved_gpu_memory_utilization; the science agent's ruling
+# on #735, 16 Dec 2026). It is a capacity setting, not a deployment-ID input. The recipe's speculative decoding and an FP8 KV cache are left out: neither is in
+# LLMLab-like defaults. With enable-auto-tool-choice, the Instance's start-up checks include a
+# tool call.
 #
 # No expected-performance entry is measured for this deployment, so the gate records only. The
 # workload is the other Sano examples' shapes.
@@ -43,6 +46,8 @@ spec:
           value: "262144"
         - name: tensor-parallel-size
           value: "1"
+        - name: gpu-memory-utilization
+          value: "0.92"
         - name: enable-auto-tool-choice
           value: "true"
         - name: tool-call-parser
