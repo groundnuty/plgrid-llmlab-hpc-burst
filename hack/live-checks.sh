@@ -28,6 +28,17 @@
 # run itself takes no lock (REHEARSAL_PREBUILT=1). It needs LIVE_BIN_DIR, and lasts up to 35 minutes: the
 # test's -test.timeout of 30 minutes, then the scope's teardown. An interrupt waits for that teardown.
 #
+# alpha-sano-model-attach (issue #735; the owner's direction of 16 Dec 2026) is a local row of a different kind: the model rows' checks, the same code
+# (internal/alpha, sanomodel.go), run against a deployment that a persistent service stack already serves on Sano, read-only. It has no job of its own and
+# starts nothing: no estimate, no --yes, no cluster call, no agent build, no stack, no run lock, and no job tag, so nothing of it ever reaches the cleanup or
+# a cancel. The service is a live study deployment, and nothing may create, change, restart or delete anything of it: writes are impossible by the
+# ServiceAccount of the kubeconfig (server-side), and the test's world holds a Reader of its API and an HTTP client for its front and can do no more
+# (internal/alpha, TestAttachFilesCannotWrite checks the code, best-effort). It runs alone: naming it with another row is a
+# usage error (exit 2). Its test gets the settings below as HPCBURST_ATTACH_* variables (paths, never the key or the kubeconfig's text), the commit this
+# script ran from (HPCBURST_ATTACH_CHECK_COMMIT, with HPCBURST_ATTACH_CHECK_DIRTY=1 when a tracked file differs from it), and a record directory of its
+# own, which holds posts.md and record.json; the text to post says that it is an attach-mode run, and what it did not read. Its timeout is its own
+# (ATTACH_TIMEOUT_MIN below): five requests, each bounded, over the package's worst case.
+#
 # Exit codes: 0 all passed; 1 a test failed, skipped, left a job behind or
 # timed out; 2 usage error, an unreadable range or a table of this script
 # that loads no rows; 3 refused, NOT RUN or INVALID (a
@@ -144,6 +155,14 @@
 #                                shared file system, in a directory of its own (the profile has none: a cluster path carries a user
 #                                name). Account data, never printed or posted. The stage row stages into it and keeps it; the serve
 #                                and handover rows read it warm
+#   The attach row (alpha-sano-model-attach, issue #735) reads, and no other row does:
+#   LIVE_ATTACH_FRONT            the service front's client URL: http or https, a host and a port, no path or credentials
+#   LIVE_ATTACH_KEY_FILE         the front's client key, a file of mode 600 (never printed; the test sends it as the bearer of each request)
+#   LIVE_ATTACH_KUBECONFIG       a kubeconfig of the service stack's API, a file of mode 600, of a ServiceAccount limited to reads (get on ModelDeployments;
+#                                get and list on Instances and apps/v1 ControllerRevisions); one that runs a program for its credentials is refused
+#   LIVE_ATTACH_DEPLOYMENT       <namespace>/<name> of the ModelDeployment to check
+#   LIVE_ATTACH_IMAGE_CHECK      1 to run the image check (a deployment that takes images), 0 not to
+#   LIVE_ATTACH_SERVICE_COMMIT   the commit the service runs from: 7 to 40 lowercase hex characters, posted as given
 #   The alpha rows (issue #194; docs/alpha-runbook.md) also read, for the rows that run the stack
 #   (alpha-*, tunnel-hour-*):
 #   LIVE_DIALHOME_MODE           direct, ssh or host-dialed: how the jobs and the host reach each other (HBEP-6); the reach
@@ -246,6 +265,7 @@ alpha-sano-stage|cluster|internal/providerctl/conformance|^TestSanoStage$|HPCBUR
 alpha-sano-serve|cluster|internal/alpha|^TestAlphaSanoServe$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-qwen25-7b-instruct.yaml|host|ready
 alpha-sano-model-nanbeige|cluster|internal/alpha|^TestAlphaSanoModelNanbeige$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-nanbeige43-3b.yaml|host|ready
 alpha-sano-model-inkling|cluster|internal/alpha|^TestAlphaSanoModelInkling$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-inkling-2-mini.yaml|host|ready
+alpha-sano-model-attach|local|internal/alpha|^TestAlphaSanoModelAttach$|HPCBURST_ATTACH_ROW|-|host|ready
 alpha-sano-handover|cluster|internal/alpha|^TestAlphaSanoHandover$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-qwen25-7b-instruct.yaml|host|ready
 beta-sano-llmlab-baseline|cluster|internal/alpha|^TestBetaSanoLLMLabBaseline$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,profiles/llmlab.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-qwen3-vl-8b-instruct.yaml,examples/provider-llmlab.yaml,examples/modeldeployment-llmlab.yaml|host|ready
 beta-athena-now-llmlab-baseline|cluster|internal/alpha|^TestBetaAthenaNowLLMLabBaseline$|HPCBURST_ALPHA_ROW|profiles/athena-now.yaml,profiles/llmlab.yaml,examples/modeldeployment-athena-now-qwen3-vl-8b-instruct.yaml,examples/provider-llmlab.yaml,examples/modeldeployment-llmlab.yaml|host|ready
@@ -693,7 +713,7 @@ load_settings() {
     [ "$k" != "$line" ] || continue
     v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
     case $k in
-      LIVE_OUT_DIR|LIVE_LOCK_DIR|LIVE_BUILD_LOCK|LIVE_LLMLAB_CREDENTIALS|LIVE_LLMLAB_MODEL|LIVE_STUDYLOAD_BIN|LIVE_STUDYLOAD_OMIT_MIN_TOKENS|LIVE_BASELINE_PHASES|LIVE_CONF_CREDENTIALS_HELIOS|LIVE_CONF_CREDENTIALS_ATHENA|LIVE_CONF_CREDENTIALS_SANO|ACCOUNT_HELIOS_CPU|ACCOUNT_HELIOS_GH200|ACCOUNT_ATHENA_A100|ACCOUNT_SANO_GPU|LIVE_SANO_STAGING_DIR|LIVE_DIALHOME_MODE|LIVE_DIALHOME_ADDR|LIVE_DIALHOME_KEY|LIVE_DIALHOME_LISTEN|LIVE_BIN_DIR|LIVE_OWNER_GO_HELIOS_NOW|LIVE_OWNER_GO_ATHENA_NOW|LIVE_TUNNEL_LEASE_MINUTES|LIVE_PROBE_HOST|LIVE_PROBE_PORT|LIVE_PROBE_LABEL|LIVE_FRONT_HOST_LABEL)
+      LIVE_OUT_DIR|LIVE_LOCK_DIR|LIVE_BUILD_LOCK|LIVE_LLMLAB_CREDENTIALS|LIVE_LLMLAB_MODEL|LIVE_STUDYLOAD_BIN|LIVE_STUDYLOAD_OMIT_MIN_TOKENS|LIVE_BASELINE_PHASES|LIVE_CONF_CREDENTIALS_HELIOS|LIVE_CONF_CREDENTIALS_ATHENA|LIVE_CONF_CREDENTIALS_SANO|ACCOUNT_HELIOS_CPU|ACCOUNT_HELIOS_GH200|ACCOUNT_ATHENA_A100|ACCOUNT_SANO_GPU|LIVE_SANO_STAGING_DIR|LIVE_ATTACH_FRONT|LIVE_ATTACH_KEY_FILE|LIVE_ATTACH_KUBECONFIG|LIVE_ATTACH_DEPLOYMENT|LIVE_ATTACH_IMAGE_CHECK|LIVE_ATTACH_SERVICE_COMMIT|LIVE_DIALHOME_MODE|LIVE_DIALHOME_ADDR|LIVE_DIALHOME_KEY|LIVE_DIALHOME_LISTEN|LIVE_BIN_DIR|LIVE_OWNER_GO_HELIOS_NOW|LIVE_OWNER_GO_ATHENA_NOW|LIVE_TUNNEL_LEASE_MINUTES|LIVE_PROBE_HOST|LIVE_PROBE_PORT|LIVE_PROBE_LABEL|LIVE_FRONT_HOST_LABEL)
         S[$k]=$v ;;
     esac
   done 2>/dev/null < "$HPCBURST_LIVE_SETTINGS"
@@ -712,6 +732,7 @@ check_settings() {
       llmlab-smoke|llmlab-min-tokens) need LIVE_LLMLAB_CREDENTIALS && { private_file LIVE_LLMLAB_CREDENTIALS "${S[LIVE_LLMLAB_CREDENTIALS]}" || bad=1; } ;;
       hub-golden) ;;
       rehearsal-part3) check_rehearsal_settings || bad=1 ;;
+      alpha-sano-model-attach) check_attach_settings || bad=1 ;;
       *)
         [ "${KIND[$name]}" = cluster ] || continue
         need LIVE_LOCK_DIR && { [ -d "${S[LIVE_LOCK_DIR]}" ] || { say "live-checks: LIVE_LOCK_DIR is not a directory"; bad=1; }; }
@@ -739,6 +760,40 @@ check_settings() {
         check_owner_go "$name" || bad=1 ;;
     esac
   done
+  return $bad
+}
+
+# check_attach_settings: the attach row's settings (issue #735), every problem at once, each named by its key and never by its value. The front is an http or
+# https URL of a host and a port alone (no path, query or credentials); the key file and the kubeconfig are private files; the deployment is
+# <namespace>/<name> in DNS-1123 form; the image check is 1 or 0; the service's commit is lowercase hex, 7 to 40 characters (the test holds the same rules).
+check_attach_settings() {
+  local bad=0 v port
+  # In variables, so that no character is read as part of the pattern's syntax.
+  local front_re='^https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])(:([0-9]{1,5}))?/?$'
+  local target_re='^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$'
+  attach_need() { [ -n "${S[$1]:-}" ] || { say "live-checks: setting $1 is missing"; bad=1; return 1; }; }
+  if attach_need LIVE_ATTACH_FRONT; then
+    v=${S[LIVE_ATTACH_FRONT]}
+    if [[ $v =~ $front_re ]]; then
+      port=${BASH_REMATCH[4]}
+      if [ -n "$port" ] && { [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; }; then
+        say "live-checks: LIVE_ATTACH_FRONT has a port that is not 1 to 65535"; bad=1
+      fi
+    else
+      say "live-checks: LIVE_ATTACH_FRONT is not an http or https URL of a host and a port alone"; bad=1
+    fi
+  fi
+  attach_need LIVE_ATTACH_KEY_FILE && { private_file LIVE_ATTACH_KEY_FILE "${S[LIVE_ATTACH_KEY_FILE]}" || bad=1; }
+  attach_need LIVE_ATTACH_KUBECONFIG && { private_file LIVE_ATTACH_KUBECONFIG "${S[LIVE_ATTACH_KUBECONFIG]}" || bad=1; }
+  if attach_need LIVE_ATTACH_DEPLOYMENT; then
+    [[ ${S[LIVE_ATTACH_DEPLOYMENT]} =~ $target_re ]] || { say "live-checks: LIVE_ATTACH_DEPLOYMENT is not <namespace>/<name> in DNS-1123 form"; bad=1; }
+  fi
+  if attach_need LIVE_ATTACH_IMAGE_CHECK; then
+    [[ ${S[LIVE_ATTACH_IMAGE_CHECK]} =~ ^[01]$ ]] || { say "live-checks: LIVE_ATTACH_IMAGE_CHECK must be 1 or 0"; bad=1; }
+  fi
+  if attach_need LIVE_ATTACH_SERVICE_COMMIT; then
+    [[ ${S[LIVE_ATTACH_SERVICE_COMMIT]} =~ ^[0-9a-f]{7,40}$ ]] || { say "live-checks: LIVE_ATTACH_SERVICE_COMMIT must be 7 to 40 lowercase hex characters"; bad=1; }
+  fi
   return $bad
 }
 
@@ -1645,13 +1700,53 @@ env_alpha() {
 }
 
 run_local() { # <name>
-  local n=$1 bin="$OUT/$1.test" setup
+  local n=$1 bin="$OUT/$1.test" setup tmin=$LOCAL_TIMEOUT_MIN
   case $n in rehearsal-part3) run_rehearsal "$n"; return ;; esac
-  case $n in llmlab-smoke|llmlab-min-tokens) setup=env_llmlab ;; hub-golden) setup=env_hub ;; esac
+  case $n in
+    llmlab-smoke|llmlab-min-tokens) setup=env_llmlab ;;
+    hub-golden) setup=env_hub ;;
+    # The attach row (issue #735): no cluster, no job and no lock, so it is checked and built here and never reaches run_cluster or a cleanup.
+    alpha-sano-model-attach) setup=env_attach; tmin=$ATTACH_TIMEOUT_MIN; prepare_attach "$n" || return $? ;;
+  esac
   build_test_binary "$n" "$bin" || return 1
   [ -z "$INTERRUPTED" ] || { say "$n: FAIL (interrupted before the run started)"; return 1; }
-  run_binary "$n" "$bin" "$LOCAL_TIMEOUT_MIN" "$setup"
+  run_binary "$n" "$bin" "$tmin" "$setup"
   judge "$n" "$OUT/$n.log" "$CHILD_RC"
+}
+
+# The attach row's timeout (issue #735): five requests of the flow (the text, the tool call, two images and the stream), each bounded by the package's
+# ModelAttachRequestCap (8 min), and the API reads and the build's margin: above the package's own ModelAttachWorstCase (hack/livechecks compares them).
+ATTACH_TIMEOUT_MIN=45
+ATTACH_OUT=""       # the attach row's record directory
+ATTACH_COMMIT=""    # the commit the check ran from: HEAD of this script's repository
+ATTACH_DIRTY=0      # 1 when a tracked file of that tree differs from it
+
+# prepare_attach <name>: names the commit the check runs from, which the test binary cannot (go test -c stamps no VCS data), and makes the record
+# directory the test writes posts.md and record.json in, one for each run, mode 700. A tree that cannot name its commit refuses the run (exit 3): a post
+# that names a commit it cannot name would claim what it cannot show. Nothing is asked of a cluster.
+prepare_attach() {
+  local n=$1 c
+  c=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null) || c=""
+  [[ $c =~ ^[0-9a-f]{40,64}$ ]] || { refuse "$n: this tree's commit could not be read, so the post could not name it"; return 3; }
+  ATTACH_COMMIT=${c:0:40}
+  ATTACH_DIRTY=0
+  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then ATTACH_DIRTY=1; fi
+  ATTACH_OUT="$OUT/$n-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  mkdir -m 700 "$ATTACH_OUT" || { say "$n: FAIL (the record directory could not be made)"; return 1; }
+}
+
+# env_attach <name>: the environment of the attach row's test binary (issue #735): the row's name as its gate, and the settings as paths and values, never a
+# key's or a kubeconfig's text. Everything the caller's shell holds of the other rows' families is dropped first, so no other row's setting reaches it.
+env_attach() {
+  local n=$1 v
+  for v in $(compgen -e); do
+    case $v in HPCBURST_ATTACH_*|HPCBURST_ALPHA_*|HPCBURST_CONF_*|HPCBURST_LLMLAB_*) unset "$v" ;; esac
+  done
+  export HPCBURST_ATTACH_ROW=$n
+  export HPCBURST_ATTACH_FRONT=${S[LIVE_ATTACH_FRONT]} HPCBURST_ATTACH_KEY_FILE=${S[LIVE_ATTACH_KEY_FILE]} HPCBURST_ATTACH_KUBECONFIG=${S[LIVE_ATTACH_KUBECONFIG]}
+  export HPCBURST_ATTACH_DEPLOYMENT=${S[LIVE_ATTACH_DEPLOYMENT]} HPCBURST_ATTACH_IMAGE_CHECK=${S[LIVE_ATTACH_IMAGE_CHECK]}
+  export HPCBURST_ATTACH_SERVICE_COMMIT=${S[LIVE_ATTACH_SERVICE_COMMIT]} HPCBURST_ATTACH_CHECK_COMMIT=$ATTACH_COMMIT HPCBURST_ATTACH_CHECK_DIRTY=$ATTACH_DIRTY
+  export HPCBURST_ATTACH_OUT=$ATTACH_OUT
 }
 
 # The one-host rehearsal (issue #193). Its test binary is never run on its own: hack/rehearsal.sh runs it in a
@@ -2459,6 +2554,12 @@ for name in "${REQUESTED[@]}"; do
   [ -n "${KIND[$name]+x}" ] || { say "live-checks: unknown test (see --list)"; exit 2; }
   [ "${STATUS[$name]}" = ready ] || { say "live-checks: $name is pending and cannot run yet"; exit 2; }
 done
+# The attach row (issue #735) runs alone: it attaches to a live service deployment, and no cluster row's cleanup, lock or cancel may share its invocation.
+if [ ${#REQUESTED[@]} -gt 1 ]; then
+  for name in "${REQUESTED[@]}"; do
+    [ "$name" != alpha-sano-model-attach ] || { say "live-checks: alpha-sano-model-attach runs alone: it attaches to a live service deployment, and no other row runs with it"; exit 2; }
+  done
+fi
 load_settings || exit 3
 # The label comes from the settings, to the rows that post it (export_front_label); one that the caller's shell holds goes to
 # no row, so a row that writes no text through the front (the science agent's ruling 1, 2 Nov 2026) never takes one.

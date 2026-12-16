@@ -746,7 +746,9 @@ func TestPlanNamesTheAlphaRowsWhenTheStackChanges(t *testing.T) {
 		want                []string
 	}{
 		{"a package only the stack imports", "internal/stack/stack.go", "package stack\n\nvar X = 1\n", stackRows},
-		{"the rows' own package", "internal/alpha/alpha.go", "package alpha\n\nvar X = 1\n", alphaRows},
+		// The attach row (issue #735) is a local row whose test is in the rows' package, so a change to the package selects it with them; it runs none of
+		// the stack, so a change to a stack package or binary does not (the next two cases).
+		{"the rows' own package", "internal/alpha/alpha.go", "package alpha\n\nvar X = 1\n", append(append([]string{}, alphaRows...), "alpha-sano-model-attach")},
 		{"a stack binary", "cmd/hpcburst-front/main.go", "package main\n\nimport _ \"example.test/fx/internal/stack\"\n\nfunc main() { _ = 1 }\n", stackRows},
 		{"the example the rows apply", "examples/provider-athena-a100.yaml", "kind: Provider\nx: 1\n", []string{"alpha-athena-handover"}},
 		{"the Sano example the Sano rows apply", "examples/provider-sano-a100.yaml", "kind: Provider\nx: 1\n", []string{"alpha-sano-handover", "alpha-sano-model-inkling", "alpha-sano-model-nanbeige", "alpha-sano-serve", "alpha-sano-stage", "beta-sano-llmlab-baseline"}},
@@ -768,7 +770,7 @@ func TestPlanNamesTheAlphaRowsWhenTheStackChanges(t *testing.T) {
 			// The plan names what changed for each row it covers: that is its map from a row to code.
 			for _, r := range c.want {
 				kind := "cluster"
-				if r == "rehearsal-part3" {
+				if r == "rehearsal-part3" || r == "alpha-sano-model-attach" {
 					kind = "local"
 				}
 				w.contains(res, "covered: "+r+" ("+kind+"; gate ")

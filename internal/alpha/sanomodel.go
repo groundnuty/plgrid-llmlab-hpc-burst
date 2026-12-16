@@ -29,6 +29,10 @@ import (
 const (
 	SanoModelNanbeigeName = "alpha-sano-model-nanbeige"
 	SanoModelInklingName  = "alpha-sano-model-inkling"
+	// SanoModelAttachName is the attach-mode row (sanomodel_attach.go): the same checks against a live service deployment, read-only. It is a local
+	// row of hack/live-checks.sh with no job of its own, so it is in no registry of rows and no cluster table: only the script's LIVE TESTS table,
+	// its settings and hack/livechecks name it.
+	SanoModelAttachName = "alpha-sano-model-attach"
 )
 
 // The examples the rows serve.
@@ -58,6 +62,12 @@ func SanoModelInklingRow() Row {
 // the verdict and the post take no model's name, and TestEverySanoModelRowIsRegisteredAndHasItsTypedFacts holds the lists together.
 func SanoModelRows() []Row { return []Row{SanoModelNanbeigeRow(), SanoModelInklingRow()} }
 
+// SanoModelAttachRow is the attach-mode row as a value for the verdict and the post (Name, PostsTo and the image check): never in the registry of rows, since
+// it has no cluster, no job and no lease. images says the deployment attached to takes images (LIVE_ATTACH_IMAGE_CHECK).
+func SanoModelAttachRow(images bool) Row {
+	return Row{Name: SanoModelAttachName, PostsTo: "#735", ImageCheck: images}
+}
+
 // IsSanoModel says a row is a model row of this file; the dispatch of Run, WorstCase and the dry steps takes it with the other names.
 func IsSanoModel(name string) bool {
 	for _, r := range SanoModelRows() {
@@ -81,6 +91,9 @@ const modelReasoningCutWords = "reasoning cut at max_tokens (finish_reason \"len
 //   - The inkling parser's (Inkling; vllm/parser/inkling.py:187-196, the strings in vllm/renderers/inkling_encoding.py:32-47): the message and content
 //     markers of a tool call. They are special tokens in Inkling's tokenizer: a parser that is not active has them stripped (skip_special_tokens), and only
 //     the bare JSON call reaches the content (modelBareCall).
+//   - The qwen4 parser's (Qwen4-35B-A3B; vLLM nightly 5a6706eb, vllm/parser/qwen4.py), the Qwen3 grammar: Qwen4Parser subclasses Qwen3Parser and takes
+//     qwen3_config, so its markers are the qwen3_coder ones above (vllm/parser/qwen3.py, the same strings as v0.35.0's). It drops the bare "<function="
+//     outside a "<tool_call>"; the list still matches it.
 var ToolCallMarkup = []string{
 	"<tool_call>", "</tool_call>", "<function=", "</function>", "<parameter=", "</parameter>",
 	"<|message_model|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>", "<|end_message|>",
@@ -177,6 +190,8 @@ type ModelServeObs struct {
 	// Responses counts the responses the run kept; Attributed those that carried HBEP-5's attribution headers.
 	Responses  int `json:"responses"`
 	Attributed int `json:"attributed"`
+	// Attach is set on an attach-mode run alone (RunModelAttach): what it attached to. The rows that start their own job leave it nil.
+	Attach *ModelAttachObs `json:"attach,omitempty"`
 }
 
 // chatCall is one entry of a reply's message.tool_calls.
@@ -470,19 +485,33 @@ func attributionChecks(responses, attributed int) []string {
 	return nil
 }
 
-// modelCheck is one check of the flow: its name in the text to post, its failures, and the values it measured.
+// modelCheck is one check of the flow: its name in the text to post, its failures, and the values it measured. NotRead, when set, says what part of the check
+// was not read, which is posted as "not read (attach mode)" beside the rest and is no failure (an attach-mode run alone has it, for the identity check).
 type modelCheck struct {
 	Name     string
 	Failures []string
 	Facts    string
+	NotRead  string
 }
 
-// modelChecks are the flow's checks that read the observation alone (the cluster's record of the jobs is VerifyModelServe's).
+// modelIdentityName is the identity check's name in the text to post.
+const modelIdentityName = "the deployment ID under its tag"
+
+// modelChecks are the flow's checks that read the observation alone (the cluster's record of the jobs is VerifyModelServe's). An attach-mode run
+// (o.Attach set) makes every check of the rows', and its identity check is the rows' ID legs (identityIDChecks) over what the API and the replies show;
+// the job's name in the cluster's queue and the Allocation's tag are not read.
 func modelChecks(row Row, o ModelServeObs) []modelCheck {
 	var cs []modelCheck
-	add := func(name string, f []string, facts string) { cs = append(cs, modelCheck{name, f, facts}) }
-	f := identityChecks(o.Identity)
-	add("the deployment ID under its tag", f, passWord(len(f) == 0))
+	add := func(name string, f []string, facts string) {
+		cs = append(cs, modelCheck{Name: name, Failures: f, Facts: facts})
+	}
+	if o.Attach != nil {
+		f, facts := attachIdentityChecks(o)
+		cs = append(cs, modelCheck{Name: modelIdentityName, Failures: f, Facts: facts, NotRead: attachIdentityWhy})
+	} else {
+		f := identityChecks(o.Identity)
+		add(modelIdentityName, f, passWord(len(f) == 0))
+	}
 	f, facts := textCheck(o.Text)
 	add("the text check", f, facts)
 	f, facts = toolCheck(o.Tool)
@@ -519,6 +548,99 @@ func VerifyModelServe(row Row, o ModelServeObs, jobs []provider.Job) []string {
 		f = append(f, c.Failures...)
 	}
 	return dedupe(f)
+}
+
+// attachIdentityWhy is what an attach-mode run does not read of the identity check: the job's name in the cluster's queue (liveRun.identityOf asks the batch for
+// it, over ssh) and the Allocation's tag, which are the cluster's and the Allocation's. The rest of the check is made from what the API and the replies show
+// (attachIdentityChecks).
+const attachIdentityWhy = "the job's name in the cluster's queue and the Allocation's tag, which need the cluster"
+
+// ModelAttachObs is what an attach-mode run attached to, beside the observation the flow made (ModelServeObs.Attach).
+type ModelAttachObs struct {
+	// Target is the deployment attached to, <namespace>/<name>, as the operator named it.
+	Target string `json:"target"`
+	// Model is the deployment's spec.model: the name the requests asked for.
+	Model string `json:"model"`
+	// ServiceCommit is the commit the service runs from, as the operator gave it; CheckCommit is the commit this check ran from, and CheckDirty says
+	// its tree held uncommitted changes to tracked files.
+	ServiceCommit string `json:"serviceCommit"`
+	CheckCommit   string `json:"checkCommit"`
+	CheckDirty    bool   `json:"checkDirty,omitempty"`
+	// ReplyIDs are the Hpcburst-Deployment-Id headers of the replies the run kept, in order, "" for a reply with none: the deployment ID each reply names.
+	ReplyIDs []string `json:"replyIDs,omitempty"`
+}
+
+// The shapes an attach-mode run's posted values must have: the deployment as <namespace>/<name> in DNS-1123 form, the model name as the API holds it (a
+// name with a slash, as LLMLab's are), and a commit in hex.
+var (
+	attachTargetRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$`)
+	modelNameRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$`)
+	attachCommitRE = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+)
+
+// attachIdentityChecks is the identity check of an attach-mode run: the rows' ID legs (identityIDChecks: a full deployment ID, its display form in the Instance's
+// label and in the identity record's name, and the record's own labels) over what the API holds, and one more leg that only a run with replies has: every reply
+// the run kept names, in its Hpcburst-Deployment-Id header, that same ID. They must all agree, and each must be well formed. The job's name in the queue and the
+// Allocation's tag are not read (attachIdentityWhy).
+func attachIdentityChecks(o ModelServeObs) (f []string, facts string) {
+	if !o.Identity.Read {
+		return []string{"the Instance's deployment ID was not read"}, ""
+	}
+	f = identityIDChecks(o.Identity)
+	display := ""
+	if fullDeploymentID.MatchString(o.Identity.DeploymentID) {
+		display = o.Identity.DeploymentID[:12]
+	}
+	replies := 0
+	if o.Attach != nil {
+		for _, id := range o.Attach.ReplyIDs {
+			replies++
+			switch {
+			case !deploymentIDRE.MatchString(id):
+				f = append(f, "a reply's Hpcburst-Deployment-Id header is missing or is not a deployment ID's display form")
+			case display != "" && id != display:
+				f = append(f, "a reply's Hpcburst-Deployment-Id header names another deployment ID than the Instance's")
+			}
+		}
+	}
+	f = dedupe(f)
+	return f, fmt.Sprintf("the Instance's deployment ID, its label, its identity record and the deployment ID of %d replies agree: %t", replies, len(f) == 0)
+}
+
+// VerifyModelAttach judges an attach-mode run (RunModelAttach): the model checks of the rows (modelChecks, the same code) and that the Instance was seen
+// ready. It judges none of what a row's own job leaves in the cluster (the deployment's shape, the ledger, the tags, the job seen ended): an attach-mode
+// run has no job of its own. Its identity check is not read (modelChecks), which is no failure.
+func VerifyModelAttach(row Row, o ModelServeObs) []string {
+	if o.Attach == nil {
+		return []string{"the run is not an attach-mode run, so it is not judged as one"}
+	}
+	var f []string
+	if o.ReadyAt.IsZero() {
+		f = append(f, "the Instance was not seen ready")
+	}
+	for _, c := range modelChecks(row, o) {
+		f = append(f, c.Failures...)
+	}
+	return dedupe(f)
+}
+
+// SaveModelAttach judges an attach-mode run (VerifyModelAttach), writes its record and its text to post into the recorder's directory, and returns the
+// failures. The text is written whatever the verdict, as a row's is.
+func SaveModelAttach(rec *Recorder, row Row, o ModelServeObs) ([]string, error) {
+	failures := VerifyModelAttach(row, o)
+	verdict := "pass"
+	if len(failures) > 0 {
+		verdict = "fail"
+	}
+	if err := rec.SaveJSON(RecordFile, map[string]any{
+		"row": row.Name, "mode": "attach", "verdict": verdict, "failures": failures, "observation": o, "finished": time.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		return failures, fmt.Errorf("the record could not be written: %w", err)
+	}
+	if err := rec.SaveText(PostsFile, modelAttachPost(row, o, failures)); err != nil {
+		return failures, fmt.Errorf("the text to post could not be written: %w", err)
+	}
+	return failures, nil
 }
 
 // The shapes a posted value must have: what vLLM reports as a version, an image digest, a system_fingerprint, and a duration as Go writes it. A value of
@@ -578,49 +700,107 @@ func stagingLine(w WarmObs) string {
 		head, StagedAlreadyVerified, verified, StagedByAnother, byAnother, built, StagedPresentMatching, present, len(w.Files), failed, rehashLine("the job", w))
 }
 
+// modelEngineLine is the engine the deployment pins (spec.source.served.engine), as the run read it, next to the verification record's version. what names
+// the deployment: a row's own is "the example", an attach-mode run's "the deployment".
+func modelEngineLine(what string, o ModelServeObs) string {
+	return fmt.Sprintf("- the engine %s pins (spec.source.served.engine): %s %s, image digest %s; the verification record's engineVersion: %s\n",
+		what, o.Engine.Name, postable(o.Engine.Version, engineVersionRE), postable(o.Engine.ImageDigest, modelDigestRE), postable(o.Record.EngineVersion, engineVersionRE))
+}
+
+// modelCheckLine is one check's line of the text to post: its verdict, its measured values, and for the checks that have them the readings beside it. fp is
+// the text reply's system_fingerprint. An attach-mode run (o.Attach) says what it did not read in its own words, and names the deployment's flag where a
+// row names its example's.
+func modelCheckLine(c modelCheck, o ModelServeObs, fp string) string {
+	attach := o.Attach != nil
+	verdict := "ok"
+	if len(c.Failures) > 0 {
+		verdict = "FAILED"
+	}
+	line := fmt.Sprintf("- %s: %s", c.Name, verdict)
+	if c.Facts != "" {
+		line += "; " + c.Facts
+	}
+	switch c.Name {
+	case "the fingerprint check":
+		line += fmt.Sprintf("; the text reply's system_fingerprint: %s; the verification record's: %s", postable(fp, modelFingerprintRE), postable(o.Record.Fingerprint, modelFingerprintRE))
+	case "the KV check":
+		kv := "unset"
+		if o.KVCacheTokens != nil {
+			kv = fmt.Sprint(*o.KVCacheTokens)
+		}
+		flag, logged := "the example's max-model-len", "not read"
+		switch {
+		case attach:
+			flag, logged = "the deployment's max-model-len flag", "not read (attach mode)"
+		case o.LoggedKVRead:
+			logged = fmt.Sprint(o.LoggedKV)
+		}
+		line += fmt.Sprintf("; status.kvCacheTokens: %s; %s: %d; the verification record's maxModelLen: %d; the engine's logged \"GPU KV cache size\" (information): %s",
+			kv, flag, o.AskedMaxModelLen, o.Record.MaxModelLen, logged)
+		if !attach || o.LoggedKVRead {
+			line += " tokens"
+		}
+	case "the throughput stream":
+		source := "from the front's usage record"
+		if attach {
+			source = "from the client's first byte to the stream's end, as this run read it"
+		}
+		line += fmt.Sprintf("; %d completion tokens of the %d asked, cut: %t; %.1f tokens/s %s (information, no threshold)", o.Stream.Tokens, ModelStreamTokens,
+			o.Stream.CutBy != "", o.Stream.TokensPerSecond(), source)
+		if t := o.InstanceThroughput; t != nil {
+			line += fmt.Sprintf("; the Instance's status.throughput: %s per output token and %s to the first token at %d sessions", postable(t.TimePerOutputToken, modelDurationRE),
+				postable(t.TimeToFirstToken, modelDurationRE), t.TargetSessions)
+		} else {
+			line += "; the Instance's status.throughput: not reported"
+		}
+	}
+	if c.NotRead != "" {
+		line += "; not read (attach mode): " + c.NotRead
+	}
+	return line + "\n"
+}
+
 // modelServePost is a model row's text to post: the verdict line, then one line per check with its measured values, the engine, the KV cache, the
 // throughput and the staging the agent logged. A cold start is no NOT RUN: it is the staging line.
 func modelServePost(row Row, o ModelServeObs, failures []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n%s\n", verdictLine(row, failures), deploymentLine(o.Deployment))
-	fmt.Fprintf(&b, "- the engine the example pins (spec.source.served.engine): %s %s, image digest %s; the verification record's engineVersion: %s\n",
-		o.Engine.Name, postable(o.Engine.Version, engineVersionRE), postable(o.Engine.ImageDigest, modelDigestRE), postable(o.Record.EngineVersion, engineVersionRE))
+	b.WriteString(modelEngineLine("the example", o))
 	_, fp := fingerprintCheck(o.Text)
 	for _, c := range modelChecks(row, o) {
-		verdict := "ok"
-		if len(c.Failures) > 0 {
-			verdict = "FAILED"
-		}
-		line := fmt.Sprintf("- %s: %s", c.Name, verdict)
-		if c.Facts != "" {
-			line += "; " + c.Facts
-		}
-		switch c.Name {
-		case "the fingerprint check":
-			line += fmt.Sprintf("; the text reply's system_fingerprint: %s; the verification record's: %s", postable(fp, modelFingerprintRE), postable(o.Record.Fingerprint, modelFingerprintRE))
-		case "the KV check":
-			kv := "unset"
-			if o.KVCacheTokens != nil {
-				kv = fmt.Sprint(*o.KVCacheTokens)
-			}
-			logged := "not read"
-			if o.LoggedKVRead {
-				logged = fmt.Sprint(o.LoggedKV)
-			}
-			line += fmt.Sprintf("; status.kvCacheTokens: %s; the example's max-model-len: %d; the verification record's maxModelLen: %d; the engine's logged \"GPU KV cache size\" (information): %s tokens",
-				kv, o.AskedMaxModelLen, o.Record.MaxModelLen, logged)
-		case "the throughput stream":
-			line += fmt.Sprintf("; %d completion tokens of the %d asked, cut: %t; %.1f tokens/s from the front's usage record (information, no threshold)", o.Stream.Tokens, ModelStreamTokens,
-				o.Stream.CutBy != "", o.Stream.TokensPerSecond())
-			if t := o.InstanceThroughput; t != nil {
-				line += fmt.Sprintf("; the Instance's status.throughput: %s per output token and %s to the first token at %d sessions", postable(t.TimePerOutputToken, modelDurationRE),
-					postable(t.TimeToFirstToken, modelDurationRE), t.TargetSessions)
-			} else {
-				line += "; the Instance's status.throughput: not reported"
-			}
-		}
-		b.WriteString(line + "\n")
+		b.WriteString(modelCheckLine(c, o, fp))
 	}
 	b.WriteString(stagingLine(o.Staging))
+	return b.String()
+}
+
+// modelAttachPost is an attach-mode run's text to post. Its first lines say what it is: an attach-mode run against a live deployment, which it names with
+// its model, the service's commit and the commit the check ran from, with no job of its own and nothing created, changed or deleted. It then holds the
+// rows' own lines, and says in so many words what it did not read: the job's name and the Allocation's tag of the identity check, the engine's logged KV size and the staging. No text
+// the model wrote reaches it: every value is posted by its shape (postable).
+func modelAttachPost(row Row, o ModelServeObs, failures []string) string {
+	a := o.Attach
+	if a == nil {
+		a = &ModelAttachObs{}
+	}
+	var b strings.Builder
+	first, rest, _ := strings.Cut(verdictLine(row, failures), "\n")
+	b.WriteString(first + "; an attach-mode run against a live deployment\n")
+	if rest != "" {
+		b.WriteString(rest + "\n")
+	}
+	fmt.Fprintf(&b, "- the deployment checked: %s; the model: %s; every request named the deployment pinned to its Provider and ID; the run has no job of its own, and nothing was created, changed or deleted\n",
+		postable(a.Target, attachTargetRE), postable(a.Model, modelNameRE))
+	ran := postable(a.CheckCommit, attachCommitRE)
+	if a.CheckDirty {
+		ran += " with uncommitted changes to tracked files"
+	}
+	fmt.Fprintf(&b, "- the service runs from commit %s; this check ran from commit %s\n", postable(a.ServiceCommit, attachCommitRE), ran)
+	b.WriteString(modelEngineLine("the deployment", o))
+	_, fp := fingerprintCheck(o.Text)
+	for _, c := range modelChecks(row, o) {
+		b.WriteString(modelCheckLine(c, o, fp))
+	}
+	b.WriteString("- the staging the agent logged and the checkpoint's rehash (information, not checks): not read (attach mode)\n")
 	return b.String()
 }
