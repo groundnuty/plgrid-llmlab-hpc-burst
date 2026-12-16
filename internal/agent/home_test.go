@@ -5,35 +5,32 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
-// A cache that ignores its variable writes under HOME, which in a container
-// without the home directory it cannot do, so the engine's start fails; the
-// report then carries the end of the engine's output (WorkerReport.LogTail),
-// which says why (science-agent ruling, 1 Nov 2026, #127 review of issue
-// #125). The host's HOME stays empty, and the key never appears in the tail.
-func TestWorkerStartFailureCarriesTheEngineLog(t *testing.T) {
+// A cache that ignores its variable writes under HOME. Until 16 Dec 2026 the
+// worker ran with --no-home, so such a cache could not write and the start
+// failed (on v0.35.0, the humming kernels and vLLM's usage statistics did,
+// #735). Now the engine's HOME is a directory of its own in the Allocation's
+// cache directory (the science agent's ruling of 16 Dec 2026): the write lands
+// there, the worker runs, and the agent's HOME stays empty.
+func TestACacheThatIgnoresItsVariableWritesInTheEnginesOwnHome(t *testing.T) {
 	home := t.TempDir()
 	h := newHarness(t, harnessOptions{home: home})
 	h.set(h.runState("write-home", 1, 1, nil))
-	r := h.waitReport("worker exited", 20*time.Second, func(r agentapi.Report) bool {
-		w := worker0(r)
-		return w != nil && w.Phase == agentapi.PartExited
-	})
-	w := worker0(r)
-	if !strings.Contains(w.LogTail, "enginedouble: write-caches: mkdir ") {
-		t.Errorf("LogTail %q does not show the failed write under HOME", w.LogTail)
+	r := h.waitReport("worker running", 20*time.Second, running)
+	if lt := worker0(r).LogTail; lt != "" {
+		t.Errorf("a running worker carries LogTail %q", lt)
 	}
-	if len(w.LogTail) > agentapi.MaxLogTailBytes {
-		t.Errorf("LogTail is %d bytes, above %d", len(w.LogTail), agentapi.MaxLogTailBytes)
+	engineHome := filepath.Join(h.cacheDir, "home")
+	if _, err := os.Stat(filepath.Join(engineHome, ".hb-double-ignores-variables")); err != nil {
+		t.Errorf("the write under HOME is not in the engine's home in the Allocation's cache directory: %v", err)
 	}
-	if k := r.Instance.Key; k != "" && strings.Contains(w.LogTail, k) {
-		t.Errorf("LogTail carries the Instance's key")
+	if fi, err := os.Stat(engineHome); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("the engine's home %v (%v), want a directory of mode 0700", fi, err)
 	}
 	entries, err := os.ReadDir(home)
 	if err != nil || len(entries) != 0 {
@@ -68,8 +65,12 @@ func TestWorkerExecLeavesHomeUntouched(t *testing.T) {
 		t.Fatalf("%d execs, want 1", len(execs))
 	}
 	ex := execs[0]
-	if !slices.Contains(ex.Argv, "--no-home") {
-		t.Errorf("the exec has no --no-home: %q", ex.Argv)
+	homeBind := filepath.Join(h.cacheDir, "home") + ":/hpcburst/home"
+	if i := slices.Index(ex.Argv, homeBind); i < 1 || ex.Argv[i-1] != "--home" {
+		t.Errorf("the exec does not give the engine its own home as --home %s: %q", homeBind, ex.Argv)
+	}
+	if slices.Contains(ex.Env, "HOME="+home) || !slices.Contains(ex.Env, "HOME=/hpcburst/home") {
+		t.Errorf("the engine's HOME is not /hpcburst/home: %q", ex.Env)
 	}
 	bind := h.cacheDir + ":" + agentapi.ContainerCacheDir
 	if i := slices.Index(ex.Argv, bind); i < 1 || ex.Argv[i-1] != "--bind" {
@@ -87,6 +88,8 @@ func TestWorkerExecLeavesHomeUntouched(t *testing.T) {
 		"TRITON_CACHE_DIR=/hpcburst/cache/triton",
 		"FLASHINFER_WORKSPACE_BASE=/hpcburst/cache/flashinfer",
 		"CUDA_CACHE_PATH=/hpcburst/cache/cuda",
+		"HUMMING_CACHE_DIR=/hpcburst/cache/humming",
+		"HUMMING_TMP_DIR=/hpcburst/cache/humming-tmp",
 		"VLLM_NO_USAGE_STATS=1",
 		"DO_NOT_TRACK=1",
 	} {

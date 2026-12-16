@@ -28,13 +28,15 @@ func testLaunch() agentapi.Launch {
 }
 
 // The argument vector is HBEP-7's: exec with GPU support and a clean
-// environment, the checkpoint read-only at /hpcburst/model, the run directory
-// at /hpcburst/run, then the image and the launch's Command unchanged. The
+// environment, the engine's own home (a directory in the Allocation's cache
+// directory, bound at /hpcburst/home and set as HOME; amended 16 Dec 2026),
+// the checkpoint read-only at /hpcburst/model, the run directory at
+// /hpcburst/run, then the image and the launch's Command unchanged. The
 // expected vector is written out by hand.
 func TestWorkerExecArgs(t *testing.T) {
 	w := WorkerExec{Image: "/s/images/x.sif", CheckpointDir: "/s/checkpoints/org/model/rev", RunDir: "/tmp/hb-1", CacheDir: "/s/alloc/hb-x/cache", Launch: testLaunch(), Key: testKey}
 	want := []string{
-		"exec", "--nv", "--cleanenv", "--no-home",
+		"exec", "--nv", "--cleanenv", "--home", "/s/alloc/hb-x/cache/home:/hpcburst/home",
 		"--bind", "/s/checkpoints/org/model/rev:/hpcburst/model:ro",
 		"--bind", "/tmp/hb-1:/hpcburst/run",
 		"--bind", "/s/alloc/hb-x/cache:/hpcburst/cache",
@@ -82,6 +84,8 @@ func TestWorkerExecEnvironmentIsTheLaunchs(t *testing.T) {
 		"APPTAINERENV_TRITON_CACHE_DIR=/hpcburst/cache/triton",
 		"APPTAINERENV_FLASHINFER_WORKSPACE_BASE=/hpcburst/cache/flashinfer",
 		"APPTAINERENV_CUDA_CACHE_PATH=/hpcburst/cache/cuda",
+		"APPTAINERENV_HUMMING_CACHE_DIR=/hpcburst/cache/humming",
+		"APPTAINERENV_HUMMING_TMP_DIR=/hpcburst/cache/humming-tmp",
 		"APPTAINERENV_VLLM_NO_USAGE_STATS=1",
 		"APPTAINERENV_DO_NOT_TRACK=1",
 		"APPTAINERENV_VLLM_API_KEY=" + testKey}

@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
@@ -48,23 +49,30 @@ type WorkerExec struct {
 }
 
 // Args returns the apptainer argument vector, without the program: exec with
-// GPU support, a clean environment and no home directory, the checkpoint bound
+// GPU support, a clean environment and the engine's own home (EngineHomeDir), the checkpoint bound
 // read-only, the run directory and the Allocation's cache directory bound
 // read-write, then the image and the launch's Command (HBEP-7, What it runs:
 // the worker). No secret is on it: the key reaches the engine only through the
 // environment (Env).
 //
-// --no-home keeps Apptainer from binding the user's home directory, where
-// FlashInfer, the CUDA compute cache and other JIT caches wrote in #94's run
-// although the cache variables pointed elsewhere (science-agent ruling,
-// 1 Nov 2026, issue #125). A cache that ignores its variable then cannot write
-// and fails the start, which WorkerReport.LogTail shows.
+// The home is never the user's: Apptainer would bind the user's home
+// directory, where FlashInfer, the CUDA compute cache and other JIT caches
+// wrote in #94's run although the cache variables pointed elsewhere
+// (science-agent ruling, 1 Nov 2026, issue #125). Until 16 Dec 2026 the worker
+// ran with --no-home, so a cache that ignored its variable could not write and
+// failed the start: on v0.35.0 the humming kernels (Inkling-2-Mini's NVFP4 and
+// MXFP8 experts) did, under ~/.humming, and vLLM's usage statistics did under
+// ~/.config (#735). Now --home gives the engine a home of its own, a
+// directory in the Allocation's cache directory (EngineHomeDir), bound at
+// containerHomeDir and set as HOME, so such a cache writes there, and nothing
+// reaches the user's home (the science agent's ruling of 16 Dec 2026). It is a
+// path the framework sets, not a deployment-ID input, as the cache variables.
 func (w WorkerExec) Args() []string {
 	args := []string{
 		"exec",
 		"--nv",
 		"--cleanenv",
-		"--no-home",
+		"--home", EngineHomeDir(w.CacheDir) + ":" + containerHomeDir,
 		"--bind", w.CheckpointDir + ":" + agentapi.ContainerModelDir + ":ro",
 		"--bind", w.RunDir + ":" + agentapi.ContainerRunDir,
 		"--bind", w.CacheDir + ":" + agentapi.ContainerCacheDir,
@@ -72,6 +80,19 @@ func (w WorkerExec) Args() []string {
 	}
 	return append(args, w.Launch.Command...)
 }
+
+// containerHomeDir is the engine's HOME inside the container, where --home
+// binds EngineHomeDir.
+const containerHomeDir = "/hpcburst/home"
+
+// engineHomeSubdir is the engine's home's directory in the Allocation's cache
+// directory.
+const engineHomeSubdir = "home"
+
+// EngineHomeDir is the engine's home on the host: a directory in the
+// Allocation's cache directory, which the agent creates before the worker
+// starts and teardown removes with the cache (HBEP-4, RemoveAllocationFiles).
+func EngineHomeDir(cacheDir string) string { return filepath.Join(cacheDir, engineHomeSubdir) }
 
 // engineCacheVars are the cache variables the agent points into
 // agentapi.ContainerCacheDir, each at its own subdirectory (science-agent
@@ -85,6 +106,12 @@ var engineCacheVars = []struct{ name, sub string }{
 	{"TRITON_CACHE_DIR", "triton"},
 	{"FLASHINFER_WORKSPACE_BASE", "flashinfer"},
 	{"CUDA_CACHE_PATH", "cuda"},
+	// The humming kernels' JIT cache and scratch (vLLM v0.35.0 ships humming-kernels 0.1.20, which
+	// compiles Inkling-2-Mini's NVFP4 and MXFP8 expert kernels at load): HUMMING_CACHE_DIR and
+	// HUMMING_TMP_DIR, else ~/.humming/cache and ~/.humming/tmp (humming/utils/jit.py, lines 178-192 of
+	// 0.1.20). Humming creates the directories itself (humming/jit/compiler.py, line 75).
+	{"HUMMING_CACHE_DIR", "humming"},
+	{"HUMMING_TMP_DIR", "humming-tmp"},
 }
 
 // engineTelemetryVars turn vLLM's usage statistics off in every engine (the
