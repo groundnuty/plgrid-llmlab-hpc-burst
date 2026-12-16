@@ -1,0 +1,68 @@
+# A served ModelDeployment: Nanbeige4.3-3B on one A100 80 GB of Sano's gpu partition (HBEP-3, HBEP-7;
+# issue #735). LLMLab does not serve this model, so it is a model of our own, not LLMLab's overflow.
+# Clients ask the front for it by its plain name, spec.model, which is its exact Hugging Face ID, so
+# that LLMLab could later serve it under the same name with this cluster as its burst (#764).
+#
+# The checkpoint is pinned by a full commit ID and the engine by an image digest, because they make
+# up the deployment ID (HBEP-3, Deployment ID). The checkpoint is a looped transformer
+# (NanbeigeForCausalLM) with its own modeling code, so vLLM v0.32.0, the multi-architecture index
+# the other Sano examples use, runs it through its Transformers backend with trust-remote-code.
+#
+# Every engine flag is in the flags list below and nowhere else, so a later move to LLMLab's flags
+# changes this list alone. They are the model card's vLLM command (tensor-parallel-size 1, auto tool
+# choice, the qwen3 reasoning parser and the qwen3_coder tool-call parser) with trust-remote-code,
+# and max-model-len 131072, the card's output budget for reasoning and chat. The card's
+# --gpu-memory-utilization 0.8 is left out: the engine's own default applies, as on the other Sano
+# examples. With enable-auto-tool-choice, the Instance's start-up checks include a tool call.
+#
+# No expected-performance entry is measured for this deployment, so the gate records only. The
+# workload is the other Sano examples' shapes.
+apiVersion: hpcburst.groundnuty.github.io/v1alpha1
+kind: ModelDeployment
+metadata:
+  name: sano-nanbeige43-3b
+  namespace: default
+spec:
+  model: Nanbeige/Nanbeige4.3-3B
+  source:
+    served:
+      checkpoint:
+        repository: Nanbeige/Nanbeige4.3-3B
+        revision: 2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12
+      engine:
+        name: vllm
+        version: 0.32.0
+        image: docker.io/vllm/vllm-openai
+        imageDigest: sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34
+      flags:
+        - name: max-model-len
+          value: "131072"
+        - name: tensor-parallel-size
+          value: "1"
+        - name: trust-remote-code
+          value: "true"
+        - name: enable-auto-tool-choice
+          value: "true"
+        - name: tool-call-parser
+          value: qwen3_coder
+        - name: reasoning-parser
+          value: qwen3
+  instances: 1
+  overAllocation: 0
+  providers:
+    names:
+      - sano-a100
+  # Release the Allocation when it has hosted no Instance for this long. The default, Keep,
+  # holds it until its hard end, which on a shared grant is rarely what a first trial wants.
+  retentionPolicy:
+    mode: ReleaseWhenIdle
+    idleLimit: 30m
+  workload:
+    contextTokens:
+      short: 256
+      typical: 1024
+      longest: 28672
+    outputTokens:
+      typical: 128
+      longest: 1024
+    targetSessions: 8

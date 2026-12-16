@@ -1,0 +1,70 @@
+# A served ModelDeployment: Inkling-2-Mini on one A100 80 GB of Sano's gpu partition (HBEP-3, HBEP-7;
+# issue #735). LLMLab does not serve this model, so it is a model of our own, not LLMLab's overflow.
+# Clients ask the front for it by its plain name, spec.model, which is its exact Hugging Face ID, so
+# that LLMLab could later serve it under the same name with this cluster as its burst (#764). It takes
+# text and images; an image comes inline, as a base64 data URL, since compute nodes may have no
+# internet.
+#
+# The checkpoint is pinned by a full commit ID and the engine by an image digest, because they make
+# up the deployment ID (HBEP-3, Deployment ID). The checkpoint is a looped mixture of experts
+# (Inkling2LoopForConditionalGeneration, 26B total and about 3.5B active), with NVFP4 and MXFP8
+# weights. vLLM runs it natively from v0.35.0 on, so the engine is Docker Hub's v0.35.0
+# multi-architecture index, not the v0.32.0 the other Sano examples use (the science agent's ruling
+# on #735, 16 Dec 2026). vLLM's recipe for it supports Ampere (SM80) with BF16 expert activations.
+#
+# Every engine flag is in the flags list below and nowhere else, so a later move to LLMLab's flags
+# changes this list alone. They are vLLM's recipe for this model with reasoning and tool calling on
+# (tensor-parallel-size 1, the inkling reasoning parser, auto tool choice and the inkling tool-call
+# parser), and max-model-len 262144, the recipe's cap on an 80 GB H100. The recipe's speculative
+# decoding and an FP8 KV cache are left out: neither is in LLMLab-like defaults. With
+# enable-auto-tool-choice, the Instance's start-up checks include a tool call.
+#
+# No expected-performance entry is measured for this deployment, so the gate records only. The
+# workload is the other Sano examples' shapes.
+apiVersion: hpcburst.groundnuty.github.io/v1alpha1
+kind: ModelDeployment
+metadata:
+  name: sano-inkling-2-mini
+  namespace: default
+spec:
+  model: thinkingmachines/Inkling-2-Mini
+  source:
+    served:
+      checkpoint:
+        repository: thinkingmachines/Inkling-2-Mini
+        revision: 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c
+      engine:
+        name: vllm
+        version: 0.35.0
+        image: docker.io/vllm/vllm-openai
+        imageDigest: sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+      flags:
+        - name: max-model-len
+          value: "262144"
+        - name: tensor-parallel-size
+          value: "1"
+        - name: enable-auto-tool-choice
+          value: "true"
+        - name: tool-call-parser
+          value: inkling
+        - name: reasoning-parser
+          value: inkling
+  instances: 1
+  overAllocation: 0
+  providers:
+    names:
+      - sano-a100
+  # Release the Allocation when it has hosted no Instance for this long. The default, Keep,
+  # holds it until its hard end, which on a shared grant is rarely what a first trial wants.
+  retentionPolicy:
+    mode: ReleaseWhenIdle
+    idleLimit: 30m
+  workload:
+    contextTokens:
+      short: 256
+      typical: 1024
+      longest: 28672
+    outputTokens:
+      typical: 128
+      longest: 1024
+    targetSessions: 8
