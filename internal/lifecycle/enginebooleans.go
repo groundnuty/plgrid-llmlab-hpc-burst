@@ -294,6 +294,9 @@ func swapEnableDisable(name string) string {
 // booleanRules are the boolean rules in force for one engine image.
 type booleanRules struct {
 	kinds map[string]booleanKind
+	// inverses maps each inverse name of the image's parser to the flag it
+	// negates (the dump's inverseNames).
+	inverses map[string]string
 	// digest is the image digest the spec names.
 	digest string
 	// dump is true when a file records this image's own parser. When it is
@@ -306,11 +309,11 @@ type booleanRules struct {
 // one, else the pinned image's.
 func (d *booleanDumps) forImage(digest string) booleanRules {
 	if f := d.byDigest[digest]; f != nil {
-		return booleanRules{kinds: f.kinds, digest: digest, dump: true}
+		return booleanRules{kinds: f.kinds, inverses: f.inverses, digest: digest, dump: true}
 	}
 	rules := booleanRules{digest: digest}
 	if f := d.byDigest[pinnedEngineImageDigest]; f != nil {
-		rules.kinds = f.kinds
+		rules.kinds, rules.inverses = f.kinds, f.inverses
 	}
 	return rules
 }
@@ -326,7 +329,13 @@ func (d *booleanDumps) forImage(digest string) booleanRules {
 //     spelling of the name (_ or -): an ordered "true" then "false" must not
 //     leave the first in force, and a store_true has no way to say "false";
 //   - "false" on any boolean when the image has no dump file of its own, since
-//     it renders by kind and the pinned image's kind may not be that engine's.
+//     it renders by kind and the pinned image's kind may not be that engine's;
+//   - an inverse name of the image's parser (HBEP-3, the refused spellings,
+//     amended 2026-12-16, #817): from vLLM v0.35.0, --disable-<x> negates
+//     --enable-<x> and the reverse, a second spelling of one setting, so two
+//     spellings would give two deployment IDs. The refusal names the flag to
+//     give instead. A name the dump lists as a flag in its own right is no
+//     inverse (the dump leaves it out), so it stays valid.
 //
 // A flag the list does not classify as a boolean is not touched: it renders
 // as --name=value, "false" included.
@@ -334,6 +343,9 @@ func refuseBooleans(flags []v1alpha1.EngineFlag, r booleanRules) error {
 	seen := map[string]bool{}
 	for _, f := range flags {
 		name := flagName(f.Name)
+		if of, ok := r.inverses[name]; ok {
+			return refuse("engine flag %s is another spelling of %s on this engine image (its parser takes --%s as --no-%s), so it is refused as an alias: give %s instead, with the opposite value (HBEP-3, the refused spellings, amended 2026-12-16)", f.Name, of, name, of, of)
+		}
 		if _, ok := r.kinds[name]; !ok {
 			continue
 		}
