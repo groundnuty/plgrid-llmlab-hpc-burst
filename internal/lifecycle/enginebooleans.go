@@ -108,6 +108,7 @@ var expectedBooleanDumps = map[string]string{
 	pinnedEngineImageDigest: "b28cfc0bf7377849edceaf8b11f600c57af7318853d9113e2d712a6d9f67dda1", // vLLM 0.32.0
 	"sha256:ffb2d59b1c059a5bd8d781320c9f5189de8293693b7d95da54befddaa54abf52": "a8156f8cdab52cc75434673475be1fd5ba7b2a9181e197d011ebc15016917ab2", // vLLM 0.26.0
 	"sha256:7764931211e5b408a10d6e289ab9eca8d6ecd105e9239cb2d528c2c4d0ad67b0": "bcdb680f8bc7e8b1471df7519cf69b656d35aa241c971406abd83857bd088f1d", // vLLM 0.15.0
+	"sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56": "51c791e15758e185959b1e91aefa13b0dcac48e3c3e4c4ea8051afd63a85c000", // vLLM 0.35.0
 }
 
 // mustLoadBooleanDumps loads the dumps under dir and panics on any problem or

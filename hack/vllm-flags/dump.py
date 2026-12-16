@@ -20,7 +20,13 @@ three kinds:
   store_false            argparse's _StoreFalseAction
   BooleanOptionalAction  argparse.BooleanOptionalAction, recorded under its
                          positive name; the --no- strings it generates are
-                         dropped
+                         dropped. From vLLM v0.35.0 on, vLLM's parser makes
+                         every such option its subclass EnableDisableAction
+                         (vllm/utils/argparse_utils.py), which keeps --no-x and
+                         adds an inverse name, --disable-x for --enable-x and
+                         --enable-x for --disable-x. That exact class is this
+                         kind too: only its given names are recorded, and its
+                         inverse names are probed (below) but not recorded
 
 It FAILS (non-zero exit, with a message) on anything it does not model: any
 other action that takes no value, a store_true whose default is not False, a
@@ -37,6 +43,9 @@ parses, with the real parse_args (the top-level parser with "serve" first, as
   --no-x       must parse and set the dest to False for a BooleanOptionalAction,
                and must FAIL for the other two kinds
   --x=true     must FAIL (this is the bug the data file exists to avoid)
+
+and, for each inverse name y of an EnableDisableAction, `--y` must parse and set
+the dest to False, and `--y=true` must FAIL.
 
 Any surprise fails the run.
 
@@ -103,6 +112,19 @@ class _Captured(BaseException):
     """Raised by the patched parse_args once the top-level parser is in hand."""
 
 
+def is_enable_disable(action):
+    """Whether action is vLLM's own EnableDisableAction (v0.35.0 on), by its exact class.
+
+    vllm/utils/argparse_utils.py defines it as a subclass of
+    argparse.BooleanOptionalAction and registers it in place of that class, so
+    every optional boolean of the serve parser is one. Only that class, by module
+    and name, counts: any other subclass is not modelled and fails the walk.
+    """
+    t = type(action)
+    return (t.__module__ == "vllm.utils.argparse_utils" and t.__qualname__ == "EnableDisableAction"
+            and issubclass(t, argparse.BooleanOptionalAction))
+
+
 def classify(action):
     """The boolean kind of an action, by its exact class, or None."""
     t = type(action)
@@ -110,9 +132,25 @@ def classify(action):
         return "store_true"
     if t is argparse._StoreFalseAction:
         return "store_false"
-    if t is argparse.BooleanOptionalAction:
+    if t is argparse.BooleanOptionalAction or is_enable_disable(action):
         return "BooleanOptionalAction"
     return None
+
+
+def negative_strings(action):
+    """An EnableDisableAction's negative option strings: its --no- twins and its inverse names."""
+    neg = getattr(action, "negative_option_strings", None)
+    if not isinstance(neg, (set, frozenset)) or not neg:
+        raise Failure("EnableDisableAction %s has no negative_option_strings: its shape is not the one modelled" % list(action.option_strings))
+    return neg
+
+
+def inverse_names(action):
+    """The inverse names of an EnableDisableAction (the --disable-x of an --enable-x, and back), without "--"."""
+    if not is_enable_disable(action):
+        return []
+    neg = negative_strings(action)
+    return [o[2:] for o in action.option_strings if o in neg and not o.startswith("--no-")]
 
 
 def long_names(action, kind):
@@ -123,7 +161,12 @@ def long_names(action, kind):
     when the string with that prefix removed is also an option string.
     """
     opts = list(action.option_strings)
-    if kind == "BooleanOptionalAction":
+    if is_enable_disable(action):
+        # Its option_strings are what its help shows: the given names and their inverses (or, with no
+        # inverse, the given names and their --no- twins). The given names are those that do not negate.
+        neg = negative_strings(action)
+        opts = [o for o in opts if o not in neg]
+    elif kind == "BooleanOptionalAction":
         have = set(opts)
         opts = [o for o in opts if not (o.startswith("--no-") and "--" + o[5:] in have)]
     return [o[2:] for o in opts if o.startswith("--") and len(o) > 2]
@@ -168,8 +211,12 @@ def walk(serve):
         if action.dest in dest_owner:
             raise Failure("two boolean actions share the dest %r: %s and %s" % (action.dest, dest_owner[action.dest], names))
         dest_owner[action.dest] = names
+        inverses = inverse_names(action)
+        for n in inverses:
+            if not NAME_RE.match(n):
+                raise Failure("inverse name %r is not lower-case letters, digits and '-'" % n)
         for n in names:
-            rows.append({"name": n, "kind": kind, "default": default, "dest": action.dest})
+            rows.append({"name": n, "kind": kind, "default": default, "dest": action.dest, "inverses": inverses})
     rows.sort(key=lambda r: r["name"])
     seen = set()
     for r in rows:
@@ -273,6 +320,15 @@ def probe_rows(top, rows):
         ns, _ = parse(top, [MODEL, "--%s=true" % n])
         if ns is not None:
             bad.append("--%s=true parsed: the bug this file exists for is not reproduced" % n)
+        for y in r.get("inverses", []):
+            ns, why = parse(top, [MODEL, "--" + y])
+            if ns is None:
+                bad.append("inverse --%s of --%s did not parse: %s" % (y, n, why))
+            elif getattr(ns, dest, "<missing>") is not False:
+                bad.append("inverse --%s of --%s left %s = %r, want False" % (y, n, dest, getattr(ns, dest, "<missing>")))
+            ns, _ = parse(top, [MODEL, "--%s=true" % y])
+            if ns is not None:
+                bad.append("inverse --%s=true parsed" % y)
     if bad:
         raise Failure("probe: %d surprises:\n  %s" % (len(bad), "\n  ".join(bad[:40])))
 
@@ -517,6 +573,9 @@ def main():
         print("dump.py: vllm %s, python %s, %d boolean names %s; probe passed" % (vllm.__version__, platform.python_version(), len(rows), counts), file=sys.stderr)
         boa = argparse.BooleanOptionalAction
         print("dump.py: the optional-boolean class is %s.%s" % (boa.__module__, boa.__qualname__), file=sys.stderr)
+        inv = sorted({y for r in rows for y in r.get("inverses", [])})
+        if inv:
+            print("dump.py: %d inverse names probed and not recorded (EnableDisableAction): %s" % (len(inv), " ".join(inv)), file=sys.stderr)
         return 0
     except Failure as e:
         print("dump.py: FAIL: %s" % e, file=sys.stderr)

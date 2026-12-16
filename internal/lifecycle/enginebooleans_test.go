@@ -450,6 +450,7 @@ var shippedDumpDigests = map[string]string{
 	"0.32.0": testPinnedDigest,
 	"0.26.0": "sha256:ffb2d59b1c059a5bd8d781320c9f5189de8293693b7d95da54befddaa54abf52",
 	"0.15.0": "sha256:7764931211e5b408a10d6e289ab9eca8d6ecd105e9239cb2d528c2c4d0ad67b0",
+	"0.35.0": testV0350Digest,
 }
 
 // TestEveryShippedDumpIsItsImageAndSaysHowItWasMade: each file holds the digest
@@ -518,6 +519,51 @@ func TestTheV0260DumpIsSelectedByItsDigest(t *testing.T) {
 	}
 }
 
+// testV0350Digest is Docker Hub's index digest of vllm/vllm-openai:v0.35.0, the
+// engine the science agent ruled for Inkling-2-Mini on #735 (16 Dec 2026), typed
+// here from the registry's answer and not read from the code under test.
+const testV0350Digest = "sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56"
+
+// TestTheV0350DumpIsSelectedByItsDigest: the v0.35.0 image's own file decides
+// for a spec on that image. The kinds are typed by hand from v0.35.0's installed
+// source, read from the image itself: a bool field gets
+// argparse.BooleanOptionalAction (vllm/engine/arg_utils.py:386-388), which
+// vLLM's parser registers as its subclass EnableDisableAction
+// (vllm/utils/argparse_utils.py:120 and :179), whose --no-<name> still parses
+// (:121-125); enable-log-requests names that class itself (arg_utils.py:3326-3327);
+// disable-log-stats (arg_utils.py:1960-1961) and headless
+// (vllm/entrypoints/common/cli_args.py:465-466) stay plain store_true. The
+// inverse names EnableDisableAction adds (--disable-x for --enable-x, and back,
+// argparse_utils.py:127-140) are probed by the generator and not recorded, so
+// they stay unclassified.
+func TestTheV0350DumpIsSelectedByItsDigest(t *testing.T) {
+	d := engineBooleanDumps.byDigest[testV0350Digest]
+	if d == nil {
+		t.Fatal("no dump for the 0.35.0 image")
+	}
+	for _, name := range []string{"trust-remote-code", "enable-auto-tool-choice", "enable-prefix-caching", "enable-chunked-prefill",
+		"disable-custom-all-reduce", "enable-log-requests", "enforce-eager", "enable-expert-parallel"} {
+		if d.kinds[name] != kindOptionalBoolean {
+			t.Errorf("0.35.0: %s has kind %q, want BooleanOptionalAction", name, d.kinds[name])
+		}
+	}
+	for _, name := range []string{"disable-log-stats", "headless"} {
+		if d.kinds[name] != kindStoreTrue {
+			t.Errorf("0.35.0: %s has kind %q, want store_true", name, d.kinds[name])
+		}
+	}
+	for _, name := range []string{"disable-auto-tool-choice", "disable-prefix-caching", "enable-custom-all-reduce"} {
+		if k, ok := d.kinds[name]; ok {
+			t.Errorf("0.35.0: the inverse name %s is recorded with kind %q; only given names are", name, k)
+		}
+	}
+	got := boolArgs(t, boolMD(testV0350Digest, specFlag("enable-auto-tool-choice", "true"), specFlag("enable-chunked-prefill", "false"),
+		specFlag("disable-log-stats", "false"), specFlag("trust-remote-code", "true")))
+	if want := []string{"--enable-auto-tool-choice", "--no-enable-chunked-prefill", "--trust-remote-code"}; !slices.Equal(got, want) {
+		t.Errorf("on the 0.35.0 image: %q, want %q", got, want)
+	}
+}
+
 // shippedFiles is the embedded dump files as a MapFS the loader can read, for
 // a test to change.
 func shippedFiles(t *testing.T) fstest.MapFS {
@@ -551,7 +597,7 @@ func TestTheShippedDumpSetIsPinned(t *testing.T) {
 		f0320   = "vllm-0.32.0.json"
 		rowName = `"calculate-kv-scales"`
 	)
-	// The pinned table holds the three typed digests and a lowercase hex sum for each.
+	// The pinned table holds the typed digests and a lowercase hex sum for each.
 	if len(expectedBooleanDumps) != len(shippedDumpDigests) {
 		t.Errorf("%d pinned dumps, %d typed in this test", len(expectedBooleanDumps), len(shippedDumpDigests))
 	}
@@ -588,7 +634,7 @@ func TestTheShippedDumpSetIsPinned(t *testing.T) {
 			}
 			m[f0260] = &fstest.MapFile{Data: []byte(strings.Join(kept, "\n"))}
 		}, []string{"checksum differs", v0260}},
-		{"an extra fourth file", func(t *testing.T, m fstest.MapFS) { m["vllm-9.9.9.json"] = &fstest.MapFile{Data: second0(t)} }, []string{"not expected", second}},
+		{"an extra file", func(t *testing.T, m fstest.MapFS) { m["vllm-9.9.9.json"] = &fstest.MapFile{Data: second0(t)} }, []string{"not expected", second}},
 		{"the 0.26.0 file's imageDigest changed", func(_ *testing.T, m fstest.MapFS) {
 			m[f0260] = &fstest.MapFile{Data: []byte(strings.Replace(string(m[f0260].Data), v0260, other, 1))}
 		}, []string{"missing", v0260, "not expected", other}},
