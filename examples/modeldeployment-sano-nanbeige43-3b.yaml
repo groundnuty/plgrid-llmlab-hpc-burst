@@ -5,15 +5,21 @@
 #
 # The checkpoint is pinned by a full commit ID and the engine by an image digest, because they make
 # up the deployment ID (HBEP-3, Deployment ID). The checkpoint is a looped transformer
-# (NanbeigeForCausalLM) with its own modeling code, so vLLM v0.32.0, the multi-architecture index
-# the other Sano examples use, runs it through its Transformers backend with trust-remote-code.
+# (NanbeigeForCausalLM) with its own modeling code, which vLLM runs through its Transformers backend
+# with trust-remote-code. The engine is Docker Hub's v0.35.0 multi-architecture index: on v0.32.0, the
+# other Sano examples' engine, the engine stops at its KV cache setup, because its layer ordering takes
+# one integer from each attention layer's name and the checkpoint's per-pass layers carry two
+# (vllm/v1/worker/utils.py, bind_kv_cache_to_layers; seen live on Sano, #735, 16 Dec 2026). v0.35.0's
+# binding no longer orders by that index (the science agent's ruling on #735: v0.35.0 if v0.32.0 fails).
 #
 # Every engine flag is in the flags list below and nowhere else, so a later move to LLMLab's flags
 # changes this list alone. They are the model card's vLLM command (tensor-parallel-size 1, auto tool
 # choice, the qwen3 reasoning parser and the qwen3_coder tool-call parser) with trust-remote-code,
-# and max-model-len 131072, the card's output budget for reasoning and chat. The card's
-# --gpu-memory-utilization 0.8 is left out: the engine's own default applies, as on the other Sano
-# examples. With enable-auto-tool-choice, the Instance's start-up checks include a tool call.
+# and max-model-len 131072, the card's output budget for reasoning and chat. gpu-memory-utilization is
+# 0.92, v0.32.0's default, set here because, left unset, v0.35.0's extensible KV cache budgets the
+# whole GPU (vllm/config/cache.py, resolved_gpu_memory_utilization; the science agent's ruling on #735,
+# 16 Dec 2026); it is a capacity setting, not a deployment-ID input. The card's own 0.8 is not used.
+# With enable-auto-tool-choice, the Instance's start-up checks include a tool call.
 #
 # No expected-performance entry is measured for this deployment, so the gate records only. The
 # workload is the other Sano examples' shapes.
@@ -31,14 +37,16 @@ spec:
         revision: 2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12
       engine:
         name: vllm
-        version: 0.32.0
+        version: 0.35.0
         image: docker.io/vllm/vllm-openai
-        imageDigest: sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34
+        imageDigest: sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
       flags:
         - name: max-model-len
           value: "131072"
         - name: tensor-parallel-size
           value: "1"
+        - name: gpu-memory-utilization
+          value: "0.92"
         - name: trust-remote-code
           value: "true"
         - name: enable-auto-tool-choice

@@ -35,7 +35,7 @@ var dryModelFacts = map[string]struct {
 	maxModelLen   int64
 	engineVersion string
 }{
-	SanoModelNanbeigeName: {131072, "0.32.0"},
+	SanoModelNanbeigeName: {131072, "0.35.0"},
 	SanoModelInklingName:  {262144, "0.35.0"},
 }
 
