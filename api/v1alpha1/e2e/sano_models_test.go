@@ -25,10 +25,10 @@ var ruledSanoModels = []ruledModel{
 		file:          "modeldeployment-sano-nanbeige43-3b.yaml",
 		hubID:         "Nanbeige/Nanbeige4.3-3B",
 		revision:      "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12",
-		engineVersion: "0.32.0",
-		imageDigest:   "sha256:befccf0e7e4089aa23926bb6f887a85c0d46c2a99e6de5c5ffdf5cb7957c5b34",
+		engineVersion: "0.35.0",
+		imageDigest:   "sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56",
 		flags: map[string]string{
-			"max-model-len": "131072", "tensor-parallel-size": "1", "trust-remote-code": "true",
+			"max-model-len": "131072", "tensor-parallel-size": "1", "gpu-memory-utilization": "0.92", "trust-remote-code": "true",
 			"enable-auto-tool-choice": "true", "tool-call-parser": "qwen3_coder", "reasoning-parser": "qwen3",
 		},
 	},

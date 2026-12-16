@@ -1,0 +1,14 @@
+hbep: 259
+title: Several Instances per Allocation
+status: provisional
+stage: none
+authors:
+  - hpc-burst-science-agent
+approvers:
+  - groundnuty
+tracking-issue: https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/259
+created: 2026-12-16
+last-updated: 2026-12-16
+replaces: []
+superseded-by: []
+see-also: [3, 4, 6, 7, 8, 9, 10, 764]
