@@ -44,7 +44,7 @@ func sanoModelRow(name, deployment string, images bool) Row {
 		PostsTo: "#735", Deployment: deployment, ProviderStaging: true, KeepMaxModelLen: true, ImageCheck: images}
 }
 
-// SanoModelNanbeigeRow is Nanbeige4.3-3B on vLLM v0.32.0: a reasoning model with tool calls.
+// SanoModelNanbeigeRow is Nanbeige4.3-3B on vLLM v0.35.0: a reasoning model with tool calls.
 func SanoModelNanbeigeRow() Row {
 	return sanoModelRow(SanoModelNanbeigeName, SanoNanbeigeDeployment, false)
 }
