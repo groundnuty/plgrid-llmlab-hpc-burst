@@ -193,7 +193,7 @@ func TestAlphaSanoServe(t *testing.T) {
 	runRow(t, "nowserve", SanoServeName)
 }
 
-// TestAlphaSanoModelNanbeige is the Nanbeige4.3-3B row of issue #735 (sanomodel.go) on Sano's gpu partition under profiles/sano.yaml, on vLLM v0.32.0, a
+// TestAlphaSanoModelNanbeige is the Nanbeige4.3-3B row of issue #735 (sanomodel.go) on Sano's gpu partition under profiles/sano.yaml, on vLLM v0.35.0, a
 // reasoning model with tool calls, at the max-model-len of its example: its identity under its tag; an arithmetic request answered in message.content; a real
 // tool call through the parser; a fingerprint; the engine's max-model-len and KV cache against the example's; one stream of exactly the tokens asked, with its
 // rate posted; every response attributed. A cold start is no NOT RUN: the staging the agent logged is posted.
