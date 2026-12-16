@@ -37,30 +37,31 @@ The owner, 16 Dec 2026: "what would be important for us maybe to have abstractio
 These are steps S0 to S5.
 
 - **S0, declare.** A deployment declares, per GPU of its Instance, the GPU memory it needs: its weights, plus the smallest cache it accepts. For example, Nanbeige4.3-3B declares 24 GiB per GPU and Inkling-2-Mini 48 GiB, both on one GPU. A deployment that declares nothing asks for whole GPUs, as today.
-- **S1, pack.** When such a deployment needs an Instance, the framework first looks for an Allocation of the same Provider and accelerator class with enough free memory on as many GPUs as the Instance needs, where the checkpoint and the engine image are staged. Only when none has room does it submit a new Allocation, sized by the Provider's profile, and the room left over stays claimable.
+- **S1, pack.** When such a deployment needs an Instance, the framework first looks for a running Allocation of the same Provider and accelerator class with enough free GPU memory on as many GPUs as the Instance needs, and enough lease left to serve before its drain starts (HBEP-7). The agent stages the checkpoint and image after placement, as today. Only when no Allocation has room does it submit a new one, sized by the Provider's profile as today (whole GPUs), and the room left over stays claimable.
 - **S2, serve.** Each Instance runs its own engine, capped at its declared share, on the GPUs it was given. Each is verified, warmed, checked for health and restarted on its own, as today. A restart of one doesn't stop the others.
 - **S3, claim.** A deployment that opts in may claim the free room of a running Allocation, instead of waiting in the queue for a new job. That's the owner's "some other resource can claim what they failed to claim".
 - **S4, free.** When an Instance ends (its deployment's end time, a scale-down, or a failure that isn't retried), its share is freed and is claimable at once. An Allocation with no Instance left follows the retention policy, as today (HBEP-7).
-- **S5, lease end.** When a shared Allocation's lease nears its end, each Instance's replacement is planned on its own, into another Allocation with room or a new one, under HBEP-7's handover rules.
+- **S5, lease end.** When a shared Allocation's lease nears its end, its Instances' replacements are planned together, packed into one replacement Allocation where they fit, so co-tenants share one replacement slot rather than one each. HBEP-7's handover rules otherwise apply per Instance.
 
 ### Notes, constraints and caveats
 
 - **No hard walls.** Without MIG or MPS, engines on one GPU are kept apart only by their caps. A spike in one, such as a large image request, can exhaust the GPU for the other. The caps leave headroom, and a failed engine is restarted on its own.
 - **Shared compute.** Engines on one GPU share its streaming multiprocessors, so each one's speed depends on its neighbours. A speed reference (`expectedPerformance`) is valid only for the sharing it was measured with.
-- **Shared fate.** If the job ends or fails, every Instance in it goes down at once, and each is replaced on its own.
+- **Shared fate.** If the job ends or fails, every Instance in it goes down at once. One Instance's host memory can push the whole job over its limit (`OUT_OF_MEMORY`), which ends every co-tenant, so declared host memory matters as much as GPU memory.
 - **The engine's memory profiling.** vLLM sizes its cache from what it sees free on the GPU. With another engine already there, the cap has to be explicit, and engines may need to start one at a time. From vLLM v0.35.0 an unset cap means the whole GPU (#735, 16 Dec 2026), so every shared engine must set one.
 
 ### Requirements
 
 | # | Requirement | Owner |
 |---|---|---|
-| R1 | **A declared share:** GPU memory per GPU of the Instance, and the job's CPUs and memory in proportion. No declaration means whole GPUs, as today. | HBEP-3, HBEP-7 |
-| R2 | **The Allocation as a pool:** its GPUs and their free memory, tracked by the controller and never oversubscribed; each Instance gets named GPUs. | HBEP-7 |
-| R3 | **Packing:** an Instance goes into an Allocation with room (the same Provider and accelerator class, and its files staged) before a new one is submitted. | HBEP-7, HBEP-4 |
+| R1 | **A declared share:** GPU memory per GPU of the Instance, plus the host memory and CPUs it needs inside the job. No declaration means whole GPUs, as today. The job is still submitted with whole GPUs and its profile's CPUs and memory, so the shares are checked against what the job holds; nothing is resized after submission. | HBEP-3, HBEP-7 |
+| R2 | **The Allocation as a pool:** its GPUs, their free memory and its free host memory and CPUs, tracked by the controller and never oversubscribed, with decisions on one Allocation serialized across every deployment that shares it. Each Instance gets named GPUs. **GPU memory must be known before placement:** the PlatformProfile records each accelerator class's GPU memory (an A100 is 40 GB on Athena and 80 GB on Sano), so an oversized share is refused before submission. | HBEP-7, HBEP-4 |
+| R2a | **Ownership:** an Allocation is no longer one ModelDeployment's. Its Instances each belong to their deployment, and the Allocation is released only when it holds none, under its retention policy, so deleting one deployment never releases its co-tenants. | HBEP-3, HBEP-7, HBEP-11 |
+| R3 | **Packing:** an Instance goes into a running Allocation with room (the same Provider and accelerator class, and enough lease left before its drain) before a new one is submitted. | HBEP-7, HBEP-4 |
 | R4 | **The engine's cap:** each engine is started capped at its share, explicitly, whatever its engine version's default. The cap isn't a deployment-ID input. | HBEP-7, HBEP-3 |
 | R5 | **Lifecycle per Instance:** verification, warm-up, health, restart rungs and handover per Instance in a shared Allocation, and the Allocation released only when it's empty. | HBEP-7 |
-| R6 | **Claiming free room,** for deployments that opt in, with HBEP-10's approval rules where a claim could take room another deployment is waiting for. | HBEP-7, HBEP-10 |
-| R7 | **Reaching each Instance:** each Instance's serving path through its Allocation's one dial-home connection, in every dial-home mode, so a shared Allocation adds no relays. | HBEP-6 |
+| R6 | **Claiming free room,** for deployments that opt in. A claim only adds capacity and never evicts a co-tenant, so it needs no approval (HBEP-10 approves only what lowers capacity). It amends HBEP-7's repurposing rules (open questions 7 and 14), which today allow a model change only under their cost rule and approval. | HBEP-7 |
+| R7 | **Reaching each Instance:** each Instance keeps its own tunnel processes (its `frpc`, and its bulk path's), as today, so one model's stream never waits behind another's and adding or removing an Instance cuts no sibling's stream. In host-dialed mode they share the Allocation's one pair of relays, so a shared Allocation adds no relays. | HBEP-6 |
 | R8 | **Signals and accounting:** each Allocation's free room, per-Instance signals as today, and GPU-hours split by share. | HBEP-8, HBEP-9 |
 
 ### Risks and mitigations
@@ -73,7 +74,7 @@ These are steps S0 to S5.
 
 1. **The unit of a share:** GPU memory per GPU (proposed), or a fraction of a GPU. Memory survives a change of GPU model; a fraction doesn't.
 2. **Who packs:** the lifecycle controller (proposed), which already plans Allocations, or the Provider's controller.
-3. **The agent:** one allocation agent per Allocation, running several engines (proposed), or one agent per Instance.
+3. **The agent:** one allocation agent per Allocation, running several engines and their tunnel processes. One agent per Instance is ruled out: it would break the Allocation's single relay socket and the agent's identity for requeue detection (HBEP-6, HBEP-7).
 4. **Claiming:** automatic for deployments that opt in (proposed), or each claim approved (HBEP-10).
 5. **Engine start order:** one at a time, each with an explicit cache size, or in parallel with explicit caps.
 6. **Contended room:** who gets free room when several deployments want it. The oldest waiting request first (proposed).
@@ -135,7 +136,7 @@ None new. The engine's own memory cap (vLLM's `--gpu-memory-utilization`, or an 
 
 ## Implementation history
 
-- 2026-12-16: provisional, from the owner's direction of the same day.
+- 2026-12-16: provisional, from the owner's direction of the same day. Revised by its Gemini Carbon round (PR #825): staging after placement; GPU memory in the profile; whole-GPU submission with checked host shares; per-Instance tunnels; Allocation ownership by its Instances; claiming without approval as an amendment of repurposing; the remaining-lease gate; and shared replacement Allocations.
 
 ## Amendments
 
