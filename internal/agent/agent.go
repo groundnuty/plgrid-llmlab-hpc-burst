@@ -54,6 +54,11 @@ type Options struct {
 	// (agentapi.AllocationCacheDirName); the agent creates it and binds it
 	// into every worker (WorkerExec).
 	CacheDir string
+	// HomeDir is the engines' home directory, in the Allocation's directory
+	// (agentapi.AllocationEngineHomeDirName), a sibling of CacheDir and never
+	// inside a directory bound into the container; the agent creates and checks
+	// it before every launch (ensureEngineHome) and binds it as the worker's HOME.
+	HomeDir string
 	// Registration is what the agent registers with.
 	Registration agentapi.RegisterRequest
 	// BaseEnv is the environment apptainer runs with, before the launch's

@@ -155,6 +155,14 @@ const (
 // directory, removes with it (science-agent ruling, 1 Nov 2026, issue #125).
 const AllocationCacheDirName = "cache"
 
+// AllocationEngineHomeDirName is the engines' home directory inside the
+// Allocation's directory, bound as the worker's HOME (the science agent's
+// ruling of 16 Dec 2026, issue #735). It is a sibling of the cache directory,
+// never inside a directory bound into the container, so nothing the engine runs
+// can replace it with a symlink; teardown removes it with the Allocation's
+// directory.
+const AllocationEngineHomeDirName = "engine-home"
+
 // WorkerName returns the name of an Instance's i-th worker: worker-<i>. It
 // equals v1alpha1.WorkerName, which names the worker's restart-generation
 // annotation.

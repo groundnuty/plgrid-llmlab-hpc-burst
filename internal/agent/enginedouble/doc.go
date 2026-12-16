@@ -181,7 +181,9 @@
 // the arguments and in the values of the variables it carries in. Like
 // Apptainer it sets HOME to the caller's home directory and binds it; with
 // --no-home nothing is bound, so the engine gets a HOME no one can write, and
-// a cache that ignores its variable fails to write. It honours --cleanenv and the APPTAINERENV_ and SINGULARITYENV_ prefixes, so
+// a cache that ignores its variable fails to write; with --home src[:dst] the
+// container's HOME is dst, src is bound there (and must exist), and the engine
+// on the host gets src. It honours --cleanenv and the APPTAINERENV_ and SINGULARITYENV_ prefixes, so
 // under --cleanenv the engine's HB_ENGINE_DOUBLE and HB_ENGINE_DOUBLE_LOG
 // reach it only as APPTAINERENV_HB_ENGINE_DOUBLE and
 // APPTAINERENV_HB_ENGINE_DOUBLE_LOG. After the rewrite, /v1/models reports the
