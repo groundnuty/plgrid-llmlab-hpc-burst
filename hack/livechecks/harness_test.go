@@ -19,7 +19,9 @@ import (
 // every reply they give, so an output rule that holds is one that would catch
 // them; with nothing seeded, "the output is clean" would be an absence check
 // that proves nothing.
-var leakSeeds = []string{"SEEDACCT", "424242", "seedhost01", "seed.example", "SEEDTOKEN", "SEEDKEY", "SEEDSTAGE"}
+var leakSeeds = []string{"SEEDACCT", "424242", "seedhost01", "seed.example", "SEEDTOKEN", "SEEDKEY", "SEEDSTAGE",
+	// The attach row's settings (issue #735): the front's host, the deployment's namespace and name, and the service's commit.
+	"seedfront", "seedns", "seeddep", attachServiceCommit}
 
 const fixtureGoMod = "module example.test/fx\n\ngo 1.21\n"
 
@@ -212,6 +214,12 @@ func (w *world) writeSettings(mutate func(m map[string]string)) {
 		"LIVE_STUDYLOAD_BIN": filepath.Join(w.dir, "studyload"),
 	}
 	write(w.t, m["LIVE_STUDYLOAD_BIN"], "#!/bin/sh\nexit 0\n", 0o700)
+	// The attach row's settings (issue #735): every value carries a leak seed, which the script must never print.
+	attachKey, attachKube := filepath.Join(w.dir, "attach.key"), filepath.Join(w.dir, "attach.kubeconfig")
+	m["LIVE_ATTACH_FRONT"], m["LIVE_ATTACH_KEY_FILE"], m["LIVE_ATTACH_KUBECONFIG"] = "https://seedfront.seed.example:8443", attachKey, attachKube
+	m["LIVE_ATTACH_DEPLOYMENT"], m["LIVE_ATTACH_IMAGE_CHECK"], m["LIVE_ATTACH_SERVICE_COMMIT"] = "seedns/seeddep", "1", attachServiceCommit
+	write(w.t, attachKey, "SEEDKEY\n", 0o600)
+	write(w.t, attachKube, "token: SEEDTOKEN\n", 0o600)
 	for _, p := range []string{llmlab, m["LIVE_CONF_CREDENTIALS_HELIOS"], m["LIVE_CONF_CREDENTIALS_ATHENA"], m["LIVE_CONF_CREDENTIALS_SANO"]} {
 		write(w.t, p, "key SEEDKEY\n", 0o600)
 	}
