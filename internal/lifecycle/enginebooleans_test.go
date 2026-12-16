@@ -397,6 +397,15 @@ func dumpJSON(digest, rows string) string {
 
 // TestTheLoaderRefusesWhatTheGeneratorWouldNotHaveWritten: static data is
 // strict, and a build without the pinned image's dump does not start.
+// dumpInvJSON is a dump with optional booleans enable-x and enable-v, a store_true disable-y, and the given
+// inverseNames rows.
+func dumpInvJSON(digest, inverses string) string {
+	flags := `{"name": "disable-y", "kind": "store_true", "default": false}, {"name": "enable-v", "kind": "BooleanOptionalAction", "default": null}, {"name": "enable-x", "kind": "BooleanOptionalAction", "default": false}`
+	j := dumpJSON(digest, flags)
+	i := strings.LastIndex(j, "}")
+	return j[:i] + `, "inverseNames": [` + inverses + `]}`
+}
+
 func TestTheLoaderRefusesWhatTheGeneratorWouldNotHaveWritten(t *testing.T) {
 	dig := func(c string) string { return "sha256:" + strings.Repeat(c, 64) }
 	ok := `{"name": "a-flag", "kind": "store_true", "default": false}`
@@ -417,6 +426,12 @@ func TestTheLoaderRefusesWhatTheGeneratorWouldNotHaveWritten(t *testing.T) {
 		{"two files for one digest", fstest.MapFS{"a.json": {Data: []byte(dumpJSON(dig("1"), ok))}, "b.json": {Data: []byte(dumpJSON(dig("1"), ok))}}, "also the digest"},
 		{"another format", fstest.MapFS{"a.json": {Data: []byte(strings.Replace(dumpJSON(dig("1"), ok), "booleans/1", "booleans/2", 1))}}, "format"},
 		{"no files", fstest.MapFS{"a.txt": {Data: []byte("x")}}, "no *.json"},
+		{"an inverse name that is also a flag", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "enable-x", "of": "enable-x"}`))}}, "also a flag"},
+		{"an inverse of a store_true flag", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "enable-y", "of": "disable-y"}`))}}, "no optional boolean"},
+		{"an inverse of no flag", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "disable-z", "of": "enable-z"}`))}}, "no optional boolean"},
+		{"an inverse that does not swap the prefix", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "disable-w", "of": "enable-x"}`))}}, "prefix swapped"},
+		{"unsorted inverse names", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), `{"name": "disable-x", "of": "enable-x"}, {"name": "disable-v", "of": "enable-v"}`))}}, "sorted"},
+		{"an empty inverseNames", fstest.MapFS{"a.json": {Data: []byte(dumpInvJSON(dig("1"), ``))}}, "present but empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := loadBooleanDumps(tc.fsys)
@@ -450,6 +465,7 @@ var shippedDumpDigests = map[string]string{
 	"0.32.0": testPinnedDigest,
 	"0.26.0": "sha256:ffb2d59b1c059a5bd8d781320c9f5189de8293693b7d95da54befddaa54abf52",
 	"0.15.0": "sha256:7764931211e5b408a10d6e289ab9eca8d6ecd105e9239cb2d528c2c4d0ad67b0",
+	"0.35.0": testV0350Digest,
 }
 
 // TestEveryShippedDumpIsItsImageAndSaysHowItWasMade: each file holds the digest
@@ -518,6 +534,72 @@ func TestTheV0260DumpIsSelectedByItsDigest(t *testing.T) {
 	}
 }
 
+// testV0350Digest is Docker Hub's index digest of vllm/vllm-openai:v0.35.0, the
+// engine the science agent ruled for Inkling-2-Mini on #735 (16 Dec 2026), typed
+// here from the registry's answer and not read from the code under test.
+const testV0350Digest = "sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56"
+
+// TestTheV0350DumpIsSelectedByItsDigest: the v0.35.0 image's own file decides
+// for a spec on that image. The kinds are typed by hand from v0.35.0's installed
+// source, read from the image itself: a bool field gets
+// argparse.BooleanOptionalAction (vllm/engine/arg_utils.py:386-388), which
+// vLLM's parser registers as its subclass EnableDisableAction
+// (vllm/utils/argparse_utils.py:120 and :179), whose --no-<name> still parses
+// (:121-125); enable-log-requests names that class itself (arg_utils.py:3326-3327);
+// disable-log-stats (arg_utils.py:1960-1961) and headless
+// (vllm/entrypoints/common/cli_args.py:465-466) stay plain store_true. The
+// inverse names EnableDisableAction adds (--disable-x for --enable-x, and back,
+// argparse_utils.py:127-140) are probed by the generator and not recorded, so
+// they stay unclassified.
+func TestTheV0350DumpIsSelectedByItsDigest(t *testing.T) {
+	d := engineBooleanDumps.byDigest[testV0350Digest]
+	if d == nil {
+		t.Fatal("no dump for the 0.35.0 image")
+	}
+	for _, name := range []string{"trust-remote-code", "enable-auto-tool-choice", "enable-prefix-caching", "enable-chunked-prefill",
+		"disable-custom-all-reduce", "enable-log-requests", "enforce-eager", "enable-expert-parallel"} {
+		if d.kinds[name] != kindOptionalBoolean {
+			t.Errorf("0.35.0: %s has kind %q, want BooleanOptionalAction", name, d.kinds[name])
+		}
+	}
+	for _, name := range []string{"disable-log-stats", "headless"} {
+		if d.kinds[name] != kindStoreTrue {
+			t.Errorf("0.35.0: %s has kind %q, want store_true", name, d.kinds[name])
+		}
+	}
+	// The inverse names are not flags of the file, and each is recorded apart with the flag it negates
+	// (HBEP-3, the refused spellings, amended 2026-12-16, #817), typed here by the class's rule
+	// (argparse_utils.py:127-140): --enable-x gains --disable-x, and --disable-x gains --enable-x.
+	for inverse, of := range map[string]string{"disable-auto-tool-choice": "enable-auto-tool-choice", "disable-prefix-caching": "enable-prefix-caching",
+		"disable-chunked-prefill": "enable-chunked-prefill", "enable-custom-all-reduce": "disable-custom-all-reduce"} {
+		if k, ok := d.kinds[inverse]; ok {
+			t.Errorf("0.35.0: the inverse name %s is a flag row with kind %q; only given names are", inverse, k)
+		}
+		if got := d.inverses[inverse]; got != of {
+			t.Errorf("0.35.0: inverse name %s negates %q in the file, want %q", inverse, got, of)
+		}
+	}
+	// A store_true flag has no inverse, and neither has an optional boolean without an enable-/disable- prefix.
+	for _, name := range []string{"enable-log-stats", "untrust-remote-code"} {
+		if of, ok := d.inverses[name]; ok {
+			t.Errorf("0.35.0: %s is recorded as the inverse of %s", name, of)
+		}
+	}
+	if len(d.inverses) != len(d.InverseNames) || len(d.inverses) == 0 {
+		t.Errorf("0.35.0: %d inverse names loaded from %d rows", len(d.inverses), len(d.InverseNames))
+	}
+	for _, v := range []string{"0.32.0", "0.26.0", "0.15.0"} {
+		if f := engineBooleanDumps.byDigest[shippedDumpDigests[v]]; f == nil || len(f.InverseNames) != 0 {
+			t.Errorf("vLLM %s: inverse names recorded, but its parser has no EnableDisableAction", v)
+		}
+	}
+	got := boolArgs(t, boolMD(testV0350Digest, specFlag("enable-auto-tool-choice", "true"), specFlag("enable-chunked-prefill", "false"),
+		specFlag("disable-log-stats", "false"), specFlag("trust-remote-code", "true")))
+	if want := []string{"--enable-auto-tool-choice", "--no-enable-chunked-prefill", "--trust-remote-code"}; !slices.Equal(got, want) {
+		t.Errorf("on the 0.35.0 image: %q, want %q", got, want)
+	}
+}
+
 // shippedFiles is the embedded dump files as a MapFS the loader can read, for
 // a test to change.
 func shippedFiles(t *testing.T) fstest.MapFS {
@@ -551,7 +633,7 @@ func TestTheShippedDumpSetIsPinned(t *testing.T) {
 		f0320   = "vllm-0.32.0.json"
 		rowName = `"calculate-kv-scales"`
 	)
-	// The pinned table holds the three typed digests and a lowercase hex sum for each.
+	// The pinned table holds the typed digests and a lowercase hex sum for each.
 	if len(expectedBooleanDumps) != len(shippedDumpDigests) {
 		t.Errorf("%d pinned dumps, %d typed in this test", len(expectedBooleanDumps), len(shippedDumpDigests))
 	}
@@ -588,7 +670,7 @@ func TestTheShippedDumpSetIsPinned(t *testing.T) {
 			}
 			m[f0260] = &fstest.MapFile{Data: []byte(strings.Join(kept, "\n"))}
 		}, []string{"checksum differs", v0260}},
-		{"an extra fourth file", func(t *testing.T, m fstest.MapFS) { m["vllm-9.9.9.json"] = &fstest.MapFile{Data: second0(t)} }, []string{"not expected", second}},
+		{"an extra file", func(t *testing.T, m fstest.MapFS) { m["vllm-9.9.9.json"] = &fstest.MapFile{Data: second0(t)} }, []string{"not expected", second}},
 		{"the 0.26.0 file's imageDigest changed", func(_ *testing.T, m fstest.MapFS) {
 			m[f0260] = &fstest.MapFile{Data: []byte(strings.Replace(string(m[f0260].Data), v0260, other, 1))}
 		}, []string{"missing", v0260, "not expected", other}},
