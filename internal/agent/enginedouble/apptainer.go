@@ -144,6 +144,7 @@ func apptainerExec(args []string) int {
 		binds    []bind
 		cleanEnv bool
 		noHome   bool
+		homeBind *bind // --home src[:dst]: src bound at dst, and dst is HOME
 		i        = 1
 	)
 	for ; i < len(args) && strings.HasPrefix(args[i], "-"); i++ {
@@ -166,6 +167,17 @@ func apptainerExec(args []string) int {
 					return refuse("exec: %v", err)
 				}
 				binds = append(binds, bs...)
+			}
+			if name == "--home" || name == "-H" {
+				src, dst, ok := strings.Cut(val, ":")
+				if !ok {
+					dst = src
+				}
+				if src == "" || dst == "" || !strings.HasPrefix(dst, "/") {
+					return refuse("exec: --home %q is not src[:dst]", val)
+				}
+				homeBind = &bind{src: src, dst: dst}
+				binds = append(binds, *homeBind)
 			}
 		default:
 			return refuse("exec: unknown flag %q", args[i])
@@ -198,6 +210,14 @@ func apptainerExec(args []string) int {
 	env = rewriteEnv(env, hidden, binds)
 	if noHome && home != "" {
 		env = setEnv(env, "HOME", noHomeDir)
+	}
+	// --home src:dst: the container's HOME is dst, where src is bound, so the child, on the host, gets src.
+	if noHome && homeBind != nil {
+		return refuse("exec: --no-home and --home together")
+	}
+	if homeBind != nil {
+		containerEnv = setEnv(containerEnv, "HOME", homeBind.dst)
+		env = setEnv(env, "HOME", homeBind.src)
 	}
 	rewritten := make([]string, len(cmdArgs)-1)
 	for k, a := range cmdArgs[1:] {

@@ -55,6 +55,10 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 	if err := os.MkdirAll(a.o.CacheDir, 0o700); err != nil {
 		return fail(fmt.Errorf("cache directory: %w", err))
 	}
+	// The engine's own home, bound as its HOME (WorkerExec.Args), checked before every launch.
+	if err := ensureEngineHome(a.o.HomeDir); err != nil {
+		return fail(fmt.Errorf("engine home directory: %w", err))
+	}
 	if err := writeChatTemplate(a.o.RunDir, in.launch); err != nil {
 		return fail(fmt.Errorf("chat template: %w", err))
 	}
@@ -64,6 +68,7 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 		CheckpointDir: in.ckptDir,
 		RunDir:        a.o.RunDir,
 		CacheDir:      a.o.CacheDir,
+		HomeDir:       a.o.HomeDir,
 		Launch:        in.launch,
 		Key:           in.key,
 		BaseEnv:       a.o.BaseEnv,

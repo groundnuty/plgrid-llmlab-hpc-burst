@@ -79,6 +79,7 @@ type harness struct {
 	runDir     string
 	stagingDir string
 	cacheDir   string // the Allocation's cache directory (Options.CacheDir)
+	homeDir    string // the engines' home directory (Options.HomeDir)
 	appLog     string // the fake apptainer's invocations
 	engLog     string // the engine double's starts and requests
 	aid        string
@@ -183,6 +184,7 @@ func newHarness(t *testing.T, o harnessOptions) *harness {
 		baseEnv = append(baseEnv, "HOME="+o.home)
 	}
 	h.cacheDir = filepath.Join(root, agentapi.AllocationCacheDirName)
+	h.homeDir = filepath.Join(root, agentapi.AllocationEngineHomeDirName)
 	files := map[string]string{"/org/model/resolve/" + strings.Repeat("c", 40) + "/" + defaultFile.Path: defaultContent}
 	for k, v := range o.hub {
 		files[k] = v
@@ -218,6 +220,7 @@ func newHarness(t *testing.T, o harnessOptions) *harness {
 		RunDir:               h.runDir,
 		LogDir:               root,
 		CacheDir:             h.cacheDir,
+		HomeDir:              h.homeDir,
 		Registration:         agentapi.RegisterRequest{RestartCount: o.restart, Node: "node-test", CPUArch: "x86_64"},
 		BaseEnv:              baseEnv,
 		Tunnel:               o.tunnel,
