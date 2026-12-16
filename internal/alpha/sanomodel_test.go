@@ -16,6 +16,26 @@ import (
 	"time"
 )
 
+// A third model is one constructor, a line in SanoModelRows and one in the registry, and the facts typed for the dry run: none of the three is left out unseen.
+func TestEverySanoModelRowIsRegisteredAndHasItsTypedFacts(t *testing.T) {
+	for _, m := range SanoModelRows() {
+		if r, ok := RowByName(m.Name); !ok || !reflect.DeepEqual(r, m) {
+			t.Errorf("%s is a model row and not, as it is, a row of the registry", m.Name)
+		}
+		if _, ok := dryModelFacts[m.Name]; !ok {
+			t.Errorf("%s has no typed facts in dryModelFacts (its example's max-model-len and engine version)", m.Name)
+		}
+		if !m.KeepMaxModelLen || m.Cluster != "sano" || m.PostsTo != "#735" {
+			t.Errorf("%s is not built by sanoModelRow: %+v", m.Name, m)
+		}
+	}
+	for _, r := range Rows() {
+		if IsSanoModel(r.Name) != (r.KeepMaxModelLen) {
+			t.Errorf("%s: IsSanoModel is %t and KeepMaxModelLen %t: the only rows that keep their example's max-model-len are the model rows", r.Name, IsSanoModel(r.Name), r.KeepMaxModelLen)
+		}
+	}
+}
+
 func TestTheModelRowsAreDeclaredAsTheRulingSays(t *testing.T) {
 	for _, c := range []struct {
 		name, deployment string

@@ -421,7 +421,7 @@ var rows = []Row{
 	SanoServeRow(),
 	// The model rows of issue #735 (sanomodel.go): a model of our own served on Sano through the agent path, proven by one flow of eight checks.
 	SanoModelNanbeigeRow(),
-	SanoModelInklingRow(),
+	SanoModelInklingRow(), // a model row is one constructor, one line here and one in SanoModelRows (sanomodel.go)
 	// The baseline row of HBEP-764's item 4 (baseline.go): Qwen3-VL-8B on Sano with LLMLab attached as HBEP-5's overflow, on today's code with no Workload.
 	BaselineRow(),
 	// Its Athena twin (baseline.go): the same flow on plgrid-now under profiles/athena-now.yaml, at the Athena cap.

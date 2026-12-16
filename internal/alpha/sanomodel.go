@@ -54,9 +54,18 @@ func SanoModelInklingRow() Row {
 	return sanoModelRow(SanoModelInklingName, SanoInklingDeployment, true)
 }
 
+// SanoModelRows are the model rows, in the order the registry runs them (rows.go). A model is one constructor above and one line here and in rows.go; the flow,
+// the verdict and the post take no model's name, and TestEverySanoModelRowIsRegisteredAndHasItsTypedFacts holds the lists together.
+func SanoModelRows() []Row { return []Row{SanoModelNanbeigeRow(), SanoModelInklingRow()} }
+
 // IsSanoModel says a row is a model row of this file; the dispatch of Run, WorstCase and the dry steps takes it with the other names.
 func IsSanoModel(name string) bool {
-	return name == SanoModelNanbeigeName || name == SanoModelInklingName
+	for _, r := range SanoModelRows() {
+		if r.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // modelReasoningCutWords say a thinking model's reply was cut at max_tokens before it finished (finish_reason "length"): a failure of its own, never a
