@@ -503,10 +503,10 @@ gpu-accounting-athena-now@@gpu-accounting-athena-now'
   'hack/live-checks.sh@@  [ -n "${HOST[$n]:-}" ] || return 1@@  [ "${SWAIT[$n]:--}" = - ] || [ "${SLOT[$n]:--}" != - ] || return 1'
   'hack/live-checks.sh@@  [ -n "${HOST[$n]:-}" ] || return 1@@  [ "${SWAIT[$n]:--}" = - ] || return 1'
   'hack/live-checks.sh@@  [ -n "${HOST[$n]:-}" ] || return 1@@  true'
-  'hack/live-checks.sh@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|beta-sano-llmlab-baseline) true ;; *) false ;; esac@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|beta-sano-llmlab-baseline) false ;; *) false ;; esac'
-  'hack/live-checks.sh@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|beta-sano-llmlab-baseline) true ;; *) false ;; esac@@  true'
-  # #735: the Sano serve row's first clock is cut at its deployment's first end (one job, no start wait), so its NOT RUN at that bound is accepted like a tunnel row's; without it a queue wait reads as FAIL.
-  'hack/live-checks.sh@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|beta-sano-llmlab-baseline) true ;; *) false ;; esac@@  ! first_end_marker || case $n in tunnel-hour-*) true ;; *) false ;; esac'
+  'hack/live-checks.sh@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|beta-sano-llmlab-baseline) true ;; *) false ;; esac@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|beta-sano-llmlab-baseline) false ;; *) false ;; esac'
+  'hack/live-checks.sh@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|beta-sano-llmlab-baseline) true ;; *) false ;; esac@@  true'
+  # #735: the Sano serve row's and the model rows' first clock is cut at its deployment's first end (one job, no start wait), so its NOT RUN at that bound is accepted like a tunnel row's; without it a queue wait reads as FAIL.
+  'hack/live-checks.sh@@  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|beta-sano-llmlab-baseline) true ;; *) false ;; esac@@  ! first_end_marker || case $n in tunnel-hour-*) true ;; *) false ;; esac'
   # #735, PR 1a: a Sano row (the alpha and the beta rows alike, the baseline row included) refuses ssh mode alone (its compute nodes have no home directory for ssh mode's key), in the config
   # and in the script; direct mode is taken, since the first study dials Sano in it. The rule widened back to "host-dialed alone" refuses direct; a rule that is never true takes ssh; a rule
   # that leaves the beta rows out takes ssh on the baseline row.

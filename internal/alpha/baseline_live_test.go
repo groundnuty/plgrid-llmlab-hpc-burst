@@ -149,9 +149,17 @@ func (b *liveBaseline) StartServed(ctx context.Context) (ServedReady, error) {
 
 // LoggedKV reads the engine's logged KV from engine-worker-0.log in the Allocation's directory over the run's ssh, as row A reads the agent's log. The
 // path, which holds the login and the staging directory, goes to no log.
-func (b *liveBaseline) LoggedKV(ctx context.Context) (int64, bool) {
-	r := b.r
-	tag := r.tagOf(b.in)
+func (b *liveBaseline) LoggedKV(ctx context.Context) (int64, bool) { return b.r.loggedKV(ctx, b.in) }
+
+// loggedKV is the engine's logged "GPU KV cache size" in tokens, from the engine's log of the Instance's job (the baseline row's and the model rows'): the
+// last such line of engine-worker-0.log, by engineKVLine, and ParseLoggedKV over what it prints. False when it could not be read.
+//
+// On vLLM v0.35.0 (the Inkling row's engine) the line is the same format string as on v0.32.0, "GPU KV cache size: N tokens, Maximum concurrency for M tokens
+// per request: X.XXx" (vllm/v1/core/kv_cache_utils.py:1218-1225 in v0.35.0), so engineKVLine and ParseLoggedKV need no second format. Two facts differ: it is
+// logged once, after the engine's warm-up rather than before it, so this read comes after the Instance is ready; and N is the same quantity as the
+// kv_cache_size_tokens label of the engine's metrics (kv_cache_utils.py:1212), which the agent reports as the Instance's status.kvCacheTokens.
+func (r *liveRun) loggedKV(ctx context.Context, in v1alpha1.Instance) (int64, bool) {
+	tag := r.tagOf(in)
 	if !tagRE.MatchString(tag) {
 		return 0, false
 	}

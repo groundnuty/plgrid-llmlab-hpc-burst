@@ -170,10 +170,13 @@ func liveWorld(cfg Config) (world, error) {
 	// GPU job where an end time admits it. Beta's over-allocation live criterion is a row of its own.
 	noExtra := int32(0)
 	md.Spec.OverAllocation = &noExtra
-	// A request near the 5-minute deadline needs room for its tokens.
-	for i, f := range md.Spec.Source.Served.Flags {
-		if f.Name == "max-model-len" {
-			md.Spec.Source.Served.Flags[i].Value = "32768"
+	// A request near the 5-minute deadline needs room for its tokens. A model row (Row.KeepMaxModelLen) keeps its example's own: it proves the model at the
+	// context its example asks for.
+	if !cfg.Row.KeepMaxModelLen {
+		for i, f := range md.Spec.Source.Served.Flags {
+			if f.Name == "max-model-len" {
+				md.Spec.Source.Served.Flags[i].Value = "32768"
+			}
 		}
 	}
 	r := cfg.Row
@@ -292,6 +295,9 @@ func (f failedSteps) BetaKeeper(context.Context, Plan) (KeeperObs, error) { retu
 func (f failedSteps) BetaBulk(context.Context, Plan) (BulkObs, error)     { return BulkObs{}, f.err }
 func (f failedSteps) Baseline(context.Context, Plan) (BaselineObs, error) {
 	return BaselineObs{}, f.err
+}
+func (f failedSteps) ModelServe(context.Context, Plan) (ModelServeObs, error) {
+	return ModelServeObs{}, f.err
 }
 func (f failedSteps) Ledger() Ledger              { return &BatchLedger{} }
 func (f failedSteps) Close(context.Context) error { return nil }

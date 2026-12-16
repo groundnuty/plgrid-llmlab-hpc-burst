@@ -60,9 +60,12 @@ var neverStartedBound = map[string]struct {
 	"alpha-athena-now-stage-qwen3-vl": {notRunStartWait10, true},
 	"beta-athena-now-llmlab-baseline": {notRunNowStartWait10, true},
 	// The Sano rows (issue #735): no one-job slot and no start wait, so the operator's wait in the queue is the first clock, as the Athena handover's.
-	"alpha-sano-stage":    {notRunPending2h, false},
-	"alpha-sano-serve":    {notRunPending2h, false},
-	"alpha-sano-handover": {notRunPending2h, false},
+	"alpha-sano-stage": {notRunPending2h, false},
+	"alpha-sano-serve": {notRunPending2h, false},
+	// The model rows (issue #735): one job like the serve row, with no start wait.
+	"alpha-sano-model-nanbeige": {notRunPending2h, false},
+	"alpha-sano-model-inkling":  {notRunPending2h, false},
+	"alpha-sano-handover":       {notRunPending2h, false},
 	// The baseline row (issue #764): a row of one job like the Sano serve row, with no start wait.
 	"beta-sano-llmlab-baseline": {notRunPending2h, false},
 }
@@ -301,6 +304,8 @@ var cannotTellLine = map[string]string{
 	"beta-athena-now-llmlab-baseline": "FAIL (exit status 1)",
 	"alpha-sano-stage":                "FAIL (exit status 1)",
 	"alpha-sano-serve":                "FAIL (exit status 1)",
+	"alpha-sano-model-nanbeige":       "FAIL (exit status 1)",
+	"alpha-sano-model-inkling":        "FAIL (exit status 1)",
 	"alpha-sano-handover":             "FAIL (exit status 1)",
 	"beta-sano-llmlab-baseline":       "FAIL (exit status 1)",
 }
