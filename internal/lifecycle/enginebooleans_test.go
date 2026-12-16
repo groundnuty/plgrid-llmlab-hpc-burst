@@ -400,7 +400,11 @@ func dumpJSON(digest, rows string) string {
 // dumpInvJSON is a dump with optional booleans enable-x and enable-v, a store_true disable-y, and the given
 // inverseNames rows.
 func dumpInvJSON(digest, inverses string) string {
-	flags := `{"name": "disable-y", "kind": "store_true", "default": false}, {"name": "enable-v", "kind": "BooleanOptionalAction", "default": null}, {"name": "enable-x", "kind": "BooleanOptionalAction", "default": false}`
+	return dumpInvJSONFlags(digest, `{"name": "disable-y", "kind": "store_true", "default": false}, {"name": "enable-v", "kind": "BooleanOptionalAction", "default": null}, {"name": "enable-x", "kind": "BooleanOptionalAction", "default": false}`, inverses)
+}
+
+// dumpInvJSONFlags is a dump with the given flag rows and inverseNames rows.
+func dumpInvJSONFlags(digest, flags, inverses string) string {
 	j := dumpJSON(digest, flags)
 	i := strings.LastIndex(j, "}")
 	return j[:i] + `, "inverseNames": [` + inverses + `]}`
@@ -597,6 +601,57 @@ func TestTheV0350DumpIsSelectedByItsDigest(t *testing.T) {
 		specFlag("disable-log-stats", "false"), specFlag("trust-remote-code", "true")))
 	if want := []string{"--enable-auto-tool-choice", "--no-enable-chunked-prefill", "--trust-remote-code"}; !slices.Equal(got, want) {
 		t.Errorf("on the 0.35.0 image: %q, want %q", got, want)
+	}
+}
+
+// TestAnInverseNameIsRefusedNamingTheFlagItNegates: HBEP-3, the refused
+// spellings (amended 2026-12-16, #817). On the v0.35.0 image, whose parser
+// takes --disable-x as the negation of --enable-x and the reverse
+// (vllm/utils/argparse_utils.py:127-140), the inverse name is refused with
+// SpecUnsupported in either spelling and with either value, and the refusal
+// names the flag to give instead; the pairs are typed here by the class's rule.
+// The flag it negates still renders. On the pinned v0.32.0 image, whose parser
+// has no inverse names, the same name is unclassified and renders as before.
+func TestAnInverseNameIsRefusedNamingTheFlagItNegates(t *testing.T) {
+	for inverse, of := range map[string]string{"disable-prefix-caching": "enable-prefix-caching", "enable-custom-all-reduce": "disable-custom-all-reduce",
+		"disable-auto-tool-choice": "enable-auto-tool-choice"} {
+		for _, spelling := range []string{inverse, strings.ReplaceAll(inverse, "-", "_")} {
+			for _, v := range []string{"true", "false"} {
+				t.Run(spelling+"="+v, func(t *testing.T) {
+					specRefused(t, boolMD(testV0350Digest, specFlag(spelling, v)), spelling, "another spelling of "+of, "give "+of+" instead", "alias")
+				})
+			}
+		}
+	}
+	if got, want := boolArgs(t, boolMD(testV0350Digest, specFlag("enable-prefix-caching", "false"), specFlag("disable-custom-all-reduce", "true"))),
+		[]string{"--no-enable-prefix-caching", "--disable-custom-all-reduce"}; !slices.Equal(got, want) {
+		t.Errorf("the flags the inverses negate render %q, want %q", got, want)
+	}
+	if got, want := boolArgs(t, boolMD(testPinnedDigest, specFlag("disable-prefix-caching", "true"))), []string{"--disable-prefix-caching=true"}; !slices.Equal(got, want) {
+		t.Errorf("on the pinned v0.32.0 image: %q, want the unclassified form %q", got, want)
+	}
+}
+
+// TestANameThatIsAFlagInItsOwnRightStaysValid: a name the dump lists as a flag
+// is no inverse (#817), so a parser with both --enable-x and --disable-x as
+// flags of their own takes either. The generator leaves such a name out of
+// inverseNames and the loader refuses a file that lists one there
+// (TestTheLoaderRefusesWhatTheGeneratorWouldNotHaveWritten); here the rules
+// built from such a file accept both names.
+func TestANameThatIsAFlagInItsOwnRightStaysValid(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("4", 64)
+	flags := `{"name": "disable-x", "kind": "BooleanOptionalAction", "default": false}, {"name": "enable-w", "kind": "BooleanOptionalAction", "default": false}, ` +
+		`{"name": "enable-x", "kind": "BooleanOptionalAction", "default": false}`
+	d, err := loadBooleanDumps(fstest.MapFS{"a.json": {Data: []byte(dumpInvJSONFlags(digest, flags, `{"name": "disable-w", "of": "enable-w"}`))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := d.forImage(digest)
+	if err := refuseBooleans([]v1alpha1.EngineFlag{specFlag("disable-x", "true"), specFlag("enable-x", "false")}, r); err != nil {
+		t.Errorf("two flags of their own are refused: %v", err)
+	}
+	if err := refuseBooleans([]v1alpha1.EngineFlag{specFlag("disable-w", "true")}, r); err == nil || !strings.Contains(err.Error(), "give enable-w instead") {
+		t.Errorf("the file's own inverse name: %v, want a refusal naming enable-w", err)
 	}
 }
 
