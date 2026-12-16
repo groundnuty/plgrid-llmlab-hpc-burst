@@ -245,6 +245,11 @@ type Row struct {
 	LLMLab bool
 	// Studyload says the row runs #768's load generator by its binary (HPCBURST_ALPHA_STUDYLOAD_BIN).
 	Studyload bool
+	// KeepMaxModelLen says the live world keeps the example's own max-model-len, where every other row has it set to 32768 so that a request near the 5-minute
+	// deadline has room for its tokens (liveWorld). The model rows (sanomodel.go) prove a model at the context its example asks for.
+	KeepMaxModelLen bool
+	// ImageCheck says the row's flow sends two images, one red and one blue, and judges the answers by their colours (sanomodel.go): a model that takes images.
+	ImageCheck bool
 }
 
 // DefaultDeployment is the example ModelDeployment a row with no Deployment of its own serves.
@@ -414,6 +419,9 @@ var rows = []Row{
 	// The Sano rows of issue #735 (sano.go): the handover row's shape on Sano's gpu partition under host-dialed mode, and row A's flow on it.
 	SanoHandoverRow(),
 	SanoServeRow(),
+	// The model rows of issue #735 (sanomodel.go): a model of our own served on Sano through the agent path, proven by one flow of eight checks.
+	SanoModelNanbeigeRow(),
+	SanoModelInklingRow(),
 	// The baseline row of HBEP-764's item 4 (baseline.go): Qwen3-VL-8B on Sano with LLMLab attached as HBEP-5's overflow, on today's code with no Workload.
 	BaselineRow(),
 	// Its Athena twin (baseline.go): the same flow on plgrid-now under profiles/athena-now.yaml, at the Athena cap.

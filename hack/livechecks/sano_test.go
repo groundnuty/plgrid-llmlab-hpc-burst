@@ -66,7 +66,7 @@ func TestTheScriptsSanoShapesArePackagesRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	cpus, mem, qos := readSanoProfile(t)
-	for _, r := range []alpha.Row{alpha.SanoStageRow(), alpha.SanoServeRow(), alpha.SanoHandoverRow()} {
+	for _, r := range []alpha.Row{alpha.SanoStageRow(), alpha.SanoServeRow(), alpha.SanoHandoverRow(), alpha.SanoModelNanbeigeRow(), alpha.SanoModelInklingRow()} {
 		var f []string
 		for _, l := range block(t, string(b), "CLUSTER SHAPES") {
 			if g := strings.Split(l, "|"); g[0] == r.Name {
@@ -94,7 +94,7 @@ func TestTheScriptsSanoShapesArePackagesRows(t *testing.T) {
 // accepts anything would hide a missing one.
 func TestTheSanoEstimateAsksForWhatTheSubmitPluginRequires(t *testing.T) {
 	cpus, mem, qos := readSanoProfile(t)
-	for _, row := range []string{"alpha-sano-serve", "alpha-sano-handover", "alpha-sano-stage"} {
+	for _, row := range []string{"alpha-sano-serve", "alpha-sano-handover", "alpha-sano-stage", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling"} {
 		t.Run(row, func(t *testing.T) {
 			w := newAlphaWorld(t)
 			res := w.run(nil, "--run", row)
@@ -230,6 +230,7 @@ func TestTheSanoStagingDirectoryAndModeAreRefusedBeforeAnythingRuns(t *testing.T
 // the mode as written, not in the host-dialed mode the harness gives the Sano rows by default.
 func TestASanoRowRunsInDirectModeAndGivesTheTestItsAddressAndListenAddress(t *testing.T) {
 	for _, r := range []struct{ row, test string }{{"alpha-sano-serve", "TestAlphaSanoServe"}, {"alpha-sano-handover", "TestAlphaSanoHandover"},
+		{"alpha-sano-model-nanbeige", "TestAlphaSanoModelNanbeige"}, {"alpha-sano-model-inkling", "TestAlphaSanoModelInkling"},
 		{"beta-sano-llmlab-baseline", "TestBetaSanoLLMLabBaseline"}} {
 		t.Run(r.row, func(t *testing.T) {
 			w := newAlphaWorld(t)

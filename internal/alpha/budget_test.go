@@ -64,6 +64,11 @@ func TestEachStackRowsWorstCaseIsItsWaitsAddedUp(t *testing.T) {
 		{"the router row on Helios, 30", rowOf("beta-helios-now-router"), 30, 11 + 30 + 91 + 15 + 5 + 2 + 5, 30 + 213, 11 + 5 + 2 + 5},
 		// Asked to wait 2 h, its wait is capped a minute before the deployment's first end: 106 - 15 - 1 = 90.
 		{"the router row on Helios, its wait capped a minute before the first end", rowOf("beta-helios-now-router"), 120, 11 + 90 + 91 + 15 + 5 + 2 + 5, 120 + 213, 11 + 5 + 2 + 5},
+		// A model row on Sano (issue #735; sanomodel.go): the wait in the queue, the 106-minute lease (every request, the KV reads and the stream are before
+		// the drain start, which it covers), the drain window and 5 for the job to end once the deployment goes, one catch-up and 5 to close. Its wait is
+		// capped a minute before the deployment's first end, 106 - 15 - 1 = 90, when 2 h is asked. Its run's deadline is its wait and its budget, 150.
+		{"a model row on Sano, 30", rowOf(SanoModelNanbeigeName), 30, 11 + 30 + 106 + 5 + 1 + 5, 30 + 150, 11 + 5 + 1 + 5},
+		{"a model row on Sano, its wait capped a minute before the first end", rowOf(SanoModelInklingName), 120, 11 + 90 + 106 + 5 + 1 + 5, 120 + 150, 11 + 5 + 1 + 5},
 		// Row B on plgrid-now (issue #376): its start wait of 10, the predecessor's 21-minute lease and 5 for its job to be seen
 		// gone from the slot, 3 for the successor's Allocation and the successor's own start wait of 10, then 12 and 5 for it to
 		// be ready, 1 for the guard's last looks, the 7-minute drain window and 5 for the jobs to end once the deployment goes,
@@ -170,6 +175,10 @@ var liveWaits = map[string]string{
 	// The bulk row's staging of the shipped agent its test shim execs (bulkshim_live_test.go, called from start), before the deployment.
 	"start: context.WithTimeout(StageAgentWait)":             "term: StageAgentWait (the bulk row's)",
 	"drainTransfer: context.WithTimeout(stack.WaitDeadline)": "the lease",
+	// The model rows (sanomodel_flow_test.go): the requests are bounded by the client's request timeout, and the KV read waits a minute at most for the
+	// Instance's status, all before the drain start, which the lease covers.
+	"KVCacheTokens: stack.BoundedDeadline(modelKVWait)": "the lease",
+	"KVCacheTokens: time.Sleep(time.Second)":            "pacing",
 	// Row B (now_nooverlap_flows_test.go).
 	"NowNoOverlap: r.syncWatch(stack.KindInstances | stack.KindAllocations | stack.KindDeployments)": "term: stack.CatchUpWorstCase",
 	"nowNoOverlapSteps: r.untilBefore(lead)":                                                         "the lease",
@@ -213,7 +222,7 @@ func waitOf(fset *token.FileSet, fn string, call *ast.CallExpr) string {
 func TestTheLiveStepsWaitOnWhatTheSumsCount(t *testing.T) {
 	fset := token.NewFileSet()
 	found := map[string]int{}
-	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go"} {
+	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go", "sanomodel_flow_test.go"} {
 		f, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
 			t.Fatal(err)

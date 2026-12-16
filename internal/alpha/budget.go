@@ -78,6 +78,8 @@ const StageAgentWait = 5 * time.Minute
 //     start wait; every step before the drain start (the glibc and Envoy probes, the response-level reading, the worker restart); then a
 //     drain window and EndMargin for the job to end once the deployment goes, two catch-ups (the worker restart's and the deployment's
 //     end's), Close.
+//   - A model row on Sano (alpha-sano-model-*, issue #735): the wait in the queue; every step before the drain start (the requests, the KV reads,
+//     the stream); then a drain window and EndMargin for the job to end once the deployment goes, one catch-up (the deployment end's), Close.
 //   - Row A on plgrid-now (alpha-athena-now-serve): its start wait; every step before the drain start; the events, read
 //     last (stack.WaitDeadline); then a drain window and EndMargin for the job to end once the deployment goes, two
 //     catch-ups (the worker restart's and the deployment's end's), Close.
@@ -98,6 +100,11 @@ func (r Row) WorstCase(pendingMax time.Duration) time.Duration {
 	case BetaBulkName:
 		// The router row's sum, and the staging of the shipped agent the test shim execs, before the deployment (issue #521, option (A)).
 		return StartupWait + StageAgentWait + first + (r.Lease - dw) + dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
+	case SanoModelNanbeigeName, SanoModelInklingName:
+		// A model row (sanomodel.go): every request, the KV reads and the stream are steps before the drain start, which the lease covers, as the
+		// router row's are; there is no worker restart and no events read last. The deployment's end adds a drain window and EndMargin for the job to end,
+		// and its one catch-up (the Allocations'), then Close.
+		return StartupWait + first + r.Lease + EndMargin + stack.CatchUpWorstCase + CloseTimeout
 	case "alpha-athena-now-serve", SanoServeName:
 		return StartupWait + first + (r.Lease - dw) + stack.WaitDeadline + dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
 	case BetaBaselineName, BetaAthenaBaselineName:
