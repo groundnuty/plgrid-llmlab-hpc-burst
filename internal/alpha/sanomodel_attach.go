@@ -5,14 +5,20 @@ package alpha
 // the file is built so that it cannot:
 //
 //   - its world holds a client.Reader (Get and List) and a plain *http.Client, and values; no client.Client, no stack, no launcher, no ssh or Slurm runner;
-//   - the Reader comes from a kubeconfig whose ServiceAccount the service's owner limits to reads; the client it is built from is never kept as anything wider;
-//   - the HTTP client posts one thing, a chat completion, to the front's /v1/chat/completions, and follows no redirect;
+//   - the Reader comes from a kubeconfig whose ServiceAccount the service's owner limits to reads, and it is held as a readOnlyAPI, a struct that has Get and
+//     List and nothing else, so that no code path can turn it into the client it was built from;
+//   - the HTTP client is made by one helper, attachHTTPClient, which refuses redirects; it posts one thing, a chat completion, to the front's
+//     /v1/chat/completions;
 //   - it reads three kinds from the API: ModelDeployment (Get), Instance (List by the controller's own label, Get) and apps/v1 ControllerRevision (Get, the
-//     verification record), and nothing else.
+//     verification and the identity record), and nothing else.
 //
-// TestAttachFilesCannotWrite parses every sanomodel_attach*.go of this directory (go/parser) and fails on a write method, a client type wider than
-// client.Reader, an import outside its list, a second kind of request, or an End that does anything. The identity check is not read (the job's name
-// under the tag is in the cluster's queue); the engine's logged KV size and the staging are not read either, and the post says so.
+// What makes a write impossible is the ServiceAccount, server-side: it can read and cannot write. TestAttachFilesCannotWrite is a best-effort check of the
+// code on top of that: it parses every sanomodel_attach*.go of this directory (go/parser) and fails on a write method, a client type wider than client.Reader,
+// an import outside its list, a second kind of request or a second HTTP client, a process started, or an End that does anything; it does not chase every
+// way round. The identity check is made from what the API and the replies show (the deployment ID, its label, its identity record and the replies'
+// deployment-ID header, which must agree); the job's name in the queue and the Allocation's tag, the engine's logged KV size and the staging are not read,
+// and the post says so. Every request names the deployment pinned to its Provider and ID, and a reply is attributed only if it names that deployment, that
+// Provider and the Instance read (AttributedToAttached).
 
 import (
 	"bufio"
@@ -168,11 +174,23 @@ func attachReader(kubeconfig []byte, logf func(string, ...any)) (client.Reader, 
 		}
 		return nil, errors.New("the client of the service's API could not be made")
 	}
-	return c, nil
+	return readOnlyAPI{r: c}, nil
 }
 
-// attachHTTPClient is the HTTP client of the front: it follows no redirect, so a reply that sends the run elsewhere is a status of its own, and the key goes
-// to no other host.
+// readOnlyAPI is a Reader and nothing more: it has Get and List, and a value of it has no other method to call, so a type assertion on it to any wider client
+// fails. The world keeps its Reader only as one (attachReader and newModelAttach wrap what they are given).
+type readOnlyAPI struct{ r client.Reader }
+
+func (a readOnlyAPI) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return a.r.Get(ctx, key, obj, opts...)
+}
+
+func (a readOnlyAPI) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return a.r.List(ctx, list, opts...)
+}
+
+// attachHTTPClient is the one HTTP client of an attach-mode run, and the only place one is made: it follows no redirect, so a reply that sends the run elsewhere
+// is a status of its own, and the key goes to no other host.
 func attachHTTPClient() *http.Client {
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
@@ -190,6 +208,11 @@ type attachWorld struct {
 	md    v1alpha1.ModelDeployment
 	in    v1alpha1.Instance
 	model string
+	// provider is the Provider the Instance runs on, display the deployment ID's display form (the first 12 characters of the Instance's), and pinned the name
+	// every request asks for: the model, the Provider and the display ID, as HBEP-3's pinned form has it.
+	provider string
+	display  string
+	pinned   string
 
 	mu      sync.Mutex
 	replies []http.Header
@@ -204,11 +227,12 @@ func NewModelAttach(cfg AttachConfig) (ModelAttachWorld, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newModelAttach(cfg, rd, attachHTTPClient())
+	return newModelAttach(cfg, rd)
 }
 
-// newModelAttach is NewModelAttach over the Reader and the HTTP client it is given: the dry tests' seam, with a fake Reader and a front of their own.
-func newModelAttach(cfg AttachConfig, rd client.Reader, hc *http.Client) (*attachWorld, error) {
+// newModelAttach is NewModelAttach over the Reader it is given: the dry tests' seam, with a fake Reader. The HTTP client is always attachHTTPClient's, so a test
+// cannot give the world a laxer one, and the Reader is wrapped as a readOnlyAPI whatever it was.
+func newModelAttach(cfg AttachConfig, rd client.Reader) (*attachWorld, error) {
 	ns, name, err := attachTargetOf(cfg.Deployment)
 	if err != nil {
 		return nil, err
@@ -220,14 +244,14 @@ func newModelAttach(cfg AttachConfig, rd client.Reader, hc *http.Client) (*attac
 	if !attachKeyRE.MatchString(cfg.Key) {
 		return nil, errors.New("the front's client key is empty or holds a character a header cannot")
 	}
-	if rd == nil || hc == nil {
-		return nil, errors.New("an attach-mode world needs a Reader and an HTTP client")
+	if rd == nil {
+		return nil, errors.New("an attach-mode world needs a Reader")
 	}
 	logf := cfg.Logf
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &attachWorld{reader: rd, hc: hc, front: front, key: cfg.Key, ns: ns, name: name, logf: logf}, nil
+	return &attachWorld{reader: readOnlyAPI{r: rd}, hc: attachHTTPClient(), front: front, key: cfg.Key, ns: ns, name: name, logf: logf}, nil
 }
 
 // get is one API read, bounded.
@@ -295,8 +319,23 @@ func (w *attachWorld) Start(ctx context.Context) (ModelStarted, error) {
 	case len(ready) > 1:
 		return ModelStarted{}, fmt.Errorf("attach refused: the deployment has %d ready Instances, and this run ties the status it reads and the replies it counts to one, so no request was sent", len(ready))
 	}
-	w.md, w.in, w.model = md, ready[0], md.Spec.Model
-	st := ModelStarted{Model: md.Spec.Model, AskedMaxModelLen: maxModelLenOf(&md)}
+	in := ready[0]
+	// Every request names the deployment pinned to its Provider and ID (HBEP-3, Pinned names: model@<provider>/<12 hex>), so that it cannot be routed to another
+	// deployment of the model's name or to a managed Provider that overflows to; the Provider is the label the controller put on the Instance, the ID the
+	// Instance's own. An Instance that has neither in a well-formed shape ends the run before a request, since none could be pinned.
+	provider := in.Labels[v1alpha1.LabelProvider]
+	if !attachProviderRE.MatchString(provider) {
+		return ModelStarted{}, errors.New("attach refused: the Instance carries no Provider label of a shape a request can be pinned to, so no request was sent")
+	}
+	id := string(in.Spec.DeploymentID)
+	if !fullDeploymentID.MatchString(id) {
+		return ModelStarted{}, errors.New("attach refused: the Instance carries no full deployment ID, so no request could be pinned to it and none was sent")
+	}
+	w.md, w.in, w.model = md, in, md.Spec.Model
+	w.provider, w.display = provider, id[:12]
+	w.pinned = md.Spec.Model + "@" + provider + "/" + w.display
+	st := ModelStarted{Model: w.pinned, AskedMaxModelLen: maxModelLenOf(&md)}
+	st.Identity = w.identity(ctx, in)
 	if t := w.in.Status.ReadyTime; t != nil {
 		st.ReadyAt = t.Time
 	}
@@ -314,9 +353,35 @@ func (w *attachWorld) Start(ctx context.Context) (ModelStarted, error) {
 	return st, nil
 }
 
-// Attached is the deployment attached to.
+// attachProviderRE is the shape of a Provider's name as a pinned name carries it: a name of Kubernetes' own kind, with no "/" or "@" or "#" in it.
+var attachProviderRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$`)
+
+// identity reads what the API holds of the Instance's deployment ID, as liveRun.identityOf reads the same: the ID in its spec, its display form in the
+// Instance's label, the identity record the spec names, and that record's own labels. The job's name in the queue, the Allocation's external name and its observed
+// tag are the cluster's and the Allocation's, and are not read. A record that cannot be read leaves its fields empty, which the check fails.
+func (w *attachWorld) identity(ctx context.Context, in v1alpha1.Instance) IdentityObs {
+	o := IdentityObs{Read: true, DeploymentID: string(in.Spec.DeploymentID), DisplayLabel: in.Labels[v1alpha1.LabelDeploymentID], IdentityRecord: in.Spec.IdentityRecord}
+	if in.Spec.IdentityRecord == "" {
+		return o
+	}
+	var rec appsv1.ControllerRevision
+	if err := w.get(ctx, client.ObjectKey{Namespace: w.ns, Name: in.Spec.IdentityRecord}, &rec); err != nil {
+		w.logf("the identity record could not be read: %v", err)
+		return o
+	}
+	o.RecordDisplayLabel, o.RecordKind = rec.Labels[v1alpha1.LabelDeploymentID], rec.Labels[v1alpha1.LabelRecord]
+	return o
+}
+
+// Attached is the deployment attached to, and the deployment ID each reply kept named in its header.
 func (w *attachWorld) Attached() ModelAttachObs {
-	return ModelAttachObs{Target: w.ns + "/" + w.name, Model: w.model}
+	a := ModelAttachObs{Target: w.ns + "/" + w.name, Model: w.model}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, h := range w.replies {
+		a.ReplyIDs = append(a.ReplyIDs, h.Get("Hpcburst-Deployment-Id"))
+	}
+	return a
 }
 
 // keep records a reply's headers, for the attribution count.
@@ -489,15 +554,16 @@ func (w *attachWorld) Staging(context.Context) WarmObs { return WarmObs{} }
 // End does nothing: the deployment is the service's, and it stays.
 func (w *attachWorld) End(context.Context) error { return nil }
 
-// Attribution counts the replies kept and those that carried HBEP-5's attribution headers for the Instance this run read: a reply of another Instance is not
-// attributed, so the check also shows the replies came from the Instance whose status is posted.
+// Attribution counts the replies kept and those attributed to THE deployment attached to (AttributedToAttached): a reply that names another deployment, another
+// Provider or another Instance, or that the front or a Provider emitted, is not attributed, so the check also shows the replies came from the deployment and
+// the Instance whose status is posted.
 func (w *attachWorld) Attribution() (responses, attributed int) {
-	uids := map[string]bool{string(w.in.UID): true}
+	instance := w.ns + "/" + w.in.Name
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, h := range w.replies {
 		responses++
-		if Attributed(h, uids) {
+		if AttributedToAttached(h, w.provider, w.display, instance, string(w.in.UID)) {
 			attributed++
 		}
 	}

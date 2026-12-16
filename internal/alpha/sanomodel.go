@@ -485,8 +485,8 @@ func attributionChecks(responses, attributed int) []string {
 	return nil
 }
 
-// modelCheck is one check of the flow: its name in the text to post, its failures, and the values it measured. NotRead, when set, says why the check
-// was not made at all: it is posted as "not read (attach mode)" and is no failure (an attach-mode run alone has it, for the identity check).
+// modelCheck is one check of the flow: its name in the text to post, its failures, and the values it measured. NotRead, when set, says what part of the check
+// was not read, which is posted as "not read (attach mode)" beside the rest and is no failure (an attach-mode run alone has it, for the identity check).
 type modelCheck struct {
 	Name     string
 	Failures []string
@@ -498,14 +498,16 @@ type modelCheck struct {
 const modelIdentityName = "the deployment ID under its tag"
 
 // modelChecks are the flow's checks that read the observation alone (the cluster's record of the jobs is VerifyModelServe's). An attach-mode run
-// (o.Attach set) makes every check of the rows' but the identity check, which needs the job's name in the cluster's queue: that one is not read.
+// (o.Attach set) makes every check of the rows', and its identity check is the rows' ID legs (identityIDChecks) over what the API and the replies show;
+// the job's name in the cluster's queue and the Allocation's tag are not read.
 func modelChecks(row Row, o ModelServeObs) []modelCheck {
 	var cs []modelCheck
 	add := func(name string, f []string, facts string) {
 		cs = append(cs, modelCheck{Name: name, Failures: f, Facts: facts})
 	}
 	if o.Attach != nil {
-		cs = append(cs, modelCheck{Name: modelIdentityName, NotRead: attachIdentityWhy})
+		f, facts := attachIdentityChecks(o)
+		cs = append(cs, modelCheck{Name: modelIdentityName, Failures: f, Facts: facts, NotRead: attachIdentityWhy})
 	} else {
 		f := identityChecks(o.Identity)
 		add(modelIdentityName, f, passWord(len(f) == 0))
@@ -548,9 +550,10 @@ func VerifyModelServe(row Row, o ModelServeObs, jobs []provider.Job) []string {
 	return dedupe(f)
 }
 
-// attachIdentityWhy is why an attach-mode run does not make the identity check: the Instance's job name under its tag is read from the cluster's queue
-// (liveRun.identityOf asks the batch for it, over ssh), and an attach-mode run reads the service's API alone.
-const attachIdentityWhy = "it needs the job's name in the cluster's queue, which an attach-mode run does not read; not a failure"
+// attachIdentityWhy is what an attach-mode run does not read of the identity check: the job's name in the cluster's queue (liveRun.identityOf asks the batch for
+// it, over ssh) and the Allocation's tag, which are the cluster's and the Allocation's. The rest of the check is made from what the API and the replies show
+// (attachIdentityChecks).
+const attachIdentityWhy = "the job's name in the cluster's queue and the Allocation's tag, which need the cluster"
 
 // ModelAttachObs is what an attach-mode run attached to, beside the observation the flow made (ModelServeObs.Attach).
 type ModelAttachObs struct {
@@ -563,6 +566,8 @@ type ModelAttachObs struct {
 	ServiceCommit string `json:"serviceCommit"`
 	CheckCommit   string `json:"checkCommit"`
 	CheckDirty    bool   `json:"checkDirty,omitempty"`
+	// ReplyIDs are the Hpcburst-Deployment-Id headers of the replies the run kept, in order, "" for a reply with none: the deployment ID each reply names.
+	ReplyIDs []string `json:"replyIDs,omitempty"`
 }
 
 // The shapes an attach-mode run's posted values must have: the deployment as <namespace>/<name> in DNS-1123 form, the model name as the API holds it (a
@@ -572,6 +577,35 @@ var (
 	modelNameRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$`)
 	attachCommitRE = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
 )
+
+// attachIdentityChecks is the identity check of an attach-mode run: the rows' ID legs (identityIDChecks: a full deployment ID, its display form in the Instance's
+// label and in the identity record's name, and the record's own labels) over what the API holds, and one more leg that only a run with replies has: every reply
+// the run kept names, in its Hpcburst-Deployment-Id header, that same ID. They must all agree, and each must be well formed. The job's name in the queue and the
+// Allocation's tag are not read (attachIdentityWhy).
+func attachIdentityChecks(o ModelServeObs) (f []string, facts string) {
+	if !o.Identity.Read {
+		return []string{"the Instance's deployment ID was not read"}, ""
+	}
+	f = identityIDChecks(o.Identity)
+	display := ""
+	if fullDeploymentID.MatchString(o.Identity.DeploymentID) {
+		display = o.Identity.DeploymentID[:12]
+	}
+	replies := 0
+	if o.Attach != nil {
+		for _, id := range o.Attach.ReplyIDs {
+			replies++
+			switch {
+			case !deploymentIDRE.MatchString(id):
+				f = append(f, "a reply's Hpcburst-Deployment-Id header is missing or is not a deployment ID's display form")
+			case display != "" && id != display:
+				f = append(f, "a reply's Hpcburst-Deployment-Id header names another deployment ID than the Instance's")
+			}
+		}
+	}
+	f = dedupe(f)
+	return f, fmt.Sprintf("the Instance's deployment ID, its label, its identity record and the deployment ID of %d replies agree: %t", replies, len(f) == 0)
+}
 
 // VerifyModelAttach judges an attach-mode run (RunModelAttach): the model checks of the rows (modelChecks, the same code) and that the Instance was seen
 // ready. It judges none of what a row's own job leaves in the cluster (the deployment's shape, the ledger, the tags, the job seen ended): an attach-mode
@@ -678,9 +712,6 @@ func modelEngineLine(what string, o ModelServeObs) string {
 // row names its example's.
 func modelCheckLine(c modelCheck, o ModelServeObs, fp string) string {
 	attach := o.Attach != nil
-	if c.NotRead != "" {
-		return fmt.Sprintf("- %s: not read (attach mode); %s\n", c.Name, c.NotRead)
-	}
 	verdict := "ok"
 	if len(c.Failures) > 0 {
 		verdict = "FAILED"
@@ -723,6 +754,9 @@ func modelCheckLine(c modelCheck, o ModelServeObs, fp string) string {
 			line += "; the Instance's status.throughput: not reported"
 		}
 	}
+	if c.NotRead != "" {
+		line += "; not read (attach mode): " + c.NotRead
+	}
 	return line + "\n"
 }
 
@@ -742,7 +776,7 @@ func modelServePost(row Row, o ModelServeObs, failures []string) string {
 
 // modelAttachPost is an attach-mode run's text to post. Its first lines say what it is: an attach-mode run against a live deployment, which it names with
 // its model, the service's commit and the commit the check ran from, with no job of its own and nothing created, changed or deleted. It then holds the
-// rows' own lines, and says in so many words what it did not read: the deployment ID under its tag, the engine's logged KV size and the staging. No text
+// rows' own lines, and says in so many words what it did not read: the job's name and the Allocation's tag of the identity check, the engine's logged KV size and the staging. No text
 // the model wrote reaches it: every value is posted by its shape (postable).
 func modelAttachPost(row Row, o ModelServeObs, failures []string) string {
 	a := o.Attach
@@ -755,7 +789,7 @@ func modelAttachPost(row Row, o ModelServeObs, failures []string) string {
 	if rest != "" {
 		b.WriteString(rest + "\n")
 	}
-	fmt.Fprintf(&b, "- the deployment checked: %s; the model: %s; the run has no job of its own, and nothing was created, changed or deleted\n",
+	fmt.Fprintf(&b, "- the deployment checked: %s; the model: %s; every request named the deployment pinned to its Provider and ID; the run has no job of its own, and nothing was created, changed or deleted\n",
 		postable(a.Target, attachTargetRE), postable(a.Model, modelNameRE))
 	ran := postable(a.CheckCommit, attachCommitRE)
 	if a.CheckDirty {

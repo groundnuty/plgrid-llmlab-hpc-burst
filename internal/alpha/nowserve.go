@@ -218,6 +218,14 @@ func identityChecks(o IdentityObs) []string {
 	if o.ExternalName != o.Tag || o.ObservedTag != o.Tag {
 		f = append(f, "the Allocation's external name or observed tag is not the tag HBEP-3 computes")
 	}
+	return append(f, identityIDChecks(o)...)
+}
+
+// identityIDChecks is the part of identityChecks that reads the deployment ID alone: the Instance carries a full deployment ID, its display form in its label,
+// and the identity record it names exists for that ID. It needs nothing of the cluster, only the Instance and the record from the API, so an attach-mode run
+// (sanomodel_attach.go) makes it, and the rows make it as part of identityChecks, with the same words.
+func identityIDChecks(o IdentityObs) []string {
+	var f []string
 	if !fullDeploymentID.MatchString(o.DeploymentID) {
 		f = append(f, "the Instance carries no full deployment ID")
 	} else {
