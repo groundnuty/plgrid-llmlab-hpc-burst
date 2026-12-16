@@ -243,15 +243,17 @@ func TestAlphaAgentStartsNoRouter(t *testing.T) {
 func TestAlphaWorkerEnvIsUnchanged(t *testing.T) {
 	ex := agent.WorkerExec{
 		Apptainer: "/opt/apptainer", Image: "/staging/images/img.sif", CheckpointDir: "/staging/checkpoints/org/m/rev",
-		RunDir: "/run/job", CacheDir: "/alloc/cache",
+		RunDir: "/run/job", CacheDir: "/alloc/cache", HomeDir: "/alloc/engine-home",
 		Launch: agentapi.Launch{
 			Image: "docker.io/vllm/vllm-openai", ImageDigest: "sha256:1111", Command: []string{"vllm", "serve", "/hpcburst/model", "--max-num-seqs=256"},
 			Env: []agentapi.EnvVar{{Name: "EXAMPLE_VAR", Value: "1"}, {Name: "VLLM_HTTP_TIMEOUT_KEEP_ALIVE", Value: "5"}}, KeyEnv: "VLLM_API_KEY",
 		},
 		Key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", BaseEnv: []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0", "APPTAINERENV_STRAY=x"},
 	}
-	mainEnv := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0", "APPTAINERENV_EXAMPLE_VAR=1", "APPTAINERENV_VLLM_HTTP_TIMEOUT_KEEP_ALIVE=5", "APPTAINERENV_CUDA_VISIBLE_DEVICES=0", "APPTAINERENV_XDG_CACHE_HOME=/hpcburst/cache/xdg", "APPTAINERENV_VLLM_CACHE_ROOT=/hpcburst/cache/vllm", "APPTAINERENV_TORCHINDUCTOR_CACHE_DIR=/hpcburst/cache/torchinductor", "APPTAINERENV_TRITON_CACHE_DIR=/hpcburst/cache/triton", "APPTAINERENV_FLASHINFER_WORKSPACE_BASE=/hpcburst/cache/flashinfer", "APPTAINERENV_CUDA_CACHE_PATH=/hpcburst/cache/cuda", "APPTAINERENV_HUMMING_CACHE_DIR=/hpcburst/cache/humming", "APPTAINERENV_HUMMING_TMP_DIR=/hpcburst/cache/humming-tmp", "APPTAINERENV_VLLM_NO_USAGE_STATS=1", "APPTAINERENV_DO_NOT_TRACK=1", "APPTAINERENV_VLLM_API_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
-	mainArgs := []string{"exec", "--nv", "--cleanenv", "--home", "/alloc/cache/home:/hpcburst/home", "--bind", "/staging/checkpoints/org/m/rev:/hpcburst/model:ro", "--bind", "/run/job:/hpcburst/run", "--bind", "/alloc/cache:/hpcburst/cache", "/staging/images/img.sif", "vllm", "serve", "/hpcburst/model", "--max-num-seqs=256"}
+	mainEnv := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0", "APPTAINERENV_EXAMPLE_VAR=1", "APPTAINERENV_VLLM_HTTP_TIMEOUT_KEEP_ALIVE=5", "APPTAINERENV_CUDA_VISIBLE_DEVICES=0", "APPTAINERENV_XDG_CACHE_HOME=/hpcburst/cache/xdg", "APPTAINERENV_VLLM_CACHE_ROOT=/hpcburst/cache/vllm", "APPTAINERENV_TORCHINDUCTOR_CACHE_DIR=/hpcburst/cache/torchinductor", "APPTAINERENV_TRITON_CACHE_DIR=/hpcburst/cache/triton", "APPTAINERENV_FLASHINFER_WORKSPACE_BASE=/hpcburst/cache/flashinfer", "APPTAINERENV_CUDA_CACHE_PATH=/hpcburst/cache/cuda", "APPTAINERENV_HUMMING_CACHE_DIR=/hpcburst/cache/humming", "APPTAINERENV_HUMMING_TMP_DIR=/hpcburst/cache/humming-tmp", "APPTAINERENV_VLLM_API_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+	telemetry := []string{"APPTAINERENV_VLLM_NO_USAGE_STATS=1", "APPTAINERENV_DO_NOT_TRACK=1", "APPTAINERENV_VLLM_DO_NOT_TRACK=1"}
+	mainEnv = append(mainEnv, telemetry...)
+	mainArgs := []string{"exec", "--nv", "--cleanenv", "--home", "/alloc/engine-home:/hpcburst/home", "--bind", "/staging/checkpoints/org/m/rev:/hpcburst/model:ro", "--bind", "/run/job:/hpcburst/run", "--bind", "/alloc/cache:/hpcburst/cache", "/staging/images/img.sif", "vllm", "serve", "/hpcburst/model", "--max-num-seqs=256"}
 	env, err := ex.Env()
 	if err != nil || !reflect.DeepEqual(env, mainEnv) {
 		t.Errorf("alpha's environment changed (%v):\n got %q\nwant %q", err, env, mainEnv)
@@ -265,12 +267,13 @@ func TestAlphaWorkerEnvIsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want []string
-	for _, kv := range mainEnv {
+	for _, kv := range mainEnv[:len(mainEnv)-len(telemetry)] {
 		if kv != "APPTAINERENV_VLLM_HTTP_TIMEOUT_KEEP_ALIVE=5" {
 			want = append(want, kv)
 		}
 	}
 	want = append(want, "APPTAINERENV_VLLM_HTTP_TIMEOUT_KEEP_ALIVE=120")
+	want = append(want, telemetry...)
 	if !reflect.DeepEqual(routed, want) {
 		t.Errorf("behind a router:\n got %q\nwant %q", routed, want)
 	}

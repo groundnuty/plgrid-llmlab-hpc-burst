@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
@@ -31,6 +33,12 @@ type WorkerExec struct {
 	// CacheDir is the Allocation's cache directory, bound read-write at
 	// agentapi.ContainerCacheDir; the engine's cache variables point there.
 	CacheDir string
+	// HomeDir is the engine's home, a directory in the Allocation's directory
+	// (agentapi.AllocationEngineHomeDirName) beside CacheDir, bound at
+	// containerHomeDir and set as HOME. Empty, the worker runs with --no-home,
+	// for a caller that has no such directory; the agent always sets it, and
+	// refuses to launch without it (ensureEngineHome).
+	HomeDir string
 	// Launch is the Instance's launch; its Command runs as it is.
 	Launch agentapi.Launch
 	// Key is the Instance's key, passed in Launch.KeyEnv.
@@ -49,7 +57,7 @@ type WorkerExec struct {
 }
 
 // Args returns the apptainer argument vector, without the program: exec with
-// GPU support, a clean environment and the engine's own home (EngineHomeDir), the checkpoint bound
+// GPU support, a clean environment and the engine's own home (HomeDir), the checkpoint bound
 // read-only, the run directory and the Allocation's cache directory bound
 // read-write, then the image and the launch's Command (HBEP-7, What it runs:
 // the worker). No secret is on it: the key reaches the engine only through the
@@ -63,36 +71,36 @@ type WorkerExec struct {
 // failed the start: on v0.35.0 the humming kernels (Inkling-2-Mini's NVFP4 and
 // MXFP8 experts) did, under ~/.humming, and vLLM's usage statistics did under
 // ~/.config (#735). Now --home gives the engine a home of its own, a
-// directory in the Allocation's cache directory (EngineHomeDir), bound at
-// containerHomeDir and set as HOME, so such a cache writes there, and nothing
-// reaches the user's home (the science agent's ruling of 16 Dec 2026). It is a
-// path the framework sets, not a deployment-ID input, as the cache variables.
+// directory in the Allocation's directory beside the cache directory
+// (HomeDir), bound at containerHomeDir and set as HOME, so such a cache writes
+// there, and nothing reaches the user's home (the science agent's ruling of
+// 16 Dec 2026). It is never inside a directory bound into the container, so the
+// engine cannot replace it with a symlink that a later launch would bind
+// (#828's review). It is a path the framework sets, not a deployment-ID input,
+// as the cache variables.
 func (w WorkerExec) Args() []string {
+	home := []string{"--no-home"}
+	if w.HomeDir != "" {
+		home = []string{"--home", w.HomeDir + ":" + containerHomeDir}
+	}
 	args := []string{
 		"exec",
 		"--nv",
 		"--cleanenv",
-		"--home", EngineHomeDir(w.CacheDir) + ":" + containerHomeDir,
-		"--bind", w.CheckpointDir + ":" + agentapi.ContainerModelDir + ":ro",
-		"--bind", w.RunDir + ":" + agentapi.ContainerRunDir,
-		"--bind", w.CacheDir + ":" + agentapi.ContainerCacheDir,
-		w.Image,
 	}
+	args = append(args, home...)
+	args = append(args,
+		"--bind", w.CheckpointDir+":"+agentapi.ContainerModelDir+":ro",
+		"--bind", w.RunDir+":"+agentapi.ContainerRunDir,
+		"--bind", w.CacheDir+":"+agentapi.ContainerCacheDir,
+		w.Image,
+	)
 	return append(args, w.Launch.Command...)
 }
 
 // containerHomeDir is the engine's HOME inside the container, where --home
-// binds EngineHomeDir.
+// binds WorkerExec.HomeDir.
 const containerHomeDir = "/hpcburst/home"
-
-// engineHomeSubdir is the engine's home's directory in the Allocation's cache
-// directory.
-const engineHomeSubdir = "home"
-
-// EngineHomeDir is the engine's home on the host: a directory in the
-// Allocation's cache directory, which the agent creates before the worker
-// starts and teardown removes with the cache (HBEP-4, RemoveAllocationFiles).
-func EngineHomeDir(cacheDir string) string { return filepath.Join(cacheDir, engineHomeSubdir) }
 
 // engineCacheVars are the cache variables the agent points into
 // agentapi.ContainerCacheDir, each at its own subdirectory (science-agent
@@ -115,27 +123,28 @@ var engineCacheVars = []struct{ name, sub string }{
 }
 
 // engineTelemetryVars turn vLLM's usage statistics off in every engine (the
-// science agent's ruling, 16 Dec 2026, issue #735). vLLM reports usage unless
-// VLLM_NO_USAGE_STATS or DO_NOT_TRACK is set (vllm/usage/usage_lib.py,
-// is_usage_stats_enabled, lines 50-68 in v0.32.0 and v0.35.0; DO_NOT_TRACK is
-// read through VLLM_DO_NOT_TRACK, vllm/envs.py line 859 in v0.35.0), and its
-// report also tries to write under the container's read-only home, which the
-// engine's log then shows as a traceback. Like engineCacheVars they are set by
-// the agent, outside the serving spec, so they are not deployment-ID inputs
-// (HBEP-7, What it runs); a launch that sets one keeps its own value, since the
-// launch's variables are the spec's.
+// science agent's ruling, 16 Dec 2026, issue #735: framework constants, not
+// spec env). vLLM reports usage unless VLLM_NO_USAGE_STATS, DO_NOT_TRACK or
+// VLLM_DO_NOT_TRACK is set (vllm/usage/usage_lib.py, is_usage_stats_enabled,
+// lines 50-68 in v0.32.0 and v0.35.0; vllm/envs.py line 859 reads
+// VLLM_DO_NOT_TRACK, else DO_NOT_TRACK, in v0.35.0). They are platform policy,
+// not cache paths: the agent sets all three last, replacing any value the
+// launch gives, as it does the router's keep-alive (#828's review), so no
+// serving spec can turn usage statistics back on. Set outside the spec, they
+// are not deployment-ID inputs (HBEP-7, What it runs).
 var engineTelemetryVars = []struct{ name, value string }{
 	{"VLLM_NO_USAGE_STATS", "1"},
 	{"DO_NOT_TRACK", "1"},
+	{"VLLM_DO_NOT_TRACK", "1"},
 }
 
 // Env returns the environment apptainer runs with: the agent's own, without
 // any variable Apptainer would carry into the container, plus
 // APPTAINERENV_<name> for each of the launch's variables, for each cache
-// variable the launch does not set (engineCacheVars), for each telemetry
-// variable the launch does not set (engineTelemetryVars) and for the key
-// variable. With --cleanenv the container sees only those (and Apptainer's
-// own defaults). It refuses a launch variable whose name could not be
+// variable the launch does not set (engineCacheVars) and for the key
+// variable, then, last, the usage-statistics constants (engineTelemetryVars),
+// which replace any value the launch gives. With --cleanenv the container sees
+// only those (and Apptainer's own defaults). It refuses a launch variable whose name could not be
 // carried, and a key variable that the launch's Env also sets.
 func (w WorkerExec) Env() ([]string, error) {
 	env := make([]string, 0, len(w.BaseEnv)+len(w.Launch.Env)+1)
@@ -180,11 +189,7 @@ func (w WorkerExec) Env() ([]string, error) {
 			env = append(env, apptainerEnvPrefixes[0]+c.name+"="+agentapi.ContainerCacheDir+"/"+c.sub)
 		}
 	}
-	for _, t := range engineTelemetryVars {
-		if !seen[t.name] {
-			env = append(env, apptainerEnvPrefixes[0]+t.name+"="+t.value)
-		}
-	}
+
 	if w.Launch.KeyEnv != "" {
 		if !validEnvName(w.Launch.KeyEnv) {
 			return nil, fmt.Errorf("key variable %q is not a variable name", w.Launch.KeyEnv)
@@ -202,6 +207,16 @@ func (w WorkerExec) Env() ([]string, error) {
 			}
 		}
 		env = append(keep, apptainerEnvPrefixes[0]+routerKeepAliveVar+"="+routerKeepAlive)
+	}
+	// Usage statistics off, always: the framework's values replace any the launch gives (engineTelemetryVars).
+	for _, t := range engineTelemetryVars {
+		keep := env[:0:0]
+		for _, kv := range env {
+			if !strings.HasPrefix(kv, apptainerEnvPrefixes[0]+t.name+"=") {
+				keep = append(keep, kv)
+			}
+		}
+		env = append(keep, apptainerEnvPrefixes[0]+t.name+"="+t.value)
 	}
 	return env, nil
 }
@@ -240,4 +255,39 @@ func writeChatTemplate(runDir string, l agentapi.Launch) error {
 	}
 	name := strings.TrimPrefix(agentapi.ContainerChatTemplate, agentapi.ContainerRunDir+"/")
 	return os.WriteFile(runDir+"/"+name, []byte(*l.ChatTemplate), 0o600)
+}
+
+// ensureEngineHome makes the engine's home and checks it before every launch
+// (#828's review): it must be a real directory, not a symlink, owned by this
+// process's user, with no access for group or others, so that no launch ever
+// binds a target someone planted at the path as the engine's read-write HOME.
+// It is created with mode 0700 when absent; its parent, the Allocation's
+// directory, must exist. The home's own contents are the engine's to write.
+func ensureEngineHome(dir string) error {
+	if dir == "" {
+		return errors.New("no engine home directory is configured")
+	}
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return err
+		}
+		fi, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case fi.Mode()&fs.ModeSymlink != 0:
+		return fmt.Errorf("%s is a symlink, not the engine's own directory: refused", dir)
+	case !fi.IsDir():
+		return fmt.Errorf("%s is not a directory: refused", dir)
+	case fi.Mode().Perm()&0o077 != 0:
+		return fmt.Errorf("%s has mode %v, open to group or others: refused", dir, fi.Mode().Perm())
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%s is not owned by this user: refused", dir)
+	}
+	return nil
 }

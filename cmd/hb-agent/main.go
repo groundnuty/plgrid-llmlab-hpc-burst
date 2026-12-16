@@ -179,6 +179,7 @@ func run(args []string, getenv func(string) string, stderr io.Writer) int {
 		RunDir:       runDir,
 		LogDir:       job.AllocDir,
 		CacheDir:     filepath.Join(job.AllocDir, agentapi.AllocationCacheDirName),
+		HomeDir:      filepath.Join(job.AllocDir, agentapi.AllocationEngineHomeDirName),
 		Registration: reg,
 		BaseEnv:      os.Environ(),
 		Logger:       log,

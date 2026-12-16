@@ -28,15 +28,16 @@ func testLaunch() agentapi.Launch {
 }
 
 // The argument vector is HBEP-7's: exec with GPU support and a clean
-// environment, the engine's own home (a directory in the Allocation's cache
-// directory, bound at /hpcburst/home and set as HOME; amended 16 Dec 2026),
+// environment, the engine's own home (a directory in the Allocation's
+// directory beside the cache, bound at /hpcburst/home and set as HOME; amended
+// 16 Dec 2026),
 // the checkpoint read-only at /hpcburst/model, the run directory at
 // /hpcburst/run, then the image and the launch's Command unchanged. The
 // expected vector is written out by hand.
 func TestWorkerExecArgs(t *testing.T) {
-	w := WorkerExec{Image: "/s/images/x.sif", CheckpointDir: "/s/checkpoints/org/model/rev", RunDir: "/tmp/hb-1", CacheDir: "/s/alloc/hb-x/cache", Launch: testLaunch(), Key: testKey}
+	w := WorkerExec{Image: "/s/images/x.sif", CheckpointDir: "/s/checkpoints/org/model/rev", RunDir: "/tmp/hb-1", CacheDir: "/s/alloc/hb-x/cache", HomeDir: "/s/alloc/hb-x/engine-home", Launch: testLaunch(), Key: testKey}
 	want := []string{
-		"exec", "--nv", "--cleanenv", "--home", "/s/alloc/hb-x/cache/home:/hpcburst/home",
+		"exec", "--nv", "--cleanenv", "--home", "/s/alloc/hb-x/engine-home:/hpcburst/home",
 		"--bind", "/s/checkpoints/org/model/rev:/hpcburst/model:ro",
 		"--bind", "/tmp/hb-1:/hpcburst/run",
 		"--bind", "/s/alloc/hb-x/cache:/hpcburst/cache",
@@ -86,9 +87,10 @@ func TestWorkerExecEnvironmentIsTheLaunchs(t *testing.T) {
 		"APPTAINERENV_CUDA_CACHE_PATH=/hpcburst/cache/cuda",
 		"APPTAINERENV_HUMMING_CACHE_DIR=/hpcburst/cache/humming",
 		"APPTAINERENV_HUMMING_TMP_DIR=/hpcburst/cache/humming-tmp",
+		"APPTAINERENV_VLLM_API_KEY=" + testKey,
 		"APPTAINERENV_VLLM_NO_USAGE_STATS=1",
 		"APPTAINERENV_DO_NOT_TRACK=1",
-		"APPTAINERENV_VLLM_API_KEY=" + testKey}
+		"APPTAINERENV_VLLM_DO_NOT_TRACK=1"}
 	if !reflect.DeepEqual(env, want) {
 		t.Fatalf("env:\n got %q\nwant %q", env, want)
 	}
@@ -119,22 +121,28 @@ func TestWorkerExecLaunchCacheVariableWins(t *testing.T) {
 }
 
 // Every engine runs with vLLM's usage statistics off, set by the agent outside
-// the serving spec (the science agent's ruling, 16 Dec 2026, issue #735): for
-// one worker, for each worker of several (each with its own device slice), and
-// with any launch variables. A launch that sets one of the two itself keeps its
-// own value, as for the cache variables, since the launch's variables are the
-// spec's. The values are typed here from the ruling, not read from the code.
+// the serving spec (the science agent's ruling, 16 Dec 2026, issue #735:
+// framework constants, not spec env; #828's review): for one worker, for each
+// worker of several (each with its own device slice), behind a router, and with
+// any launch variables. A launch that sets any of the three to "0" still gets
+// "1", once, since the constants are platform policy and replace the launch's.
+// The values are typed here from the ruling, not read from the code.
 func TestEveryEngineRunsWithUsageStatsOff(t *testing.T) {
-	want := []string{"APPTAINERENV_VLLM_NO_USAGE_STATS=1", "APPTAINERENV_DO_NOT_TRACK=1"}
+	want := []string{"APPTAINERENV_VLLM_NO_USAGE_STATS=1", "APPTAINERENV_DO_NOT_TRACK=1", "APPTAINERENV_VLLM_DO_NOT_TRACK=1"}
 	withVar := testLaunch()
 	withVar.Env = append(withVar.Env, agentapi.EnvVar{Name: "EXAMPLE_VAR", Value: "1"})
+	offAll := testLaunch()
+	offAll.Env = append(offAll.Env, agentapi.EnvVar{Name: "VLLM_NO_USAGE_STATS", Value: "0"},
+		agentapi.EnvVar{Name: "DO_NOT_TRACK", Value: "0"}, agentapi.EnvVar{Name: "VLLM_DO_NOT_TRACK", Value: "0"})
 	for _, tc := range []struct {
 		name string
 		w    WorkerExec
 	}{
 		{"one worker", WorkerExec{Launch: testLaunch(), Key: testKey}},
 		{"one of several workers", WorkerExec{Launch: testLaunch(), Key: testKey, Devices: []string{"1"}, BaseEnv: []string{"CUDA_VISIBLE_DEVICES=0,1"}}},
+		{"behind a router", WorkerExec{Launch: testLaunch(), Key: testKey, RouterKeepAlive: true}},
 		{"a launch with variables of its own", WorkerExec{Launch: withVar, Key: testKey}},
+		{"a launch that sets all three to 0", WorkerExec{Launch: offAll, Key: testKey}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, err := tc.w.Env()
@@ -146,25 +154,73 @@ func TestEveryEngineRunsWithUsageStatsOff(t *testing.T) {
 					t.Errorf("%s appears %d times in the engine's environment, want once: %q", kv, n, env)
 				}
 			}
+			for _, kv := range env {
+				for _, name := range []string{"VLLM_NO_USAGE_STATS", "DO_NOT_TRACK", "VLLM_DO_NOT_TRACK"} {
+					if strings.HasPrefix(kv, "APPTAINERENV_"+name+"=") && kv != "APPTAINERENV_"+name+"=1" {
+						t.Errorf("the engine's environment carries %s", kv)
+					}
+				}
+			}
 		})
 	}
-	own := testLaunch()
-	own.Env = append(own.Env, agentapi.EnvVar{Name: "DO_NOT_TRACK", Value: "0"})
-	env, err := (WorkerExec{Launch: own, Key: testKey}).Env()
-	if err != nil {
+}
+
+// With no home directory, as for a caller that has none (a spike's worker),
+// the worker runs with --no-home; the agent always sets one, and refuses to
+// launch without it (TestTheEngineHomeIsCheckedBeforeEveryLaunch).
+func TestWorkerExecWithoutAHomeDirectoryRunsWithNoHome(t *testing.T) {
+	args := (WorkerExec{Image: "/i.sif", CheckpointDir: "/c", RunDir: "/r", CacheDir: "/k", Launch: testLaunch(), Key: testKey}).Args()
+	if !slices.Contains(args, "--no-home") || slices.Contains(args, "--home") {
+		t.Fatalf("args %q: want --no-home and no --home", args)
+	}
+}
+
+// The engine's home is checked before every launch (#828's review): a symlink,
+// a file, a directory open to group or others, or an unset path is refused; an
+// absent home is created with mode 0700, and an existing 0700 directory of ours
+// is accepted.
+func TestTheEngineHomeIsCheckedBeforeEveryLaunch(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "elsewhere")
+	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	var got []string
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "APPTAINERENV_DO_NOT_TRACK=") {
-			got = append(got, kv)
-		}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
 	}
-	if w := []string{"APPTAINERENV_DO_NOT_TRACK=0"}; !reflect.DeepEqual(got, w) {
-		t.Errorf("DO_NOT_TRACK carried as %q, want only the launch's %q", got, w)
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if countOf(env, "APPTAINERENV_VLLM_NO_USAGE_STATS=1") != 1 {
-		t.Errorf("the other telemetry variable is no longer set: %q", env)
+	open := filepath.Join(root, "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, dir, want string }{
+		{"a symlink to a directory of ours", link, "symlink"},
+		{"a file", file, "not a directory"},
+		{"a directory open to others", open, "open to group or others"},
+		{"no path", "", "no engine home"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ensureEngineHome(tc.dir); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ensureEngineHome(%q) = %v, want a refusal that says %q", tc.dir, err, tc.want)
+			}
+		})
+	}
+	fresh := filepath.Join(root, "engine-home")
+	if err := ensureEngineHome(fresh); err != nil {
+		t.Fatalf("an absent home: %v", err)
+	}
+	if fi, err := os.Lstat(fresh); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("the created home: %v (%v), want a directory of mode 0700", fi, err)
+	}
+	if err := ensureEngineHome(fresh); err != nil {
+		t.Fatalf("an existing 0700 home of ours: %v", err)
 	}
 }
 
