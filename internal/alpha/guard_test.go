@@ -642,6 +642,12 @@ func (f firstOnly) Baseline(_ context.Context, p Plan) (BaselineObs, error) {
 	return BaselineObs{}, err
 }
 
+func (f firstOnly) ModelServe(_ context.Context, p Plan) (ModelServeObs, error) {
+	err := f.firstJobStarted(p)
+	f.after()
+	return ModelServeObs{}, err
+}
+
 // The first job's side of it, through Run: its deferred Close turns the NOT RUN into a failure that names the start, before any marker.
 func TestRunEndsAFailureWhenAFirstJobReadAsWaitingHadStartedByItsCancel(t *testing.T) {
 	row := rowOf("tunnel-hour-athena")

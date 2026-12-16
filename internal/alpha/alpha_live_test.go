@@ -193,6 +193,24 @@ func TestAlphaSanoServe(t *testing.T) {
 	runRow(t, "nowserve", SanoServeName)
 }
 
+// TestAlphaSanoModelNanbeige is the Nanbeige4.3-3B row of issue #735 (sanomodel.go) on Sano's gpu partition under profiles/sano.yaml, on vLLM v0.32.0, a
+// reasoning model with tool calls, at the max-model-len of its example: its identity under its tag; an arithmetic request answered in message.content; a real
+// tool call through the parser; a fingerprint; the engine's max-model-len and KV cache against the example's; one stream of exactly the tokens asked, with its
+// rate posted; every response attributed. A cold start is no NOT RUN: the staging the agent logged is posted.
+//
+//livecheck:alpha-sano-model-nanbeige
+func TestAlphaSanoModelNanbeige(t *testing.T) {
+	runRow(t, "modelserve", SanoModelNanbeigeName)
+}
+
+// TestAlphaSanoModelInkling is the Inkling-2-Mini row of issue #735 on Sano's gpu partition, on vLLM v0.35.0, a reasoning model with tool calls that also takes
+// images: the Nanbeige row's flow, and the colour of two images (a red one and a blue one), each answer its own colour and not the other's.
+//
+//livecheck:alpha-sano-model-inkling
+func TestAlphaSanoModelInkling(t *testing.T) {
+	runRow(t, "modelserve", SanoModelInklingName)
+}
+
 // TestBetaSanoLLMLabBaseline is HBEP-764's baseline row (issue #764, item 4; baseline.go) on Sano's gpu partition under profiles/sano.yaml: Qwen3-VL-8B on
 // one A100 and on LLMLab, LLMLab attached by a managed Provider as HBEP-5's overflow, on today's code with no Workload. P0 (one request answered by LLMLab
 // before the GPU job), the gate, P1 (N = the cap, none to LLMLab), P1-long (24k to 28k contexts, the engine's KV use and preemptions at the cap), P2 (N = the

@@ -419,6 +419,14 @@ func Run(ctx context.Context, cfg Config, st Steps, rec *Recorder, logf func(str
 		tags, obs = o.Tags, o
 		judge = func(j []provider.Job) []string { return VerifyBetaRouter(cfg.Row, o, j) }
 		summary = func(f []string, _ []provider.Job) string { return betaRouterPost(cfg.Row, o, f) }
+	case IsSanoModel(cfg.Row.Name):
+		o, serr := st.ModelServe(ctx, plan)
+		if serr != nil {
+			return nil, serr
+		}
+		tags, obs = o.Tags, o
+		judge = func(j []provider.Job) []string { return VerifyModelServe(cfg.Row, o, j) }
+		summary = func(f []string, _ []provider.Job) string { return modelServePost(cfg.Row, o, f) }
 	case strings.HasPrefix(cfg.Row.Name, "alpha-athena-now-serve"), IsSanoServe(cfg.Row.Name):
 		o, serr := st.NowServe(ctx, plan)
 		if serr != nil {

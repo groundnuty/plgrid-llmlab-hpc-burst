@@ -156,6 +156,22 @@ var nowServeFaults = []string{"cut", "short-stream", "past-deadline", "unattribu
 	"events-missing", "events-unchecked", "gauge-problem", "not-ready", "untagged", "wrong-partition", "default-lease", "short-lease", "duplicate-tag",
 	"extra-allocation"}
 
+// modelServeFaults are the model rows' failing faults (issue #735; internal/alpha, sanomodel_dry_test.go's modelCases), and modelServePassing the variants of the
+// stand-in that must still pass them: an answer in a sentence, the information the post carries whatever it shows (the engine's logged KV, a status.throughput that
+// is not reported, the staging the agent logged, cold or not), and a KV cache of exactly the example's max-model-len. The image faults are the Inkling row's alone.
+// Its NOT RUN is a job that never starts (TestEveryRowMapsAJobThatNeverStartedToNotRun).
+var modelServeFaults = []string{"text-wrong-answer", "text-answer-in-longer-number", "text-answer-only-in-reasoning", "text-reasoning-cut", "text-finish-filtered", "text-503", "text-no-answer",
+	"text-not-a-chat-completion", "tool-http-only", "tool-finish-only", "tool-calls-finish-stop", "tool-wrong-name", "tool-wrong-type", "tool-args-not-json", "tool-args-an-array",
+	"tool-args-an-object-not-a-string", "tool-args-no-city", "tool-args-city-a-number", "tool-args-city-empty", "tool-markup-tool-call", "tool-markup-bare-function",
+	"tool-markup-inkling", "tool-bare-json-with-call", "tool-bare-json", "tool-reasoning-cut", "tool-503", "fingerprint-empty", "fingerprint-null", "kv-unset",
+	"kv-below-max-model-len", "kv-one-below-max-model-len", "record-unread", "record-no-max-model-len", "record-max-model-len-low", "record-max-model-len-high",
+	"stream-cut", "stream-short", "stream-incomplete", "unattributed", "no-responses", "not-ready", "wrong-identity", "untagged", "wrong-partition", "default-lease",
+	"short-lease", "duplicate-tag", "extra-allocation"}
+var modelServeImageFaults = []string{"image-wrong-colour", "image-fixed-answer", "image-both-colours", "image-reasoning-cut", "image-503"}
+var modelServePassing = []string{"text-sentence", "tool-content-name-only", "kv-equals-max-model-len", "logged-kv-unread", "throughput-unreported", "record-fingerprint-empty",
+	"warm-unread", "warm-cold-then-retry", "warm-failed-then-retry", "warm-no-image", "warm-file-missing", "warm-truncated", "rehash-cold", "rehash-unread"}
+var modelServeImagePassing = []string{"image-capitalised", "image-word-boundary"}
+
 // betaRouterFaults are the router row's failing faults (issue #521; internal/alpha, dry_betarouter_test.go's betaRouterCases). Its NOT RUNs,
 // a node whose glibc is under 2.30, are TestTheRouterRowsGlibcNotRunThroughTheScript's; the dry run at the minimum is no failure.
 var betaRouterFaults = []string{"not-ready", "no-router-launch", "several-workers", "healthy-zero-at-ready", "healthy-absent-after-restart", "router-refused", "not-serving",
@@ -234,6 +250,10 @@ var dryRows = []dryRow{
 	// The Sano rows (issue #735): the Athena handover's faults and row A's, on Sano's gpu partition, with no slot.
 	{"alpha-sano-handover", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", handoverFaults, nil, nil},
 	{"alpha-sano-serve", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", nowServeFaults, []string{"rehash-cold", "rehash-unread", "warm-foreign-first", "warm-foreign-three"}, nil},
+	// The model rows (issue #735): the flow of eight checks; the image check is the Inkling row's alone.
+	{"alpha-sano-model-nanbeige", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", modelServeFaults, modelServePassing, nil},
+	{"alpha-sano-model-inkling", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", append(append([]string{}, modelServeFaults...), modelServeImageFaults...),
+		append(append([]string{}, modelServePassing...), modelServeImagePassing...), nil},
 	// The baseline row (issue #764): its failing faults; its INVALID faults end the run with exit 3 (baseline_test.go).
 	{"beta-sano-llmlab-baseline", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", baselineFaults, []string{"long-engine-readings", "engine-waiting-twice", "engine-waiting-blip", "engine-waiting-split", "ratio-wide", "p0-counts-null-events", "engine-waiting-cached", "llmlab-spill-1ms-before-the-cap", "dial-failure-other-target", "dial-failure-wrong-level", "dial-failure-in-error-field", "dial-failure-malformed"}, nil},
 	// The baseline's Athena twin (issue #764): row A's shape and slot on plgrid-now, host-dialed alone, with the baseline's flow at the cap of 3.
