@@ -39,7 +39,7 @@ var ruledSanoModels = []ruledModel{
 		engineVersion: "0.35.0",
 		imageDigest:   "sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56",
 		flags: map[string]string{
-			"max-model-len": "262144", "tensor-parallel-size": "1",
+			"max-model-len": "262144", "tensor-parallel-size": "1", "gpu-memory-utilization": "0.92",
 			"enable-auto-tool-choice": "true", "tool-call-parser": "inkling", "reasoning-parser": "inkling",
 		},
 	},
