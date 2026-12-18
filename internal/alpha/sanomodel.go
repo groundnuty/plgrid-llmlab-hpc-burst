@@ -94,9 +94,20 @@ const modelReasoningCutWords = "reasoning cut at max_tokens (finish_reason \"len
 //   - The qwen4 parser's (Qwen4-35B-A3B; vLLM nightly 5a6706eb, vllm/parser/qwen4.py), the Qwen3 grammar: Qwen4Parser subclasses Qwen3Parser and takes
 //     qwen3_config, so its markers are the qwen3_coder ones above (vllm/parser/qwen3.py, the same strings as v0.35.0's). It drops the bare "<function="
 //     outside a "<tool_call>"; the list still matches it.
+//   - The granite4 parser's (Granite 4; vllm/tool_parsers/granite4_tool_parser.py:58-59): "<tool_call>" and "</tool_call>", above.
+//   - The mistral parser's (Ministral-3; vllm/parser/mistral.py:61-62): mistral_common's special tokens "[TOOL_CALLS]", "[ARGS]" and "[CALL_ID]"
+//     (mistral_common 1.13.1's SpecialTokens, read in the v0.35.0 image and the nightly 5a6706eb). A call is "[TOOL_CALLS]name[ARGS]{...}".
+//   - The gemma4 parser's (Gemma 4; vllm/parser/gemma4.py:41-43): "<|tool_call>", "<tool_call|>" and its string delimiter "<|\"|>".
+//   - The phi4_mini_json parser's (Phi-4-mini; vllm/tool_parsers/phi4mini_tool_parser.py:52 and :60): its call "functools[...]", matched as
+//     "functools[".
+//     The same strings in v0.35.0 and the nightly 5a6706eb. The tool check reads no tool call's id, so the mistral parser's 9-character ids
+//     (vllm/parser/mistral.py, MistralToolCall) need nothing of it.
 var ToolCallMarkup = []string{
 	"<tool_call>", "</tool_call>", "<function=", "</function>", "<parameter=", "</parameter>",
 	"<|message_model|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>", "<|end_message|>",
+	"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]",
+	"<|tool_call>", "<tool_call|>", "<|\"|>",
+	"functools[",
 }
 
 // modelBareCall: a content that holds BOTH a JSON object that opens with a "name" member and an "args" member is Inkling's bare JSON call
