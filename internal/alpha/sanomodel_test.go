@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -187,12 +188,15 @@ func TestTheFlowsBodiesAreTheRequestsTheRulingAsks(t *testing.T) {
 	}
 }
 
-// The markers are the two parsers' own, typed here from vLLM's sources (qwen3_coder's: vllm/parser/qwen3.py:42-50; inkling's: vllm/parser/inkling.py:187-196),
-// and each alone in a content is a tool call the parser did not take out, even beside a call that is well formed.
+// The markers are the parsers' own, typed here from vLLM's sources (qwen3_coder's: vllm/parser/qwen3.py:42-50; inkling's: vllm/parser/inkling.py:187-196;
+// mistral's: mistral_common's SpecialTokens tool_calls, args and call_id; gemma4's: vllm/parser/gemma4.py:41-43; phi4_mini_json's:
+// vllm/tool_parsers/phi4mini_tool_parser.py:52 and :60), and each alone in a content is a tool call the parser did not take out, even beside a call
+// that is well formed.
 func TestAContentThatHoldsAnyToolCallMarkerFailsTheToolCheck(t *testing.T) {
 	typed := []string{
 		"<tool_call>", "</tool_call>", "<function=", "</function>", "<parameter=", "</parameter>",
 		"<|message_model|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>", "<|end_message|>",
+		"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "<|tool_call>", "<tool_call|>", `<|"|>`, "functools[", "<|tool_call|>", "<|/tool_call|>",
 	}
 	if got := slices.Clone(ToolCallMarkup); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(typed))) {
 		t.Errorf("ToolCallMarkup is %q, want %q", got, typed)
@@ -204,7 +208,7 @@ func TestAContentThatHoldsAnyToolCallMarkerFailsTheToolCheck(t *testing.T) {
 	}
 	for _, m := range typed {
 		f, _ := toolCheck(reply("before " + m + " after"))
-		if want := `the tool check: message.content holds raw tool-call markup (` + `"` + m + `"` + `): the parser did not take the call out`; !slices.Equal(f, []string{want}) {
+		if want := `the tool check: message.content holds raw tool-call markup (` + strconv.Quote(m) + `): the parser did not take the call out`; !slices.Equal(f, []string{want}) {
 			t.Errorf("marker %q: failures %q, want %q", m, f, want)
 		}
 	}
@@ -294,5 +298,48 @@ func TestAPostCarriesValuesOfTheirShapeAlone(t *testing.T) {
 	}
 	if !strings.Contains(post, "image digest (present, of a shape that is not posted)") {
 		t.Errorf("the post does not say the digest's shape is not posted:\n%s", post)
+	}
+}
+
+// The tool check reads no tool call's id, so the formats the four study models' parsers give pass alike: the mistral parser's 9 alphanumeric characters
+// (vllm/parser/mistral.py, MistralToolCall), an OpenAI-style "chatcmpl-tool-" id, and no id at all. And a content that still holds a Ministral or a Gemma 4
+// call in the parsers' own markup fails, as a Qwen3 or Inkling one does.
+func TestTheToolCheckTakesAnyToolCallIDAndCatchesMistralAndGemmaMarkup(t *testing.T) {
+	reply := func(id any, content string) ModelReply {
+		call := map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "arguments": `{"city":"Krakow"}`}}
+		if id != nil {
+			call["id"] = id
+		}
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"finish_reason": "tool_calls",
+			"message": map[string]any{"content": content, "tool_calls": []any{call}}}}})
+		return ModelReply{Status: 200, Body: string(b)}
+	}
+	for _, id := range []any{"aB3dE5gH9", "chatcmpl-tool-0123456789abcdef", nil} {
+		if f, _ := toolCheck(reply(id, "")); len(f) != 0 {
+			t.Errorf("id %v: failures %q, want none", id, f)
+		}
+	}
+	for content, marker := range map[string]string{
+		`[TOOL_CALLS]get_weather[ARGS]{"city":"Krakow"}`:                                      "[TOOL_CALLS]",
+		`<|tool_call>call:get_weather{city:<|"|>Krakow<|"|>}<tool_call|>`:                     "<|tool_call>",
+		`functools[{"name": "get_weather", "arguments": {"city": "Krakow"}}]`:                 "functools[",
+		`<|tool_call|>{"name": "get_weather", "arguments": {"city": "Krakow"}}<|/tool_call|>`: "<|tool_call|>",
+		`call:get_weather{city:Krakow}`:                                                       "call:<name>{",
+		`Sure. call:get_weather{city:Krakow} done`:                                            "call:<name>{",
+	} {
+		f, _ := toolCheck(reply("aB3dE5gH9", content))
+		if want := `the tool check: message.content holds raw tool-call markup (` + strconv.Quote(marker) + `): the parser did not take the call out`; !slices.Equal(f, []string{want}) {
+			t.Errorf("content %q: failures %q, want %q", content, f, want)
+		}
+	}
+}
+
+// Prose that says "call:" is no Gemma call: only "call:" with a function name and "{" at once is (modelBareGemmaCall), so a model that writes about a
+// tool call in its content does not fail the check.
+func TestProseThatSaysCallIsNoGemmaCall(t *testing.T) {
+	for _, content := range []string{"I will make a tool call: get_weather now.", "Next call: tomorrow", "recall:{", "call: get_weather{"} {
+		if m, bare := rawMarkup(content); m != "" || bare {
+			t.Errorf("content %q: marker %q, bare %t, want none", content, m, bare)
+		}
 	}
 }
