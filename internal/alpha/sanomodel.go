@@ -97,9 +97,12 @@ const modelReasoningCutWords = "reasoning cut at max_tokens (finish_reason \"len
 //   - The granite4 parser's (Granite 4; vllm/tool_parsers/granite4_tool_parser.py:58-59): "<tool_call>" and "</tool_call>", above.
 //   - The mistral parser's (Ministral-3; vllm/parser/mistral.py:61-62): mistral_common's special tokens "[TOOL_CALLS]", "[ARGS]" and "[CALL_ID]"
 //     (mistral_common 1.13.1's SpecialTokens, read in the v0.35.0 image and the nightly 5a6706eb). A call is "[TOOL_CALLS]name[ARGS]{...}".
-//   - The gemma4 parser's (Gemma 4; vllm/parser/gemma4.py:41-43): "<|tool_call>", "<tool_call|>" and its string delimiter "<|\"|>".
+//   - The gemma4 parser's (Gemma 4; vllm/parser/gemma4.py:41-43): "<|tool_call>", "<tool_call|>" and its string delimiter "<|\"|>". Its call is
+//     "<|tool_call>call:NAME{key:<|\"|>value<|\"|>}<tool_call|>" (the model's chat template); those markers are special tokens, so a parser that is not
+//     active can leave the bare "call:NAME{" alone in the content, which modelBareGemmaCall matches (and "call: " in prose does not).
 //   - The phi4_mini_json parser's (Phi-4-mini; vllm/tool_parsers/phi4mini_tool_parser.py:52 and :60): its call "functools[...]", matched as
-//     "functools[".
+//     "functools[", and the model's own trained tool-call tokens "<|tool_call|>" and "<|/tool_call|>" (its added_tokens.json), which no v0.35.0 parser
+//     reads, should the model ignore the template's functools instruction.
 //     The same strings in v0.35.0 and the nightly 5a6706eb. The tool check reads no tool call's id, so the mistral parser's 9-character ids
 //     (vllm/parser/mistral.py, MistralToolCall) need nothing of it.
 var ToolCallMarkup = []string{
@@ -107,7 +110,7 @@ var ToolCallMarkup = []string{
 	"<|message_model|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>", "<|end_message|>",
 	"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]",
 	"<|tool_call>", "<tool_call|>", "<|\"|>",
-	"functools[",
+	"functools[", "<|tool_call|>", "<|/tool_call|>",
 }
 
 // modelBareCall: a content that holds BOTH a JSON object that opens with a "name" member and an "args" member is Inkling's bare JSON call
@@ -116,6 +119,8 @@ var ToolCallMarkup = []string{
 var (
 	modelBareCallName = regexp.MustCompile(`\{\s*"name"\s*:`)
 	modelBareCallArgs = regexp.MustCompile(`"args"\s*:`)
+	// modelBareGemmaCall is Gemma 4's call with its special-token markers stripped: "call:" then a function name and "{" at once.
+	modelBareGemmaCall = regexp.MustCompile(`\bcall:[A-Za-z_][A-Za-z0-9_.-]*\{`)
 )
 
 // modelAnswerRE is the arithmetic answer as a whole number: 391 and not 3910 or a number that holds it.
@@ -343,6 +348,9 @@ func rawMarkup(content string) (marker string, bare bool) {
 		if strings.Contains(content, m) {
 			return m, false
 		}
+	}
+	if modelBareGemmaCall.MatchString(content) {
+		return "call:<name>{", false
 	}
 	return "", modelBareCallName.MatchString(content) && modelBareCallArgs.MatchString(content)
 }

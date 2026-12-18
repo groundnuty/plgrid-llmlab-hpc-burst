@@ -196,7 +196,7 @@ func TestAContentThatHoldsAnyToolCallMarkerFailsTheToolCheck(t *testing.T) {
 	typed := []string{
 		"<tool_call>", "</tool_call>", "<function=", "</function>", "<parameter=", "</parameter>",
 		"<|message_model|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>", "<|end_message|>",
-		"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "<|tool_call>", "<tool_call|>", `<|"|>`, "functools[",
+		"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "<|tool_call>", "<tool_call|>", `<|"|>`, "functools[", "<|tool_call|>", "<|/tool_call|>",
 	}
 	if got := slices.Clone(ToolCallMarkup); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(typed))) {
 		t.Errorf("ToolCallMarkup is %q, want %q", got, typed)
@@ -320,13 +320,26 @@ func TestTheToolCheckTakesAnyToolCallIDAndCatchesMistralAndGemmaMarkup(t *testin
 		}
 	}
 	for content, marker := range map[string]string{
-		`[TOOL_CALLS]get_weather[ARGS]{"city":"Krakow"}`:                      "[TOOL_CALLS]",
-		`<|tool_call>call:get_weather{city:<|"|>Krakow<|"|>}<tool_call|>`:     "<|tool_call>",
-		`functools[{"name": "get_weather", "arguments": {"city": "Krakow"}}]`: "functools[",
+		`[TOOL_CALLS]get_weather[ARGS]{"city":"Krakow"}`:                                      "[TOOL_CALLS]",
+		`<|tool_call>call:get_weather{city:<|"|>Krakow<|"|>}<tool_call|>`:                     "<|tool_call>",
+		`functools[{"name": "get_weather", "arguments": {"city": "Krakow"}}]`:                 "functools[",
+		`<|tool_call|>{"name": "get_weather", "arguments": {"city": "Krakow"}}<|/tool_call|>`: "<|tool_call|>",
+		`call:get_weather{city:Krakow}`:                                                       "call:<name>{",
+		`Sure. call:get_weather{city:Krakow} done`:                                            "call:<name>{",
 	} {
 		f, _ := toolCheck(reply("aB3dE5gH9", content))
 		if want := `the tool check: message.content holds raw tool-call markup (` + strconv.Quote(marker) + `): the parser did not take the call out`; !slices.Equal(f, []string{want}) {
 			t.Errorf("content %q: failures %q, want %q", content, f, want)
+		}
+	}
+}
+
+// Prose that says "call:" is no Gemma call: only "call:" with a function name and "{" at once is (modelBareGemmaCall), so a model that writes about a
+// tool call in its content does not fail the check.
+func TestProseThatSaysCallIsNoGemmaCall(t *testing.T) {
+	for _, content := range []string{"I will make a tool call: get_weather now.", "Next call: tomorrow", "recall:{", "call: get_weather{"} {
+		if m, bare := rawMarkup(content); m != "" || bare {
+			t.Errorf("content %q: marker %q, bare %t, want none", content, m, bare)
 		}
 	}
 }
