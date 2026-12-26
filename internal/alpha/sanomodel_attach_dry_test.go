@@ -12,54 +12,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	kptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelchecktest"
 )
 
+// The names of the fixtures are internal/modelchecktest's, typed there by hand (the deployment ID is a golden an independent implementation computed). The commits the
+// dry runs name are typed here.
 const (
-	attachDryNS     = "example-ns"
-	attachDryName   = "example-deployment"
-	attachDryModel  = "example-org/example-model-mini"
-	attachDryKey    = "example-client-key-0001"
-	attachDryMaxLen = 262144
-	attachDryUID    = types.UID("00000000-0000-4000-8000-0000000000a1")
-	attachDryMDUID  = types.UID("00000000-0000-4000-8000-0000000000b1")
-	attachDryRecord = "ver-00000000-0000-4000-8000-0000000000a1-1"
-	// The Provider the Instance runs on, its deployment ID (64 hex, display 0123456789ab) and the name every request must ask for: the model pinned to the
-	// Provider and the ID (HBEP-3, Pinned names), typed by hand.
-	attachDryProvider  = "example-provider"
-	attachDryDeployID  = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	attachDryDisplay   = "0123456789ab"
-	attachDryPinned    = "example-org/example-model-mini@example-provider/0123456789ab"
-	attachDryIdentity  = "id-0123456789ab"
-	attachDryInstance1 = "example-deployment-aaaaa"
-	// The deployment ID of another deployment, as a managed overflow's or another deployment's replies name it.
-	attachDryOtherID = "ffffffffffff"
-	// The two commits the dry runs name, typed by hand.
 	attachDryServiceCommit = "0123abc"
 	attachDryCheckCommit   = "89abcdef0123"
 )
@@ -67,395 +38,23 @@ const (
 // attachDryIDs are the commits of a dry run.
 var attachDryIDs = modelcheck.AttachIDs{ServiceCommit: attachDryServiceCommit, CheckCommit: attachDryCheckCommit}
 
-// attachSeen is one request the dry front took.
-type attachSeen struct {
-	method, path, auth string
-	body               string
-}
-
-// attachDryFront is the front of the dry run: it answers a chat completion as the dry engine of the model rows does, and writes down every request it took,
-// whatever it was, so that a request of another kind or to another path is seen.
-type attachDryFront struct {
-	t      *testing.T
-	fault  string
-	engine *dryModel
-	uid    types.UID
-	// other is a second server a redirect points at: it must take nothing.
-	other string
-
-	mu   sync.Mutex
-	seen []attachSeen
-	n    int
-	// hdrs are the response headers of the replies the front answered, as it finished them: what the world kept of each reply.
-	hdrs []http.Header
-}
-
-// responseHeaders are the headers of the replies the front answered, in order.
-func (f *attachDryFront) responseHeaders() []http.Header {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.hdrs)
-}
-
-func (f *attachDryFront) requests() []attachSeen {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.seen)
-}
-
-func (f *attachDryFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	b, _ := io.ReadAll(r.Body)
-	f.mu.Lock()
-	f.seen = append(f.seen, attachSeen{r.Method, r.URL.Path, r.Header.Get("Authorization"), string(b)})
-	f.n++
-	n := f.n
-	f.mu.Unlock()
-	if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
-		http.NotFound(w, r)
-		return
-	}
-	if f.fault == "redirect" {
-		http.Redirect(w, r, f.other+"/v1/chat/completions", http.StatusTemporaryRedirect)
-		return
-	}
-	h := w.Header()
-	f.mu.Lock()
-	f.hdrs = append(f.hdrs, h) // the live map: the handler finishes it before it writes, and a reader looks once the run is over
-	f.mu.Unlock()
-	h.Set("Hpcburst-Request-Id", fmt.Sprintf("req-%d", n))
-	h.Set("Hpcburst-Emitter", "instance")
-	h.Set("Hpcburst-Provider", attachDryProvider)
-	h.Set("Hpcburst-Deployment-Id", attachDryDisplay)
-	h.Set("Hpcburst-Instance", attachDryNS+"/"+attachDryInstance1)
-	h.Set("Hpcburst-Instance-Uid", string(f.uid))
-	switch f.fault {
-	case "unattributed":
-		if n == 1 {
-			h.Del("Hpcburst-Instance-Uid")
-		}
-	case "reply-other-deployment":
-		h.Set("Hpcburst-Deployment-Id", attachDryOtherID)
-	case "reply-other-provider":
-		h.Set("Hpcburst-Provider", "other-provider")
-	case "reply-from-front":
-		h.Set("Hpcburst-Emitter", "front")
-	case "reply-provider-emitter":
-		// What a managed Provider's reply holds: the old rule takes it as attributed, whatever it names.
-		h.Set("Hpcburst-Emitter", "provider")
-		h.Del("Hpcburst-Instance")
-		h.Del("Hpcburst-Instance-Uid")
-	case "reply-other-instance":
-		h.Set("Hpcburst-Instance-Uid", "00000000-0000-4000-8000-0000000000e9")
-	case "reply-other-instance-name":
-		h.Set("Hpcburst-Instance", attachDryNS+"/another-instance")
-	case "reply-no-deployment-id":
-		h.Del("Hpcburst-Deployment-Id")
-	case "reply-malformed-deployment-id":
-		h.Set("Hpcburst-Deployment-Id", "xyz")
-	}
-	var req struct {
-		Model     string `json:"model"`
-		MaxTokens int    `json:"max_tokens"`
-		MinTokens int    `json:"min_tokens"`
-		IgnoreEOS bool   `json:"ignore_eos"`
-		Stream    bool   `json:"stream"`
-		Options   struct {
-			Usage bool `json:"include_usage"`
-		} `json:"stream_options"`
-	}
-	if err := json.Unmarshal(b, &req); err != nil {
-		f.t.Errorf("the run sent a body that is not JSON: %v", err)
-		http.Error(w, "bad body", http.StatusBadRequest)
-		return
-	}
-	switch req.Model {
-	case attachDryPinned:
-	case attachDryModel:
-		// The plain model name: the front routes it by its own policy, here to a managed overflow that answers as well as the engine does, under a deployment
-		// ID that is not the attached one's, and with no Instance. A run that sends the plain name gets healthy bodies and the wrong deployment's headers.
-		h.Set("Hpcburst-Emitter", "provider")
-		h.Set("Hpcburst-Provider", "managed-overflow")
-		h.Set("Hpcburst-Deployment-Id", attachDryOtherID)
-		h.Del("Hpcburst-Instance")
-		h.Del("Hpcburst-Instance-Uid")
-	default:
-		h.Set("Hpcburst-Emitter", "front")
-		h.Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"error":{"code":"unknown_model"}}`)
-		return
-	}
-	if req.Stream {
-		f.stream(w, req.MinTokens == modelcheck.StreamTokens && req.MaxTokens == modelcheck.StreamTokens && req.IgnoreEOS && req.Options.Usage)
-		return
-	}
-	rep := f.engine.Chat(r.Context(), string(b))
-	if rep.NoAnswer {
-		panic(http.ErrAbortHandler) // the connection ends with no reply
-	}
-	h.Set("Content-Type", "application/json")
-	w.WriteHeader(rep.Status)
-	_, _ = io.WriteString(w, rep.Body)
-}
-
-// stream writes the throughput stream as an engine behind the front would: a few token chunks, a finish, the usage chunk and [DONE]. The engine stops at the
-// end of its text unless the request fixes the length (min_tokens and max_tokens together, with ignore_eos and the usage option).
-func (f *attachDryFront) stream(w http.ResponseWriter, fixed bool) {
-	tokens := 37
-	if fixed {
-		tokens = modelcheck.StreamTokens
-	}
-	if f.fault == "stream-short" {
-		tokens = 1000
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.WriteHeader(http.StatusOK)
-	fl, _ := w.(http.Flusher)
-	send := func(s string) {
-		_, _ = io.WriteString(w, "data: "+s+"\n\n")
-		if fl != nil {
-			fl.Flush()
-		}
-	}
-	send(`{"choices":[{"index":0,"delta":{"role":"assistant"}}]}`)
-	for i := 0; i < 3; i++ {
-		send(`{"choices":[{"index":0,"delta":{"content":"tok"}}]}`)
-	}
-	if f.fault == "stream-cut" {
-		send(`{"error":{"code":"stream_cut"}}`)
-		return // no usage chunk and no [DONE]: the stream is cut
-	}
-	if f.fault != "stream-incomplete" {
-		send(`{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`)
-	}
-	send(fmt.Sprintf(`{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":%d,"total_tokens":%d}}`, tokens, tokens+20))
-	send("[DONE]")
-}
-
-// attachDry is one dry run's rig: the fake API and what it saw, the front, and the world.
+// attachDry is one dry run's rig: the fake API and what it saw, the front (internal/modelchecktest's), and the world made over them.
 type attachDry struct {
-	t     *testing.T
-	base  client.WithWatch // the fake client itself: the objects are read from it, before and after
-	ic    client.WithWatch // the fake behind the interceptor that writes every call down: what the world is given as its Reader
-	front *attachDryFront
-	srv   *httptest.Server
-	other *httptest.Server
+	t *testing.T
+	*modelchecktest.Rig
 	world modelcheck.AttachWorld
-
-	mu     sync.Mutex
-	reads  []string // "Get ModelDeployment", "List InstanceList in <ns> by <selector>", ...
-	writes []string
 }
 
-func (d *attachDry) read(s string) {
-	d.mu.Lock()
-	d.reads = append(d.reads, s)
-	d.mu.Unlock()
-}
-
-func (d *attachDry) write(s string) {
-	d.mu.Lock()
-	d.writes = append(d.writes, s)
-	d.mu.Unlock()
-}
-
-// attachDryOpts say how a rig differs from the healthy one: the fault, and the Instances the API holds.
-type attachDryOpts struct {
-	fault string
-	// instances replaces the healthy ready Instance, when set.
-	instances []*v1alpha1.Instance
-	// noDeployment leaves the ModelDeployment out of the API.
-	noDeployment bool
-}
-
-func attachDryScheme(t *testing.T) *runtime.Scheme {
+// newAttachDry makes a rig and the attach-mode world over it. The deployment holds its own chat template, so the recompute of its ID reads no Hub.
+func newAttachDry(t *testing.T, o modelchecktest.Opts) *attachDry {
 	t.Helper()
-	s := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(s); err != nil {
-		t.Fatal(err)
-	}
-	if err := appsv1.AddToScheme(s); err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
-// attachDryDeployment is the ModelDeployment the service holds, as a model row's example has it: a vLLM engine pinned by version and digest, and a
-// max-model-len flag.
-func attachDryDeployment() *v1alpha1.ModelDeployment {
-	return &v1alpha1.ModelDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: attachDryName, Namespace: attachDryNS, UID: attachDryMDUID},
-		Spec: v1alpha1.ModelDeploymentSpec{Model: attachDryModel, Source: v1alpha1.ModelSource{Served: &v1alpha1.ServingSpec{
-			Engine: v1alpha1.EngineSpec{Name: "vllm", Version: "0.35.0", ImageDigest: dryModelDigest},
-			Flags:  []v1alpha1.EngineFlag{{Name: "max-model-len", Value: fmt.Sprint(attachDryMaxLen)}},
-		}}},
-	}
-}
-
-// attachDryInstance is an Instance of the deployment: owned by it as the controller owns one, labelled as it labels one, ready, with the status the run
-// reads.
-func attachDryInstance(name string, uid types.UID, phase v1alpha1.InstancePhase) *v1alpha1.Instance {
-	return &v1alpha1.Instance{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: attachDryNS, UID: uid,
-			Labels: map[string]string{v1alpha1.LabelModelDeployment: attachDryName, v1alpha1.LabelProvider: attachDryProvider, v1alpha1.LabelDeploymentID: attachDryDisplay},
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: v1alpha1.GroupVersion.String(), Kind: "ModelDeployment", Name: attachDryName, UID: attachDryMDUID,
-				Controller: kptr.To(true)}},
-		},
-		Spec: v1alpha1.InstanceSpec{DeploymentID: attachDryDeployID, IdentityRecord: attachDryIdentity},
-		Status: v1alpha1.InstanceStatus{
-			Phase: phase, ReadyTime: &metav1.Time{Time: time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)},
-			KVCacheTokens:      kptr.To(int64(attachDryMaxLen + 4096)),
-			VerificationRecord: attachDryRecord,
-			Throughput:         &v1alpha1.Throughput{TimePerOutputToken: "21ms", TimeToFirstToken: "310ms", TargetSessions: 8},
-		},
-	}
-}
-
-// attachDryIdentityRecord is the identity record the Instance names: a ControllerRevision labelled with the deployment ID's display form and as an identity
-// record, as the controller writes one.
-func attachDryIdentityRecord() *appsv1.ControllerRevision {
-	return &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: attachDryIdentity, Namespace: attachDryNS,
-		Labels: map[string]string{v1alpha1.LabelDeploymentID: attachDryDisplay, v1alpha1.LabelRecord: v1alpha1.RecordIdentity}},
-		Data: runtime.RawExtension{Raw: []byte(`{"canonical":{"files":[]}}`)}, Revision: 1}
-}
-
-func attachDryRevision(maxLen int64) *appsv1.ControllerRevision {
-	data := fmt.Sprintf(`{"fingerprint":"fp-dry-0001","engineVersion":"0.35.0","maxModelLen":%d}`, maxLen)
-	return &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: attachDryRecord, Namespace: attachDryNS}, Data: runtime.RawExtension{Raw: []byte(data)}, Revision: 1}
-}
-
-// newAttachDry makes a rig. The API faults are the dry faults of the model rows' own names: kv-unset, kv-below-max-model-len, record-unread,
-// record-max-model-len-low and not-ready.
-func newAttachDry(t *testing.T, o attachDryOpts) *attachDry {
-	t.Helper()
-	d := &attachDry{t: t}
-	in := attachDryInstance(attachDryInstance1, attachDryUID, v1alpha1.InstanceReady)
-	rec := attachDryRevision(attachDryMaxLen)
-	idrec := attachDryIdentityRecord()
-	switch o.fault {
-	case "label-disagrees":
-		in.Labels[v1alpha1.LabelDeploymentID] = attachDryOtherID
-	case "record-id-differs":
-		idrec.Labels[v1alpha1.LabelDeploymentID] = attachDryOtherID
-	case "record-kind-wrong":
-		idrec.Labels[v1alpha1.LabelRecord] = v1alpha1.RecordVerification
-	case "identity-record-missing":
-		idrec = nil
-	case "record-name-differs":
-		in.Spec.IdentityRecord = "id-" + attachDryOtherID
-	case "malformed-id":
-		in.Spec.DeploymentID = "not-a-deployment-id"
-	case "no-provider-label":
-		delete(in.Labels, v1alpha1.LabelProvider)
-	case "kv-unset":
-		in.Status.KVCacheTokens = nil
-	case "kv-below-max-model-len":
-		in.Status.KVCacheTokens = kptr.To(int64(100000))
-	case "record-unread":
-		in.Status.VerificationRecord = ""
-	case "record-max-model-len-low":
-		rec = attachDryRevision(32768)
-	case "not-ready":
-		in.Status.ReadyTime = nil
-	}
-	objs := []client.Object{rec}
-	if idrec != nil {
-		objs = append(objs, idrec)
-	}
-	if !o.noDeployment {
-		objs = append(objs, attachDryDeployment())
-	}
-	if o.instances != nil {
-		for _, x := range o.instances {
-			objs = append(objs, x.DeepCopy()) // the fake stamps what it is given: each rig takes its own copy
-		}
-	} else {
-		objs = append(objs, in)
-	}
-	d.base = fake.NewClientBuilder().WithScheme(attachDryScheme(t)).WithObjects(objs...).Build()
-
-	// The Reader the world gets is the fake behind an interceptor that writes down every read and every write, and refuses a write: a world that wrote would
-	// fail here, and the write is seen by the list below too.
-	refuse := func(what string) error {
-		d.write(what)
-		return errors.New("a write was refused by the dry run's API: " + what)
-	}
-	d.ic = interceptor.NewClient(d.base, interceptor.Funcs{
-		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			d.read(fmt.Sprintf("Get %s", attachKind(obj)))
-			return c.Get(ctx, key, obj, opts...)
-		},
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			var lo client.ListOptions
-			lo.ApplyOptions(opts)
-			sel := ""
-			if lo.LabelSelector != nil {
-				sel = lo.LabelSelector.String()
-			}
-			d.read(fmt.Sprintf("List %s in %s by %s", attachKind(list), lo.Namespace, sel))
-			return c.List(ctx, list, opts...)
-		},
-		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
-			return refuse("Create")
-		},
-		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
-			return refuse("Update")
-		},
-		Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
-			return refuse("Patch")
-		},
-		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
-			return refuse("Delete")
-		},
-		DeleteAllOf: func(context.Context, client.WithWatch, client.Object, ...client.DeleteAllOfOption) error {
-			return refuse("DeleteAllOf")
-		},
-		SubResource: func(c client.WithWatch, sub string) client.SubResourceClient {
-			d.write("SubResource " + sub)
-			return c.SubResource(sub)
-		},
-	})
-
-	d.other = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("a request reached the server a redirect pointed at: %s %s", r.Method, r.URL.Path)
-	}))
-	t.Cleanup(d.other.Close)
-	d.front = &attachDryFront{t: t, fault: o.fault, uid: attachDryUID, other: d.other.URL,
-		engine: &dryModel{d: &drySteps{t: t, cfg: Config{DryFault: o.fault}}, maxed: attachDryMaxLen}}
-	d.srv = httptest.NewServer(d.front)
-	t.Cleanup(d.srv.Close)
-
-	w, err := modelcheck.NewAttachFromReader(modelcheck.AttachConfig{Front: d.srv.URL, Key: attachDryKey, Deployment: attachDryNS + "/" + attachDryName, Logf: t.Logf}, d.ic)
+	rig := modelchecktest.NewRig(t, o)
+	w, err := modelcheck.NewAttachFromReader(modelcheck.AttachConfig{Front: rig.FrontURL, Key: modelchecktest.Key,
+		Deployment: modelchecktest.Namespace + "/" + modelchecktest.DeploymentName, Logf: t.Logf}, rig.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.world = w
-	return d
-}
-
-// attachKind is the kind of an object or a list, by its Go type.
-func attachKind(o any) string { return reflect.TypeOf(o).Elem().Name() }
-
-// snapshot is every object of the kinds the rig holds, as the fake client itself has them (never through the interceptor): their JSON, resourceVersions
-// included, so an update, a create or a delete of any of them is a different snapshot. Allocations are listed too, which the run never reads, so that one
-// it made would show.
-func (d *attachDry) snapshot() []byte {
-	d.t.Helper()
-	ctx := context.Background()
-	var out bytes.Buffer
-	for _, l := range []client.ObjectList{&v1alpha1.ModelDeploymentList{}, &v1alpha1.InstanceList{}, &v1alpha1.AllocationList{}, &v1alpha1.ProviderList{}, &appsv1.ControllerRevisionList{}} {
-		if err := d.base.List(ctx, l); err != nil {
-			d.t.Fatal(err)
-		}
-		b, err := json.Marshal(l)
-		if err != nil {
-			d.t.Fatal(err)
-		}
-		out.Write(b)
-		out.WriteByte('\n')
-	}
-	return out.Bytes()
+	return &attachDry{t: t, Rig: rig, world: w}
 }
 
 // run runs RunModelAttach over the rig's world and judges it, as the live test does.
@@ -476,6 +75,11 @@ const (
 	wantIdentityRecord = "the identity record the Instance names is missing or not for its deployment ID"
 	wantReplyOtherID   = "a reply's Hpcburst-Deployment-Id header names another deployment ID than the Instance's"
 	wantReplyNoID      = "a reply's Hpcburst-Deployment-Id header is missing or is not a deployment ID's display form"
+	// What a request that got no HTTP response, or was answered 401 or 403, leaves unknown (HBEP-10, Operator checks): the checks that read its reply. The attach row
+	// is the live row of a service, and counts an unknown as a failure, so these are among its failures.
+	wantIdentityUnjudged    = "a request got no HTTP response, or was answered 401 or 403, so the deployment ID its reply names is unknown"
+	wantAttributionUnjudged = "a request got no HTTP response, or was answered 401 or 403, so its attribution is unknown"
+	wantStreamNoAnswer      = "the throughput stream: the front gave no answer"
 )
 
 // The failed checks the dry cases end with, typed by hand: the words of the checks, and the ones the rows' own cases type.
@@ -493,7 +97,7 @@ func attachCases() []attachCase {
 		{"tool-http-only", false, []string{wantToolStop, wantToolNoCalls}},
 		{"text-wrong-answer", false, []string{wantAnswerMissing}},
 		{"text-503", false, []string{"the text check: HTTP status 503, want 200", wantFpUnknown}},
-		{"text-no-answer", false, []string{"the text check: the front gave no answer", wantFpUnknown}},
+		{"text-no-answer", false, []string{"the text check: the front gave no answer", wantFpUnknown, wantIdentityUnjudged, wantAttributionUnjudged}},
 		// The KV check and the verification record.
 		{"kv-below-max-model-len", false, []string{"the KV check: status.kvCacheTokens is 100000, below the example's max-model-len of 262144"}},
 		{"kv-unset", false, []string{wantKVUnset}},
@@ -527,6 +131,18 @@ func attachCases() []attachCase {
 		{"record-kind-wrong", false, []string{wantIdentityRecord}},
 		{"identity-record-missing", false, []string{wantIdentityRecord}},
 		{"record-name-differs", false, []string{wantIdentityLabel, wantIdentityRecord}},
+		// A request that got no HTTP response, or was answered 401 or 403, is not judged: the checks that read its reply are unknown (here, failures of a row that made
+		// the deployment itself), and the checks that read the other replies still judge them. A reply that came and was cut is judged.
+		{"all-401", false, []string{"the text check: HTTP status 401, want 200", wantFpUnknown, "the tool check: HTTP status 401, want 200", wantStreamNoAnswer, wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"all-403", false, []string{"the text check: HTTP status 403, want 200", wantFpUnknown, "the tool check: HTTP status 403, want 200", wantStreamNoAnswer, wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"all-no-response", false, []string{"the text check: the front gave no answer", wantFpUnknown, "the tool check: the front gave no answer", wantStreamNoAnswer, wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"text-401", false, []string{"the text check: HTTP status 401, want 200", wantFpUnknown, wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"tool-403", false, []string{"the tool check: HTTP status 403, want 200", wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"stream-401", false, []string{wantStreamNoAnswer, wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"stream-no-response", false, []string{wantStreamNoAnswer, wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"image-401", true, []string{"the image check, the red image: HTTP status 401, want 200", "the image check, the blue image: HTTP status 401, want 200", wantIdentityUnjudged, wantAttributionUnjudged}},
+		{"text-body-cut", false, []string{"the text check: the reply is not a chat completion with a choice", wantFpUnknown}},
+		{"tool-body-cut", false, []string{"the tool check: the reply is not a chat completion with a choice"}},
 	}
 }
 
@@ -543,8 +159,8 @@ func TestAnAttachRunFailsExactlyTheChecksOfItsFault(t *testing.T) {
 			label += "-with-images"
 		}
 		t.Run(label, func(t *testing.T) {
-			d := newAttachDry(t, attachDryOpts{fault: c.fault})
-			before := d.snapshot()
+			d := newAttachDry(t, modelchecktest.Opts{Fault: c.fault})
+			before := d.Snapshot()
 			o, got, err := d.run(c.images)
 			if err != nil {
 				t.Fatalf("the run broke: %v", err)
@@ -556,18 +172,18 @@ func TestAnAttachRunFailsExactlyTheChecksOfItsFault(t *testing.T) {
 			if !slices.Equal(got, want) {
 				t.Fatalf("fault %q: failed checks\n  %q\nwant exactly\n  %q", c.fault, got, want)
 			}
-			if o.Attach == nil || o.Attach.Target != attachDryNS+"/"+attachDryName || o.Attach.Model != attachDryModel {
+			if o.Attach == nil || o.Attach.Target != modelchecktest.Namespace+"/"+modelchecktest.DeploymentName || o.Attach.Model != modelchecktest.Model {
 				t.Errorf("the observation does not name what it attached to: %+v", o.Attach)
 			}
 			// The API: the same client's objects, byte for byte; no write call; and only the reads the service's account may make.
-			if after := d.snapshot(); !bytes.Equal(before, after) {
+			if after := d.Snapshot(); !bytes.Equal(before, after) {
 				t.Errorf("the fake API's objects changed over the run:\nbefore %s\nafter  %s", before, after)
 			}
-			if len(d.writes) != 0 {
-				t.Errorf("the run wrote to the API: %v", d.writes)
+			if len(d.Writes()) != 0 {
+				t.Errorf("the run wrote to the API: %v", d.Writes())
 			}
 			// The front: POST to /v1/chat/completions, with the client key as the bearer, and nothing else.
-			reqs := d.front.requests()
+			reqs := d.Front.Requests()
 			asked := 3 // the text, the tool call and the stream
 			if c.images {
 				asked += 2
@@ -576,21 +192,21 @@ func TestAnAttachRunFailsExactlyTheChecksOfItsFault(t *testing.T) {
 				t.Errorf("the front took %d requests, want %d", len(reqs), asked)
 			}
 			for _, r := range reqs {
-				if r.method != http.MethodPost || r.path != "/v1/chat/completions" || r.auth != "Bearer "+attachDryKey {
-					t.Errorf("the front took %s %s with the wrong or no key, which no attach-mode run sends", r.method, r.path)
+				if r.Method != http.MethodPost || r.Path != "/v1/chat/completions" || r.Auth != "Bearer "+modelchecktest.Key {
+					t.Errorf("the front took %s %s with the wrong or no key, which no attach-mode run sends", r.Method, r.Path)
 				}
 				// Every request names the deployment pinned to its Provider and ID, as HBEP-3's pinned form has it, typed by hand: never the plain model name.
 				var named struct {
 					Model string `json:"model"`
 				}
-				if err := json.Unmarshal([]byte(r.body), &named); err != nil || named.Model != attachDryPinned {
-					t.Errorf("a request asked for the model %q, want %q", named.Model, attachDryPinned)
+				if err := json.Unmarshal([]byte(r.Body), &named); err != nil || named.Model != modelchecktest.Pinned {
+					t.Errorf("a request asked for the model %q, want %q", named.Model, modelchecktest.Pinned)
 				}
 			}
 			// The image requests are the ones whose body holds an image.
 			images := 0
 			for _, r := range reqs {
-				if strings.Contains(r.body, "image_url") {
+				if strings.Contains(r.Body, "image_url") {
 					images++
 				}
 			}
@@ -602,80 +218,119 @@ func TestAnAttachRunFailsExactlyTheChecksOfItsFault(t *testing.T) {
 }
 
 // The API reads of a healthy run are exactly the three kinds the service's account may read, in the order of the flow: the ModelDeployment, the Instances of
-// the deployment by the controller's label in its namespace, and, from the Instance and its verification record, the Instance three times and the record
-// once. Nothing else is read, and no Reader call is a write.
+// the namespace (one list, no selector: the pinned name reaches the Instances of every deployment of the model), and, from the Instance and its verification
+// record, the Instance three times and the record once. The deployment holds its own chat template, so the recompute of its ID reads no Hub. Nothing else is read, and no Reader call is a write.
 func TestAnAttachRunReadsOnlyTheKindsItMayRead(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{})
+	d := newAttachDry(t, modelchecktest.Opts{})
 	if _, got, err := d.run(false); err != nil || len(got) != 0 {
 		t.Fatalf("the healthy run: failures %q, err %v", got, err)
 	}
 	want := []string{
 		"Get ModelDeployment",
-		"List InstanceList in example-ns by hpcburst.groundnuty.github.io/model-deployment=example-deployment",
+		"List InstanceList in example-ns by ",
 		"Get ControllerRevision",                 // the identity record, in Start
 		"Get Instance", "Get ControllerRevision", // Record
 		"Get Instance", // KVCacheTokens
 		"Get Instance", // InstanceThroughput
 	}
-	if !slices.Equal(d.reads, want) {
-		t.Errorf("the API calls were\n  %q\nwant exactly\n  %q", d.reads, want)
+	if !slices.Equal(d.Reads(), want) {
+		t.Errorf("the API calls were\n  %q\nwant exactly\n  %q", d.Reads(), want)
 	}
-	if len(d.writes) != 0 {
-		t.Errorf("writes: %v", d.writes)
+	if len(d.Writes()) != 0 {
+		t.Errorf("writes: %v", d.Writes())
 	}
 }
 
 // The rig's controls: a write through the Reader's own client IS refused and written down, a snapshot DOES change when an object does, and the front DOES
 // write down a request of another kind. Without them the checks above would pass on a rig that sees nothing.
 func TestTheAttachRigsControlsSeeWhatTheyAreMeantTo(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{})
+	d := newAttachDry(t, modelchecktest.Opts{})
 	// A write through the interceptor's client is seen and refused. The world holds a Reader, so the control takes the client the world was given.
-	ic := d.ic
-	in := attachDryInstance("example-deployment-zzzzz", "00000000-0000-4000-8000-0000000000ff", v1alpha1.InstanceReady)
-	before := d.snapshot()
-	if err := ic.Create(context.Background(), in); err == nil || len(d.writes) != 1 || d.writes[0] != "Create" {
-		t.Errorf("a Create through the Reader's client: err %v, writes %v, want it refused and written down", err, d.writes)
+	ic := d.Reader
+	in := modelchecktest.Instance("example-deployment-zzzzz", "00000000-0000-4000-8000-0000000000ff", v1alpha1.InstanceReady)
+	before := d.Snapshot()
+	if err := ic.Create(context.Background(), in); err == nil || len(d.Writes()) != 1 || d.Writes()[0] != "Create" {
+		t.Errorf("a Create through the Reader's client: err %v, writes %v, want it refused and written down", err, d.Writes())
 	}
-	if err := ic.Delete(context.Background(), attachDryDeployment()); err == nil || !slices.Equal(d.writes, []string{"Create", "Delete"}) {
-		t.Errorf("a Delete through the Reader's client: err %v, writes %v", err, d.writes)
+	if err := ic.Delete(context.Background(), modelchecktest.Deployment()); err == nil || !slices.Equal(d.Writes(), []string{"Create", "Delete"}) {
+		t.Errorf("a Delete through the Reader's client: err %v, writes %v", err, d.Writes())
 	}
-	if !bytes.Equal(before, d.snapshot()) {
+	if !bytes.Equal(before, d.Snapshot()) {
 		t.Errorf("a refused write changed the API")
 	}
 	// An update made behind the interceptor's back changes the snapshot.
 	cur := &v1alpha1.Instance{}
-	if err := d.base.Get(context.Background(), client.ObjectKey{Namespace: attachDryNS, Name: "example-deployment-aaaaa"}, cur); err != nil {
+	if err := d.Base.Get(context.Background(), client.ObjectKey{Namespace: modelchecktest.Namespace, Name: "example-deployment-aaaaa"}, cur); err != nil {
 		t.Fatal(err)
 	}
 	cur.Labels["touched"] = "yes"
-	if err := d.base.Update(context.Background(), cur); err != nil {
+	if err := d.Base.Update(context.Background(), cur); err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Equal(before, d.snapshot()) {
+	if bytes.Equal(before, d.Snapshot()) {
 		t.Errorf("the snapshot did not change when an Instance did, so it proves nothing")
 	}
 	// A create and a delete of the same object leave the snapshot as it was, which is why the calls are read as well as the objects: the control above
 	// shows the calls are written down.
 	// The front writes down a request of another kind.
-	resp, err := http.Get(d.srv.URL + "/healthz")
+	resp, err := http.Get(d.FrontURL + "/healthz")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if r := d.front.requests(); len(r) != 1 || r[0].method != http.MethodGet || r[0].path != "/healthz" {
+	if r := d.Front.Requests(); len(r) != 1 || r[0].Method != http.MethodGet || r[0].Path != "/healthz" {
 		t.Errorf("the front did not write down a GET of another path: %+v", r)
+	}
+}
+
+// A deployment whose flags do not turn on auto tool choice has no tool check: the request is not sent and the post says it is not applicable, where a row's post
+// always had the check; and one with no max-model-len flag is held to the engine's own context, which the post says. Each is a deployment of its own golden ID.
+func TestAnAttachRunOfADeploymentWithoutToolFlagsOrWithoutAMaxModelLenFlag(t *testing.T) {
+	d := newAttachDry(t, modelchecktest.Opts{Variant: &modelchecktest.NoTool})
+	o, failures, err := d.run(false)
+	if err != nil || len(failures) != 0 {
+		t.Fatalf("a deployment with no tool flags: failures %q, err %v", failures, err)
+	}
+	for _, r := range d.Front.Requests() {
+		if strings.Contains(r.Body, `"tools"`) {
+			t.Errorf("a tool request was sent to a deployment whose flags do not turn on auto tool choice")
+		}
+	}
+	if n := len(d.Front.Requests()); n != 2 {
+		t.Errorf("the front took %d requests, want the text and the stream", n)
+	}
+	post := modelAttachPost(SanoModelAttachRow(false), o, failures)
+	if want := "- the tool check: not applicable; the deployment's flags do not turn on auto tool choice (enable-auto-tool-choice true with a tool-call-parser), so no tool request was sent\n"; !strings.Contains(post, want) {
+		t.Errorf("the post lacks %q:\n%s", want, post)
+	}
+	if !strings.Contains(post, "- attribution: ok; 2 of 2 responses carried it\n") {
+		t.Errorf("attribution counts the replies that were sent:\n%s", post)
+	}
+	// No flag: the KV cache is held to the record's maxModelLen, and the post says the flag is absent.
+	d = newAttachDry(t, modelchecktest.Opts{Variant: &modelchecktest.NoLen})
+	o, failures, err = d.run(false)
+	if err != nil || len(failures) != 0 {
+		t.Fatalf("a deployment with no max-model-len flag: failures %q, err %v", failures, err)
+	}
+	post = modelAttachPost(SanoModelAttachRow(false), o, failures)
+	if want := "the deployment's max-model-len flag: absent, so the engine's own context, the verification record's maxModelLen, is the bound; the verification record's maxModelLen: 262144;"; !strings.Contains(post, want) {
+		t.Errorf("the post lacks %q:\n%s", want, post)
+	}
+	d = newAttachDry(t, modelchecktest.Opts{Variant: &modelchecktest.NoLen, Fault: "kv-below-max-model-len"})
+	if _, failures, err = d.run(false); err != nil || !slices.Equal(failures, []string{"the KV check: status.kvCacheTokens is 100000, below the verification record's maxModelLen of 262144 (the deployment has no max-model-len flag)"}) {
+		t.Errorf("a KV cache below the engine's context, with no flag: failures %q, err %v", failures, err)
 	}
 }
 
 // A redirect is not followed: the front's answer is the 307 itself, and the server it points at takes nothing (it fails the test on any request), so the key
 // goes to no other host.
 func TestAnAttachRunFollowsNoRedirect(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{fault: "redirect"})
+	d := newAttachDry(t, modelchecktest.Opts{Fault: "redirect"})
 	rep := d.world.Chat(context.Background(), modelcheck.TextBody("m"))
 	if rep.Status != http.StatusTemporaryRedirect || rep.NoAnswer {
 		t.Errorf("the reply is %+v, want the 307 itself", rep)
 	}
-	if r := d.front.requests(); len(r) != 1 {
+	if r := d.Front.Requests(); len(r) != 1 {
 		t.Errorf("the front took %d requests, want 1", len(r))
 	}
 }
@@ -684,49 +339,52 @@ func TestAnAttachRunFollowsNoRedirect(t *testing.T) {
 // the API is as it was.
 func TestAnAttachRunRefusesADeploymentWithoutExactlyOneReadyInstance(t *testing.T) {
 	ready := func(name string, uid types.UID) *v1alpha1.Instance {
-		return attachDryInstance(name, uid, v1alpha1.InstanceReady)
+		return modelchecktest.Instance(name, uid, v1alpha1.InstanceReady)
 	}
 	pending := func(name string, uid types.UID) *v1alpha1.Instance {
-		return attachDryInstance(name, uid, v1alpha1.InstancePending)
+		return modelchecktest.Instance(name, uid, v1alpha1.InstancePending)
 	}
 	foreign := ready("example-deployment-foreign", "00000000-0000-4000-8000-0000000000f1")
 	foreign.OwnerReferences[0].UID = "00000000-0000-4000-8000-0000000000f2" // an earlier deployment of the same name owned it
+	foreign.Labels[v1alpha1.LabelProvider] = "another-provider"             // on another Provider, so the pinned name does not reach it
 	unowned := ready("example-deployment-unowned", "00000000-0000-4000-8000-0000000000f3")
 	unowned.OwnerReferences = nil
+	unowned.Labels[v1alpha1.LabelProvider] = "another-provider"
 	cases := []struct {
 		name string
-		o    attachDryOpts
+		o    modelchecktest.Opts
 		want string // a substring of the error
 	}{
-		{"no Instance at all", attachDryOpts{instances: []*v1alpha1.Instance{}}, "attach refused: the deployment has no ready Instance (0 of its own, none ready), so no request was sent"},
-		{"one pending", attachDryOpts{instances: []*v1alpha1.Instance{pending("example-deployment-p", "00000000-0000-4000-8000-0000000000c1")}},
+		{"no Instance at all", modelchecktest.Opts{Instances: []*v1alpha1.Instance{}}, "attach refused: the deployment has no ready Instance (0 of its own, none ready), so no request was sent"},
+		{"one pending", modelchecktest.Opts{Instances: []*v1alpha1.Instance{pending("example-deployment-p", "00000000-0000-4000-8000-0000000000c1")}},
 			"attach refused: the deployment has no ready Instance (1 of its own, none ready), so no request was sent"},
-		{"two ready", attachDryOpts{instances: []*v1alpha1.Instance{ready("example-deployment-r1", "00000000-0000-4000-8000-0000000000c2"), ready("example-deployment-r2", "00000000-0000-4000-8000-0000000000c3")}},
-			"attach refused: the deployment has 2 ready Instances, and this run ties the status it reads and the replies it counts to one, so no request was sent"},
-		{"a ready Instance an earlier deployment of the name owned, and one nobody owns", attachDryOpts{instances: []*v1alpha1.Instance{foreign, unowned}},
+		{"two ready", modelchecktest.Opts{Instances: []*v1alpha1.Instance{ready("example-deployment-r1", "00000000-0000-4000-8000-0000000000c2"), ready("example-deployment-r2", "00000000-0000-4000-8000-0000000000c3")}},
+			"attach refused: the deployment has 2 ready Instances (example-ns/example-deployment-r1, example-ns/example-deployment-r2), and the pinned name reaches them all, so the status the run reads and the replies it counts cannot be tied to one: no request was sent"},
+		{"a ready Instance an earlier deployment of the name owned, and one nobody owns", modelchecktest.Opts{Instances: []*v1alpha1.Instance{foreign, unowned}},
 			"attach refused: the deployment has no ready Instance (0 of its own, none ready), so no request was sent"},
-		{"no deployment", attachDryOpts{noDeployment: true}, "attach refused: the deployment could not be read"},
-		{"an Instance with a malformed deployment ID", attachDryOpts{fault: "malformed-id"}, "attach refused: the Instance carries no full deployment ID, so no request could be pinned to it and none was sent"},
-		{"an Instance with no Provider label", attachDryOpts{fault: "no-provider-label"}, "attach refused: the Instance carries no Provider label of a shape a request can be pinned to, so no request was sent"},
+		{"no deployment", modelchecktest.Opts{NoDeployment: true}, "attach refused: the deployment could not be read"},
+		{"an Instance with a malformed deployment ID", modelchecktest.Opts{Fault: "malformed-id"}, "attach refused: the Instance carries no full deployment ID, so no request could be pinned to it and none was sent"},
+		{"an Instance with no Provider label", modelchecktest.Opts{Fault: "no-provider-label"}, "attach refused: the Instance carries no Provider label of a shape a request can be pinned to, so no request was sent"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			d := newAttachDry(t, c.o)
-			before := d.snapshot()
+			before := d.Snapshot()
 			_, _, err := d.run(false)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("the run's error is %v, want it to hold %q", err, c.want)
 			}
-			if n := len(d.front.requests()); n != 0 {
+			if n := len(d.Front.Requests()); n != 0 {
 				t.Errorf("the front took %d requests of a refused run", n)
 			}
-			if !bytes.Equal(before, d.snapshot()) || len(d.writes) != 0 {
-				t.Errorf("a refused run changed the API: writes %v", d.writes)
+			if !bytes.Equal(before, d.Snapshot()) || len(d.Writes()) != 0 {
+				t.Errorf("a refused run changed the API: writes %v", d.Writes())
 			}
 		})
 	}
-	// Two ready Instances where one of them is another deployment's, or an earlier one's: the foreign one is not counted, and the run goes on.
-	d := newAttachDry(t, attachDryOpts{instances: []*v1alpha1.Instance{attachDryInstance(attachDryInstance1, attachDryUID, v1alpha1.InstanceReady), foreign, unowned}})
+	// Two ready Instances where one of them is another deployment's, or an earlier one's, on another Provider: the pinned name does not reach them, they are not
+	// counted, and the run goes on. (On the same Provider and ID they are reached, and the run is refused: internal/modelcheck's world tests.)
+	d := newAttachDry(t, modelchecktest.Opts{Instances: []*v1alpha1.Instance{modelchecktest.Instance(modelchecktest.InstanceName, modelchecktest.InstanceUID, v1alpha1.InstanceReady), foreign, unowned}})
 	if _, got, err := d.run(false); err != nil || len(got) != 0 {
 		t.Errorf("one owned ready Instance beside two that are not the deployment's: failures %q, err %v", got, err)
 	}
@@ -736,7 +394,7 @@ func TestAnAttachRunRefusesADeploymentWithoutExactlyOneReadyInstance(t *testing.
 // deployment shape and tags a row would fail, passes here. The identity check is not read in an attach-mode run, which is no failure, and a row's own run
 // still fails on it, with the words it always had.
 func TestAnAttachRunHasNoCheckOfAJobOfItsOwnAndTheRowsStillHaveTheIdentityCheck(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{})
+	d := newAttachDry(t, modelchecktest.Opts{})
 	o, got, err := d.run(false)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("the healthy run: failures %q, err %v", got, err)
@@ -753,7 +411,7 @@ func TestAnAttachRunHasNoCheckOfAJobOfItsOwnAndTheRowsStillHaveTheIdentityCheck(
 			identity = c
 		}
 	}
-	if identity.NotRead != modelcheck.IdentityNotRead || len(identity.Failures) != 0 {
+	if identity.NotRead != modelcheck.IdentityNotRead || len(identity.Problems()) != 0 {
 		t.Errorf("an attach-mode run's identity check: %+v, want its API legs made and passing, and the job's name and the tag not read", identity)
 	}
 	// The rows' own identity code is the same code: its full check fails what an attach-mode run cannot read (the job's name under the tag), with the words it
@@ -770,7 +428,7 @@ func TestAnAttachRunHasNoCheckOfAJobOfItsOwnAndTheRowsStillHaveTheIdentityCheck(
 	var rowIdentity []string
 	for _, c := range modelChecks(row, rowObs) {
 		if c.Name == "the deployment ID under its tag" {
-			rowIdentity = c.Failures
+			rowIdentity = c.Problems()
 		}
 	}
 	if !slices.Equal(rowIdentity, []string{"the Instance's deployment ID under its tag was not read"}) {
@@ -787,7 +445,7 @@ var attachRateRE = regexp.MustCompile(`tokens/s from the client's first byte to 
 // What the post says. Its first lines name the run for what it is, the deployment, the model, the engine and the two commits; each of the three things an
 // attach-mode run does not read says so in words; and no text the model wrote, no URL and no key is in it.
 func TestAnAttachRunsPostSaysWhatItIsAndWhatItDidNotRead(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{})
+	d := newAttachDry(t, modelchecktest.Opts{})
 	o, failures, err := d.run(true)
 	if err != nil || len(failures) != 0 {
 		t.Fatalf("the healthy run: failures %q, err %v", failures, err)
@@ -804,7 +462,7 @@ func TestAnAttachRunsPostSaysWhatItIsAndWhatItDidNotRead(t *testing.T) {
 		t.Errorf("the post opens\n%s\nwant it to open\n%s", strings.Join(lines[:min(len(lines), len(wantHead))], "\n"), strings.Join(wantHead, "\n"))
 	}
 	for _, want := range []string{
-		"- the deployment ID under its tag: ok; the Instance's deployment ID, its label, its identity record and the deployment ID of 5 replies agree: true; not read (attach mode): the job's name in the cluster's queue and the Allocation's tag, which need the cluster\n",
+		"- the deployment ID under its tag: ok; the Instance's deployment ID, its label, its identity record and the deployment ID of 5 replies agree: true; the deployment ID recomputed from the deployment's current serving spec equals the Instance's: true; not read (attach mode): the job's name in the cluster's queue and the Allocation's tag, which need the cluster\n",
 		"- the text check: ok; HTTP 200; finish_reason \"stop\"; the answer 391 as a whole number is in message.content: true\n",
 		"- the tool check: ok; HTTP 200; finish_reason \"tool_calls\"; 1 tool call(s); a get_weather call with a city: true; raw tool-call markup in message.content: false\n",
 		"- the image check: ok; the red image: HTTP 200, names red: true, names blue: false; the blue image: HTTP 200, names blue: true, names red: false\n",
@@ -822,7 +480,7 @@ func TestAnAttachRunsPostSaysWhatItIsAndWhatItDidNotRead(t *testing.T) {
 		t.Errorf("the post's throughput line is not the client-side one:\n%s", post)
 	}
 	// Nothing the model wrote, and nothing private, reaches it.
-	for _, banned := range []string{"thinking, and thinking", "It is probably fine", "17 times 20", "Krakow", "the pixels are one colour", d.srv.URL, attachDryKey, "127.0.0.1", "logged KV size"} {
+	for _, banned := range []string{"thinking, and thinking", "It is probably fine", "17 times 20", "Krakow", "the pixels are one colour", d.FrontURL, modelchecktest.Key, "127.0.0.1", "logged KV size"} {
 		if strings.Contains(post, banned) {
 			t.Errorf("the post carries %q", banned)
 		}
@@ -834,7 +492,7 @@ func TestAnAttachRunsPostSaysWhatItIsAndWhatItDidNotRead(t *testing.T) {
 		}
 	}
 	// A failing run opens with its verdict and the failed checks, and the lines that say what it is follow at once.
-	d = newAttachDry(t, attachDryOpts{fault: "tool-http-only"})
+	d = newAttachDry(t, modelchecktest.Opts{Fault: "tool-http-only"})
 	o, failures, err = d.run(false)
 	if err != nil || len(failures) == 0 {
 		t.Fatalf("the failing run: failures %q, err %v", failures, err)
@@ -849,7 +507,7 @@ func TestAnAttachRunsPostSaysWhatItIsAndWhatItDidNotRead(t *testing.T) {
 // A value that does not have the shape a post may carry is posted as such, in words: a model name or a commit of another shape, or a deployment that is not
 // DNS-1123, never the text itself.
 func TestAnAttachRunsPostCarriesNoValueOfAnotherShape(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{})
+	d := newAttachDry(t, modelchecktest.Opts{})
 	o, _, err := d.run(false)
 	if err != nil {
 		t.Fatal(err)
@@ -868,7 +526,7 @@ func TestAnAttachRunsPostCarriesNoValueOfAnotherShape(t *testing.T) {
 
 // The commits are checked before anything is read or sent, and the settings of the world before it is made. Each refusal names the part and never the value.
 func TestAnAttachRunRefusesWhatItCannotNameBeforeItReadsAnything(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{})
+	d := newAttachDry(t, modelchecktest.Opts{})
 	for _, ids := range []modelcheck.AttachIDs{{ServiceCommit: "", CheckCommit: "89abcdef0123"}, {ServiceCommit: "ABCDEF0", CheckCommit: "89abcdef0123"}, {ServiceCommit: "0123abc", CheckCommit: "89abcd"},
 		{ServiceCommit: "0123abc", CheckCommit: strings.Repeat("a", 41)}} {
 		_, err := RunModelAttach(context.Background(), d.world, modelcheck.Settings{}, ids)
@@ -876,15 +534,15 @@ func TestAnAttachRunRefusesWhatItCannotNameBeforeItReadsAnything(t *testing.T) {
 			t.Errorf("ids %+v: err %v, want a refusal that names the commit", ids, err)
 		}
 	}
-	if len(d.reads) != 0 || len(d.front.requests()) != 0 {
-		t.Errorf("a refused run read %v and sent %d requests", d.reads, len(d.front.requests()))
+	if len(d.Reads()) != 0 || len(d.Front.Requests()) != 0 {
+		t.Errorf("a refused run read %v and sent %d requests", d.Reads(), len(d.Front.Requests()))
 	}
 }
 
 // An attach-mode run is saved as a record and a text to post, both private, and never as a job tag: it has no job, so the script has nothing of it to cancel.
 func TestAnAttachRunIsSavedPrivatelyAndWritesNoJobTag(t *testing.T) {
 	for _, fault := range []string{"", "tool-http-only"} {
-		d := newAttachDry(t, attachDryOpts{fault: fault})
+		d := newAttachDry(t, modelchecktest.Opts{Fault: fault})
 		o, _, err := d.run(false)
 		if err != nil {
 			t.Fatal(err)
@@ -929,7 +587,7 @@ func TestAnAttachRunIsSavedPrivatelyAndWritesNoJobTag(t *testing.T) {
 		if err := json.Unmarshal(raw, &saved); err != nil {
 			t.Fatal(err)
 		}
-		if saved.Row != SanoModelAttachName || saved.Mode != "attach" || saved.Verdict != verdict || saved.Observation.Attach.Target != attachDryNS+"/"+attachDryName {
+		if saved.Row != SanoModelAttachName || saved.Mode != "attach" || saved.Verdict != verdict || saved.Observation.Attach.Target != modelchecktest.Namespace+"/"+modelchecktest.DeploymentName {
 			t.Errorf("the saved record is %+v", saved)
 		}
 	}
@@ -942,12 +600,12 @@ type plainNameWorld struct{ modelcheck.AttachWorld }
 
 func (p plainNameWorld) Start(ctx context.Context) (modelcheck.Started, error) {
 	st, err := p.AttachWorld.Start(ctx)
-	st.Model = attachDryModel
+	st.Model = modelchecktest.Model
 	return st, err
 }
 
 func TestARunThatAsksForThePlainModelNameFails(t *testing.T) {
-	d := newAttachDry(t, attachDryOpts{})
+	d := newAttachDry(t, modelchecktest.Opts{})
 	o, err := RunModelAttach(context.Background(), plainNameWorld{d.world}, modelcheck.Settings{Logf: t.Logf}, attachDryIDs)
 	if err != nil {
 		t.Fatal(err)
@@ -957,12 +615,12 @@ func TestARunThatAsksForThePlainModelNameFails(t *testing.T) {
 	if want := []string{wantReplyOtherID, wantUnattributed}; !slices.Equal(got, want) {
 		t.Errorf("a run that asks for the plain model name fails %q, want exactly %q", got, want)
 	}
-	for _, r := range d.front.requests() {
+	for _, r := range d.Front.Requests() {
 		var named struct {
 			Model string `json:"model"`
 		}
-		if err := json.Unmarshal([]byte(r.body), &named); err != nil || named.Model != attachDryModel {
-			t.Errorf("the mutant asked for %q, want the plain name %q", named.Model, attachDryModel)
+		if err := json.Unmarshal([]byte(r.Body), &named); err != nil || named.Model != modelchecktest.Model {
+			t.Errorf("the mutant asked for %q, want the plain name %q", named.Model, modelchecktest.Model)
 		}
 	}
 }
@@ -972,14 +630,14 @@ func TestARunThatAsksForThePlainModelNameFails(t *testing.T) {
 // takes it, is the reason for the new rule. A mutant world that counts with the old rule passes what it should fail.
 type oldRuleWorld struct {
 	modelcheck.AttachWorld
-	front *attachDryFront
+	front *modelchecktest.Front
 }
 
 // Attribution counts with the old rule the replies the front answered, as the world keeps them: the headers the front finished for each.
 func (p oldRuleWorld) Attribution() (int, int) {
-	uids := map[string]bool{string(attachDryUID): true}
+	uids := map[string]bool{string(modelchecktest.InstanceUID): true}
 	n, a := 0, 0
-	for _, h := range p.front.responseHeaders() {
+	for _, h := range p.front.ResponseHeaders() {
 		n++
 		if Attributed(h, uids) {
 			a++
@@ -997,8 +655,8 @@ func TestTheOldRuleOfAttributionWasBlindToTheseReplies(t *testing.T) {
 		{"reply-other-instance", false}, {"reply-other-instance-name", true},
 	} {
 		t.Run(c.fault, func(t *testing.T) {
-			d := newAttachDry(t, attachDryOpts{fault: c.fault})
-			o, err := RunModelAttach(context.Background(), oldRuleWorld{d.world, d.front}, modelcheck.Settings{Logf: t.Logf}, attachDryIDs)
+			d := newAttachDry(t, modelchecktest.Opts{Fault: c.fault})
+			o, err := RunModelAttach(context.Background(), oldRuleWorld{d.world, d.Front}, modelcheck.Settings{Logf: t.Logf}, attachDryIDs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1007,7 +665,7 @@ func TestTheOldRuleOfAttributionWasBlindToTheseReplies(t *testing.T) {
 				t.Errorf("under the old rule the run fails attribution: %t, want %t", failed, !c.oldBlind)
 			}
 			// And the world's own rule fails every one of them.
-			d = newAttachDry(t, attachDryOpts{fault: c.fault})
+			d = newAttachDry(t, modelchecktest.Opts{Fault: c.fault})
 			_, got, err := d.run(false)
 			if err != nil || !slices.Contains(got, wantUnattributed) {
 				t.Errorf("the world's rule: failures %q, err %v, want %q among them", got, err, wantUnattributed)

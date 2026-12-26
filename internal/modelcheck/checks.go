@@ -82,14 +82,19 @@ type chatRead struct {
 	Calls                        []chatCall
 }
 
-// readChat reads a reply as a 200 chat completion with a choice. The failures it returns name the check and say, in fixed words, why the reply cannot be
-// judged: nothing of the reply's own text goes in them, since a failure is posted.
-func readChat(what string, r Reply) (chatRead, []string) {
+// unjudged says a reply is not judged: the request got no HTTP response at all, or was answered 401 or 403 (the key refused). A check that needs such a reply
+// is unknown, never failed (HBEP-10, Operator checks); every other response is judged, a 503 the front sends included.
+func (r Reply) unjudged() bool { return r.NoAnswer || r.Status == 401 || r.Status == 403 }
+
+// readChat reads a reply as a 200 chat completion with a choice. The findings it returns name the check and say, in fixed words, why the reply cannot be
+// judged: nothing of the reply's own text goes in them, since a failure is posted. A reply that is not judged (unjudged) is an unknown, any other that is no 200
+// chat completion a failure.
+func readChat(what string, r Reply) (chatRead, []Finding) {
 	switch {
 	case r.NoAnswer:
-		return chatRead{}, []string{what + ": the front gave no answer"}
+		return chatRead{}, []Finding{{Text: what + ": the front gave no answer", Unknown: true}}
 	case r.Status != 200:
-		return chatRead{}, []string{fmt.Sprintf("%s: HTTP status %d, want 200", what, r.Status)}
+		return chatRead{}, []Finding{{Text: fmt.Sprintf("%s: HTTP status %d, want 200", what, r.Status), Unknown: r.unjudged()}}
 	}
 	var v struct {
 		SystemFingerprint *string `json:"system_fingerprint"`
@@ -108,7 +113,7 @@ func readChat(what string, r Reply) (chatRead, []string) {
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal([]byte(r.Body), &v); err != nil || len(v.Choices) == 0 || v.Choices[0].Message == nil {
-		return chatRead{}, []string{what + ": the reply is not a chat completion with a choice"}
+		return chatRead{}, failing(what + ": the reply is not a chat completion with a choice")
 	}
 	ch := v.Choices[0]
 	var c chatRead
@@ -141,22 +146,22 @@ func finishWord(f string) string {
 
 // textCheck is the arithmetic request: HTTP 200, finish_reason "stop", and the answer, 391 as a whole number, in message.content. The reasoning text is
 // not where the answer may be. A reply cut at max_tokens is its own failure and judges nothing else of the reply.
-func textCheck(r Reply) (f []string, facts string) {
+func textCheck(r Reply) (f []Finding, facts string) {
 	c, bad := readChat("the text check", r)
 	if bad != nil {
 		return bad, readFacts(r)
 	}
 	facts = fmt.Sprintf("HTTP 200; finish_reason %s", finishWord(c.Finish))
 	if c.Finish == "length" {
-		return []string{"the text check: " + reasoningCutWords}, facts
+		return failing("the text check: " + reasoningCutWords), facts
 	}
 	if c.Finish != "stop" {
-		f = append(f, fmt.Sprintf("the text check: finish_reason is %s, want \"stop\"", finishWord(c.Finish)))
+		f = append(f, Finding{Text: fmt.Sprintf("the text check: finish_reason is %s, want \"stop\"", finishWord(c.Finish))})
 	}
 	has := answerRE.MatchString(c.Content)
 	facts += fmt.Sprintf("; the answer 391 as a whole number is in message.content: %t", has)
 	if !has {
-		f = append(f, "the text check: message.content does not hold the answer 391 as a whole number (the reasoning text does not count)")
+		f = append(f, Finding{Text: "the text check: message.content does not hold the answer 391 as a whole number (the reasoning text does not count)"})
 	}
 	return f, facts
 }
@@ -217,17 +222,17 @@ func rawMarkup(content string) (marker string, bare bool) {
 
 // toolCheck is the tool-call request: HTTP 200, finish_reason "tool_calls", at least one message.tool_calls entry that is a function call of get_weather
 // whose arguments parse as a JSON object with a non-empty string city, and no raw tool-call markup in message.content. An HTTP 200 alone is a failure.
-func toolCheck(r Reply) (f []string, facts string) {
+func toolCheck(r Reply) (f []Finding, facts string) {
 	c, bad := readChat("the tool check", r)
 	if bad != nil {
 		return bad, readFacts(r)
 	}
 	facts = fmt.Sprintf("HTTP 200; finish_reason %s; %d tool call(s)", finishWord(c.Finish), len(c.Calls))
 	if c.Finish == "length" {
-		return []string{"the tool check: " + reasoningCutWords}, facts
+		return failing("the tool check: " + reasoningCutWords), facts
 	}
 	if c.Finish != "tool_calls" {
-		f = append(f, fmt.Sprintf("the tool check: finish_reason is %s, want \"tool_calls\"", finishWord(c.Finish)))
+		f = append(f, Finding{Text: fmt.Sprintf("the tool check: finish_reason is %s, want \"tool_calls\"", finishWord(c.Finish))})
 	}
 	good := false
 	for _, call := range c.Calls {
@@ -236,24 +241,24 @@ func toolCheck(r Reply) (f []string, facts string) {
 	facts += fmt.Sprintf("; a %s call with a city: %t", ToolName, good)
 	switch {
 	case len(c.Calls) == 0:
-		f = append(f, "the tool check: message.tool_calls is empty, so the reply holds no tool call (an HTTP 200 alone is none)")
+		f = append(f, Finding{Text: "the tool check: message.tool_calls is empty, so the reply holds no tool call (an HTTP 200 alone is none)"})
 	case !good:
-		f = append(f, fmt.Sprintf("the tool check: no message.tool_calls entry is a %s call with a city: the first %s", ToolName, toolCallProblem(c.Calls[0])))
+		f = append(f, Finding{Text: fmt.Sprintf("the tool check: no message.tool_calls entry is a %s call with a city: the first %s", ToolName, toolCallProblem(c.Calls[0]))})
 	}
 	marker, bare := rawMarkup(c.Content)
 	facts += fmt.Sprintf("; raw tool-call markup in message.content: %t", marker != "" || bare)
 	switch {
 	case marker != "":
-		f = append(f, fmt.Sprintf("the tool check: message.content holds raw tool-call markup (%q): the parser did not take the call out", marker))
+		f = append(f, Finding{Text: fmt.Sprintf("the tool check: message.content holds raw tool-call markup (%q): the parser did not take the call out", marker)})
 	case bare:
-		f = append(f, "the tool check: message.content holds a bare JSON tool call (a name and its args): the parser did not take the call out")
+		f = append(f, Finding{Text: "the tool check: message.content holds a bare JSON tool call (a name and its args): the parser did not take the call out"})
 	}
 	return f, facts
 }
 
 // imageCheck is the image requests of a run with the image check (enabled): both colours are asked, and each reply's message.content, lowercased, holds its own colour
 // as a word and not the other's, so that the answer depends on the image and no single fixed answer passes. A reply cut at max_tokens is its own failure.
-func imageCheck(imgs []ImageObs, enabled bool) (f []string, facts string) {
+func imageCheck(imgs []ImageObs, enabled bool) (f []Finding, facts string) {
 	if !enabled {
 		return nil, ""
 	}
@@ -263,7 +268,7 @@ func imageCheck(imgs []ImageObs, enabled bool) (f []string, facts string) {
 	}
 	for _, c := range Colours {
 		if asked[c.Word] != 1 {
-			f = append(f, "the image check: the run did not ask each of the two colours (red and blue) once, so no answer is shown to depend on the image")
+			f = append(f, Finding{Text: "the image check: the run did not ask each of the two colours (red and blue) once, so no answer is shown to depend on the image"})
 			break
 		}
 	}
@@ -283,7 +288,7 @@ func imageCheck(imgs []ImageObs, enabled bool) (f []string, facts string) {
 			continue
 		}
 		if c.Finish == "length" {
-			f = append(f, what+": "+reasoningCutWords)
+			f = append(f, Finding{Text: what + ": " + reasoningCutWords})
 			parts = append(parts, im.Colour+": finish_reason \"length\"")
 			continue
 		}
@@ -292,76 +297,93 @@ func imageCheck(imgs []ImageObs, enabled bool) (f []string, facts string) {
 		foreign := other != "" && regexp.MustCompile(`\b`+regexp.QuoteMeta(other)+`\b`).MatchString(low)
 		parts = append(parts, fmt.Sprintf("the %s image: HTTP 200, names %s: %t, names %s: %t", im.Colour, im.Colour, own, other, foreign))
 		if !own {
-			f = append(f, what+": the answer does not name "+im.Colour)
+			f = append(f, Finding{Text: what + ": the answer does not name " + im.Colour})
 		}
 		if foreign {
-			f = append(f, what+": the answer names "+other+" as well")
+			f = append(f, Finding{Text: what + ": the answer names " + other + " as well"})
 		}
 	}
 	return f, strings.Join(parts, "; ")
 }
 
 // fingerprintCheck: the text check's reply must carry a non-empty system_fingerprint.
-func fingerprintCheck(text Reply) (f []string, fp string) {
+func fingerprintCheck(text Reply) (f []Finding, fp string) {
 	c, bad := readChat("the fingerprint check", text)
 	if bad != nil {
-		return []string{"the fingerprint check: the text reply could not be read, so its system_fingerprint is unknown"}, ""
+		return []Finding{{Text: "the fingerprint check: the text reply could not be read, so its system_fingerprint is unknown", Unknown: text.unjudged()}}, ""
 	}
 	if c.Fingerprint == "" {
-		return []string{"the fingerprint check: the text reply carries no system_fingerprint"}, ""
+		return failing("the fingerprint check: the text reply carries no system_fingerprint"), ""
 	}
 	return nil, c.Fingerprint
 }
 
 // kvCheck: the Instance's status.kvCacheTokens is set and at least the example's max-model-len, and the verification record's maxModelLen equals it. An
-// engine that came up with a lower max-model-len is a failure that says so, never a pass at a lower length.
-func kvCheck(o Obs) []string {
-	var f []string
+// engine that came up with a lower max-model-len is a failure that says so, never a pass at a lower length. A deployment with no max-model-len flag at all
+// (Obs.NoMaxModelLenFlag) has the engine's own context to hold the KV cache to: status.kvCacheTokens must be at least the verification record's maxModelLen.
+// An API read that failed, for a reason that says nothing of the object, leaves what it would have shown unknown.
+func kvCheck(o Obs) []Finding {
+	var f []Finding
 	asked := o.AskedMaxModelLen
-	if asked <= 0 {
-		return []string{"the KV check: the example's max-model-len was not read, so the engine's cannot be judged against it"}
+	if asked <= 0 && !o.NoMaxModelLenFlag {
+		return failing("the KV check: the example's max-model-len was not read, so the engine's cannot be judged against it")
 	}
 	switch {
+	case o.KVCacheTokens == nil && o.Attach != nil && o.Attach.UnreadInstance:
+		f = append(f, Finding{Text: "the KV check: the Instance's status.kvCacheTokens could not be read", Unknown: true})
 	case o.KVCacheTokens == nil:
-		f = append(f, "the KV check: the Instance's status.kvCacheTokens is unset")
-	case *o.KVCacheTokens < asked:
-		f = append(f, fmt.Sprintf("the KV check: status.kvCacheTokens is %d, below the example's max-model-len of %d", *o.KVCacheTokens, asked))
+		f = append(f, Finding{Text: "the KV check: the Instance's status.kvCacheTokens is unset"})
+	case o.NoMaxModelLenFlag && o.Record.Read && o.Record.MaxModelLen > 0 && *o.KVCacheTokens < o.Record.MaxModelLen:
+		f = append(f, Finding{Text: fmt.Sprintf("the KV check: status.kvCacheTokens is %d, below the verification record's maxModelLen of %d (the deployment has no max-model-len flag)", *o.KVCacheTokens, o.Record.MaxModelLen)})
+	case !o.NoMaxModelLenFlag && *o.KVCacheTokens < asked:
+		f = append(f, Finding{Text: fmt.Sprintf("the KV check: status.kvCacheTokens is %d, below the example's max-model-len of %d", *o.KVCacheTokens, asked)})
 	}
 	switch {
+	case !o.Record.Read && o.Attach != nil && o.Attach.UnreadRecord:
+		f = append(f, Finding{Text: "the KV check: the verification record was not read, so the max-model-len the engine serves is unknown", Unknown: true})
 	case !o.Record.Read:
-		f = append(f, "the KV check: the verification record was not read, so the max-model-len the engine serves is unknown")
+		f = append(f, Finding{Text: "the KV check: the verification record was not read, so the max-model-len the engine serves is unknown"})
 	case o.Record.MaxModelLen <= 0:
-		f = append(f, "the KV check: the verification record holds no maxModelLen, so the max-model-len the engine serves is unknown")
-	case o.Record.MaxModelLen != asked:
-		f = append(f, fmt.Sprintf("the KV check: the engine serves max-model-len %d, the example asks %d", o.Record.MaxModelLen, asked))
+		f = append(f, Finding{Text: "the KV check: the verification record holds no maxModelLen, so the max-model-len the engine serves is unknown"})
+	case !o.NoMaxModelLenFlag && o.Record.MaxModelLen != asked:
+		f = append(f, Finding{Text: fmt.Sprintf("the KV check: the engine serves max-model-len %d, the example asks %d", o.Record.MaxModelLen, asked)})
 	}
 	return f
 }
 
-// throughputCheck: the stream is complete, not cut, and its usage's completion tokens are exactly StreamTokens. Its rate is information.
-func throughputCheck(s Stream) []string {
-	var f []string
+// throughputCheck: the stream is complete, not cut, and its usage's completion tokens are exactly StreamTokens. Its rate is information. A stream that got no
+// HTTP response, or was answered 401 or 403, is not judged: unknown.
+func throughputCheck(s Stream) []Finding {
+	if s.NoAnswer {
+		return []Finding{{Text: "the throughput stream: the front gave no answer", Unknown: true}}
+	}
+	var f []Finding
 	switch {
 	case s.CutBy != "":
-		f = append(f, "the throughput stream was cut")
+		f = append(f, Finding{Text: "the throughput stream was cut"})
 	case !s.Complete:
-		f = append(f, "the throughput stream did not finish by its completion rule")
+		f = append(f, Finding{Text: "the throughput stream did not finish by its completion rule"})
 	}
 	if s.Tokens != StreamTokens {
-		f = append(f, fmt.Sprintf("the throughput stream's usage counts %d completion tokens, want exactly %d", s.Tokens, StreamTokens))
+		f = append(f, Finding{Text: fmt.Sprintf("the throughput stream's usage counts %d completion tokens, want exactly %d", s.Tokens, StreamTokens)})
 	}
 	return f
 }
 
-// attributionChecks: HBEP-5's attribution headers on every response the run kept; no response is no evidence of it.
-func attributionChecks(responses, attributed int) []string {
-	if responses <= 0 {
-		return []string{"the run recorded no response, so attribution is unchecked"}
+// attributionChecks: HBEP-5's attribution headers on every response the run judged; no response is no evidence of it. A reply that is not judged (unjudged: no
+// HTTP response at all, or 401 or 403) leaves attribution unknown, unless a judged reply is not attributed: that failure wins.
+func attributionChecks(responses, attributed, unjudged int) []Finding {
+	var f []Finding
+	switch {
+	case responses <= 0 && unjudged <= 0:
+		return failing("the run recorded no response, so attribution is unchecked")
+	case responses > 0 && attributed != responses:
+		f = append(f, Finding{Text: "a response lacked its attribution headers"})
 	}
-	if attributed != responses {
-		return []string{"a response lacked its attribution headers"}
+	if unjudged > 0 {
+		f = append(f, Finding{Text: "a request got no HTTP response, or was answered 401 or 403, so its attribution is unknown", Unknown: true})
 	}
-	return nil
+	return f
 }
 
 // FingerprintOf is the system_fingerprint of the text check's reply, for the readings beside the fingerprint check; "" when the reply cannot be read as a chat
@@ -391,40 +413,58 @@ type Options struct {
 	// cluster holds and no observation here does. When it is nil the identity check is made from the observation's own legs (an attach-mode run's:
 	// AttachIdentityChecks).
 	Identity *Check
+	// ListNotApplicable lists the image check as notApplicable when it is not made, as the command's report does; a row's post leaves the line out. The tool
+	// check is listed as notApplicable whenever the run says it is (Obs.ToolNotApplicable), which no live row does.
+	ListNotApplicable bool
 }
 
 // Checks are the run's checks in the order a post lists them: the deployment ID, the text, the tool call, the images when asked, the fingerprint, the KV cache,
-// the throughput stream, and attribution. They read the observation alone (the cluster's record of a row's jobs is internal/alpha's).
+// the throughput stream, and attribution. They read the observation alone (the cluster's record of a row's jobs is internal/alpha's). Each check has its
+// result: a failure judged on a real reply or on what the API holds is a fail and wins over every unknown.
 func Checks(o Obs, opt Options) []Check {
 	var cs []Check
-	add := func(name string, f []string, facts string) {
-		cs = append(cs, Check{Name: name, Failures: f, Facts: facts})
+	add := func(name string, f []Finding, facts string) {
+		cs = append(cs, NewCheck(name, f, facts))
 	}
 	if opt.Identity != nil {
 		cs = append(cs, *opt.Identity)
 	} else {
 		f, facts := AttachIdentityChecks(o)
-		cs = append(cs, Check{Name: NameIdentity, Failures: f, Facts: facts, NotRead: IdentityNotRead})
+		c := NewCheck(NameIdentity, f, facts)
+		c.NotRead = IdentityNotRead
+		cs = append(cs, c)
 	}
 	f, facts := textCheck(o.Text)
 	add(NameText, f, facts)
-	f, facts = toolCheck(o.Tool)
-	add(NameTool, f, facts)
-	if opt.Images {
+	if o.ToolNotApplicable {
+		cs = append(cs, Check{Name: NameTool, Result: ResultNotApplicable, Facts: "the deployment's flags do not turn on auto tool choice (enable-auto-tool-choice true with a tool-call-parser), so no tool request was sent"})
+	} else {
+		f, facts = toolCheck(o.Tool)
+		add(NameTool, f, facts)
+	}
+	switch {
+	case opt.Images:
 		f, facts = imageCheck(o.Images, true)
 		add(NameImage, f, facts)
+	case opt.ListNotApplicable:
+		cs = append(cs, Check{Name: NameImage, Result: ResultNotApplicable, Facts: "the image check is made only with --images"})
 	}
 	f, _ = fingerprintCheck(o.Text)
 	add(NameFingerprint, f, "")
 	add(NameKV, kvCheck(o), "")
+	unjudged := 0
+	if o.Attach != nil {
+		unjudged = o.Attach.Unjudged
+	}
 	add(NameStream, throughputCheck(o.Stream), "")
-	add(NameAttribution, attributionChecks(o.Responses, o.Attributed), fmt.Sprintf("%d of %d responses carried it", o.Attributed, o.Responses))
+	add(NameAttribution, attributionChecks(o.Responses, o.Attributed, unjudged), fmt.Sprintf("%d of %d responses carried it", o.Attributed, o.Responses))
 	return cs
 }
 
 // IdentityIDChecks is the part of a row's identity check that reads the deployment ID alone: the Instance carries a full deployment ID, its display form in its
 // label, and the identity record it names exists for that ID. It needs nothing of the cluster, only the Instance and the record from the API, so an
-// attach-mode run makes it, and the rows make it as part of their own identity check, with the same words.
+// attach-mode run makes it, and the rows make it as part of their own identity check, with the same words. A record that could not be read (Identity.Unread)
+// is no record that is missing: its labels are not judged here, and AttachIdentityChecks says they are unknown.
 func IdentityIDChecks(o Identity) []string {
 	var f []string
 	if !FullIDRE.MatchString(o.DeploymentID) {
@@ -434,7 +474,7 @@ func IdentityIDChecks(o Identity) []string {
 		if o.DisplayLabel != display || o.IdentityRecord != "id-"+display {
 			f = append(f, "the Instance's deployment-ID label or identity record is not its ID's display form")
 		}
-		if o.RecordDisplayLabel != display || o.RecordKind != v1alpha1.RecordIdentity {
+		if !o.Unread && (o.RecordDisplayLabel != display || o.RecordKind != v1alpha1.RecordIdentity) {
 			f = append(f, "the identity record the Instance names is missing or not for its deployment ID")
 		}
 	}
@@ -447,31 +487,45 @@ const IdentityNotRead = "the job's name in the cluster's queue and the Allocatio
 
 // AttachIdentityChecks is the identity check of an attach-mode run: the rows' ID legs (IdentityIDChecks: a full deployment ID, its display form in the
 // Instance's label and in the identity record's name, and the record's own labels) over what the API holds, and one more leg that only a run with replies has:
-// every reply the run kept names, in its Hpcburst-Deployment-Id header, that same ID. They must all agree, and each must be well formed. The job's name in the
-// queue and the Allocation's tag are not read (IdentityNotRead).
-func AttachIdentityChecks(o Obs) (f []string, facts string) {
+// every reply the run judged names, in its Hpcburst-Deployment-Id header, that same ID. They must all agree, and each must be well formed. A reply that is not
+// judged, and a record that could not be read, leave what they would have shown unknown. The job's name in the queue and the Allocation's tag are not read
+// (IdentityNotRead). The ID recomputed from the deployment's current serving spec (attach.go decides it before any request) is named in its facts.
+func AttachIdentityChecks(o Obs) (f []Finding, facts string) {
 	if !o.Identity.Read {
-		return []string{"the Instance's deployment ID was not read"}, ""
+		return failing("the Instance's deployment ID was not read"), ""
 	}
-	f = IdentityIDChecks(o.Identity)
+	var texts []string
+	texts = append(texts, IdentityIDChecks(o.Identity)...)
 	display := ""
 	if FullIDRE.MatchString(o.Identity.DeploymentID) {
 		display = o.Identity.DeploymentID[:12]
 	}
-	replies := 0
+	replies, unjudged := 0, 0
 	if o.Attach != nil {
+		unjudged = o.Attach.Unjudged
 		for _, id := range o.Attach.ReplyIDs {
 			replies++
 			switch {
 			case !DisplayIDRE.MatchString(id):
-				f = append(f, "a reply's Hpcburst-Deployment-Id header is missing or is not a deployment ID's display form")
+				texts = append(texts, "a reply's Hpcburst-Deployment-Id header is missing or is not a deployment ID's display form")
 			case display != "" && id != display:
-				f = append(f, "a reply's Hpcburst-Deployment-Id header names another deployment ID than the Instance's")
+				texts = append(texts, "a reply's Hpcburst-Deployment-Id header names another deployment ID than the Instance's")
 			}
 		}
 	}
-	f = dedupe(f)
-	return f, fmt.Sprintf("the Instance's deployment ID, its label, its identity record and the deployment ID of %d replies agree: %t", replies, len(f) == 0)
+	f = dedupeFindings(failing(texts...))
+	agree := len(f) == 0
+	if o.Identity.Unread {
+		f = append(f, Finding{Text: "the identity record could not be read, so its labels are unknown", Unknown: true})
+	}
+	if unjudged > 0 {
+		f = append(f, Finding{Text: "a request got no HTTP response, or was answered 401 or 403, so the deployment ID its reply names is unknown", Unknown: true})
+	}
+	facts = fmt.Sprintf("the Instance's deployment ID, its label, its identity record and the deployment ID of %d replies agree: %t", replies, agree)
+	if o.Attach != nil && o.Attach.IDRecomputed {
+		facts += "; the deployment ID recomputed from the deployment's current serving spec equals the Instance's: true"
+	}
+	return f, facts
 }
 
 // dedupe keeps the first of each string, in order.
@@ -482,6 +536,19 @@ func dedupe(in []string) []string {
 		if !seen[s] {
 			seen[s] = true
 			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// dedupeFindings keeps the first finding of each text, in order.
+func dedupeFindings(in []Finding) []Finding {
+	seen := map[string]bool{}
+	var out []Finding
+	for _, f := range in {
+		if !seen[f.Text] {
+			seen[f.Text] = true
+			out = append(out, f)
 		}
 	}
 	return out

@@ -15,6 +15,15 @@ import (
 	"testing"
 )
 
+// texts are the texts of findings.
+func texts(fs []Finding) []string {
+	var out []string
+	for _, f := range fs {
+		out = append(out, f.Text)
+	}
+	return out
+}
+
 // dryCall is a tool call as vLLM writes one: arguments are a JSON string.
 func dryCall(typ, name, args string) map[string]any {
 	return map[string]any{"id": "call-dry", "type": typ, "function": map[string]any{"name": name, "arguments": args}}
@@ -145,8 +154,8 @@ func TestAContentThatHoldsAnyToolCallMarkerFailsTheToolCheck(t *testing.T) {
 	}
 	for _, m := range typed {
 		f, _ := toolCheck(reply("before " + m + " after"))
-		if want := `the tool check: message.content holds raw tool-call markup (` + strconv.Quote(m) + `): the parser did not take the call out`; !slices.Equal(f, []string{want}) {
-			t.Errorf("marker %q: failures %q, want %q", m, f, want)
+		if want := `the tool check: message.content holds raw tool-call markup (` + strconv.Quote(m) + `): the parser did not take the call out`; !slices.Equal(texts(f), []string{want}) {
+			t.Errorf("marker %q: failures %q, want %q", m, texts(f), want)
 		}
 	}
 	// A bare JSON call needs both its name and its args; one alone is no call.
@@ -162,8 +171,8 @@ func TestAContentThatHoldsAnyToolCallMarkerFailsTheToolCheck(t *testing.T) {
 		{"", false},
 	} {
 		f, _ := toolCheck(reply(c.content))
-		if got := len(f) == 1 && strings.Contains(f[0], "a bare JSON tool call"); got != c.bare {
-			t.Errorf("content %q: failures %q, bare JSON call detected %t, want %t", c.content, f, got, c.bare)
+		if got := len(f) == 1 && strings.Contains(f[0].Text, "a bare JSON tool call"); got != c.bare {
+			t.Errorf("content %q: failures %q, bare JSON call detected %t, want %t", c.content, texts(f), got, c.bare)
 		}
 	}
 }
@@ -186,13 +195,13 @@ func TestTheImageCheckAsksEachOfTheTwoColoursOnce(t *testing.T) {
 		{"red twice", []ImageObs{{"red", answer("red")}, {"red", answer("red")}}, []string{ask}},
 		{"another colour", []ImageObs{{"red", answer("red")}, {"green", answer("green")}}, []string{ask}},
 	} {
-		if f, _ := imageCheck(c.imgs, true); !slices.Equal(f, c.want) {
-			t.Errorf("%s: failures %q, want %q", c.name, f, c.want)
+		if f, _ := imageCheck(c.imgs, true); !slices.Equal(texts(f), c.want) {
+			t.Errorf("%s: failures %q, want %q", c.name, texts(f), c.want)
 		}
 	}
 	// A run without the image check judges no image.
 	if f, facts := imageCheck(nil, false); len(f) != 0 || facts != "" {
-		t.Errorf("a row with no image check fails %q (%q)", f, facts)
+		t.Errorf("a row with no image check fails %q (%q)", texts(f), facts)
 	}
 }
 
@@ -213,12 +222,12 @@ func TestModelRecordOfReadsTheThreeFactsOfTheRecord(t *testing.T) {
 func TestTheKVCheckNeedsTheExamplesMaxModelLen(t *testing.T) {
 	kv := int64(500000)
 	o := Obs{KVCacheTokens: &kv, Record: RecordObs{Read: true, MaxModelLen: 131072}}
-	if f := kvCheck(o); !slices.Equal(f, []string{"the KV check: the example's max-model-len was not read, so the engine's cannot be judged against it"}) {
-		t.Errorf("failures %q", f)
+	if f := kvCheck(o); !slices.Equal(texts(f), []string{"the KV check: the example's max-model-len was not read, so the engine's cannot be judged against it"}) {
+		t.Errorf("failures %q", texts(f))
 	}
 	o.AskedMaxModelLen = 131072
 	if f := kvCheck(o); len(f) != 0 {
-		t.Errorf("a healthy KV check fails %q", f)
+		t.Errorf("a healthy KV check fails %q", texts(f))
 	}
 }
 
@@ -237,7 +246,7 @@ func TestTheToolCheckTakesAnyToolCallIDAndCatchesMistralAndGemmaMarkup(t *testin
 	}
 	for _, id := range []any{"aB3dE5gH9", "chatcmpl-tool-0123456789abcdef", nil} {
 		if f, _ := toolCheck(reply(id, "")); len(f) != 0 {
-			t.Errorf("id %v: failures %q, want none", id, f)
+			t.Errorf("id %v: failures %q, want none", id, texts(f))
 		}
 	}
 	for content, marker := range map[string]string{
@@ -249,8 +258,8 @@ func TestTheToolCheckTakesAnyToolCallIDAndCatchesMistralAndGemmaMarkup(t *testin
 		`Sure. call:get_weather{city:Krakow} done`:                                            "call:<name>{",
 	} {
 		f, _ := toolCheck(reply("aB3dE5gH9", content))
-		if want := `the tool check: message.content holds raw tool-call markup (` + strconv.Quote(marker) + `): the parser did not take the call out`; !slices.Equal(f, []string{want}) {
-			t.Errorf("content %q: failures %q, want %q", content, f, want)
+		if want := `the tool check: message.content holds raw tool-call markup (` + strconv.Quote(marker) + `): the parser did not take the call out`; !slices.Equal(texts(f), []string{want}) {
+			t.Errorf("content %q: failures %q, want %q", content, texts(f), want)
 		}
 	}
 }

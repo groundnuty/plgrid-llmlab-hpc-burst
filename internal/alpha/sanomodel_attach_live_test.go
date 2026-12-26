@@ -65,7 +65,9 @@ func TestAlphaSanoModelAttach(t *testing.T) {
 		Key:        strings.TrimSpace(string(attachFile(t, "HPCBURST_ATTACH_KEY_FILE"))),
 		Kubeconfig: attachFile(t, "HPCBURST_ATTACH_KUBECONFIG"),
 		Deployment: attachEnv(t, "HPCBURST_ATTACH_DEPLOYMENT"),
-		Logf:       t.Logf,
+		// Optional: the Hub token of a gated checkpoint, for the recompute of the deployment ID; a path, never printed. Unset reads the Hub anonymously.
+		HubTokenFile: os.Getenv("HPCBURST_ATTACH_HUB_TOKEN_FILE"),
+		Logf:         t.Logf,
 	}
 	ids := modelcheck.AttachIDs{
 		ServiceCommit: attachEnv(t, "HPCBURST_ATTACH_SERVICE_COMMIT"),

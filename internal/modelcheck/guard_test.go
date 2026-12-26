@@ -32,14 +32,21 @@ const (
 	guardHelper
 	guardWrapper
 	guardLive
+	// guardRecompute is recompute.go: the recompute of the deployment ID, which reads no API and sends nothing. guardHub is hub.go: the Hub read, which makes no HTTP
+	// request of its own (pkg/hubfiles does) and may read a checkpoint's files only by Content. guardReport is report.go: the command's report, which holds the Reader
+	// the world is given and nothing wider.
+	guardRecompute
+	guardHub
+	guardReport
 )
 
 // attachAllowedImports are the packages the world's files may import: the standard library's parts that read and format, an HTTP client, the Kubernetes types
 // and the Reader's client, and the framework's API types. The list is an allow-list, so a package that can write, start a process or open a shell is refused
 // without being named; the named ones below say why it exists.
 var attachAllowedImports = []string{
-	"bufio", "context", "encoding/json", "errors", "fmt", "io", "net/http", "net/url", "regexp", "strconv", "strings", "sync", "time",
+	"bufio", "context", "encoding/json", "errors", "fmt", "io", "net/http", "net/url", "regexp", "sort", "strconv", "strings", "sync", "time",
 	"k8s.io/api/apps/v1",
+	"k8s.io/apimachinery/pkg/api/errors",
 	"k8s.io/apimachinery/pkg/runtime",
 	"k8s.io/client-go/tools/clientcmd",
 	"sigs.k8s.io/controller-runtime/pkg/client",
@@ -51,6 +58,17 @@ var attachAllowedImports = []string{
 var (
 	attachLiveImports    = []string{"context", "os", "strings", "testing", "github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"}
 	attachWrapperImports = []string{"context", "github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"}
+	// recomputeImports are what recompute.go may import: it parses a record's data, reads flags, and calls the controller's own functions for the ID.
+	recomputeImports = []string{"context", "encoding/json", "errors", "fmt", "strings",
+		"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1", "github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec", "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/deploymentid"}
+	// hubImports are what hub.go may import: pkg/hubfiles, which makes the requests, and not net/http, which would make a second kind.
+	hubImports = []string{"context", "errors", "fmt", "time", "unicode/utf8",
+		"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1", "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/deploymentid", "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/hubfiles"}
+	// reportImports are what report.go may import: the Reader's type and the standard library's formatting.
+	reportImports = []string{"context", "errors", "fmt", "regexp", "strings", "sigs.k8s.io/controller-runtime/pkg/client"}
+	// hubForbiddenCalls are the calls of a pkg/hubfiles client that hub.go may not make: Files lists the checkpoint and downloads and hashes every file that is not in
+	// LFS, which a check has no use for; the template files are read by Content.
+	hubForbiddenCalls = []string{"Files", "TemplateSources"}
 )
 
 // attachNamedImports are what no attach-mode file may import, named: the launcher, Slurm and the rehearsal stack, os/exec and ssh, syscall, the REST client of
@@ -77,6 +95,7 @@ var attachHTTPForbidden = []string{"Get", "Head", "Post", "PostForm", "NewReques
 // attachWorldFields are the types the world's fields may have.
 var attachWorldFields = []string{
 	"client.Reader", "*http.Client", "string", "func(format string, args ...any)", "v1alpha1.ModelDeployment", "v1alpha1.Instance", "sync.Mutex", "[]http.Header",
+	"TemplateReader", "[]byte", "bool", "int",
 }
 
 // attachWorldMethods are the methods the world must have: the seam of the sequencer and the one its attach-mode adds. A guard over a file that holds none of
@@ -143,6 +162,12 @@ func guardAttachSource(name string, src []byte, kind int) []string {
 		allowed = attachLiveImports
 	case guardWrapper:
 		allowed = attachWrapperImports
+	case guardRecompute:
+		allowed = recomputeImports
+	case guardHub:
+		allowed = hubImports
+	case guardReport:
+		allowed = reportImports
 	}
 	// The imports: each in the allow-list, none a dot-import, and the named ones named.
 	local := map[string]string{} // the name an import is used under -> its path
@@ -211,6 +236,9 @@ func guardAttachSource(name string, src []byte, kind int) []string {
 			sel, ok := x.Fun.(*ast.SelectorExpr)
 			if !ok {
 				return true
+			}
+			if kind == guardHub && slices.Contains(hubForbiddenCalls, sel.Sel.Name) {
+				add("calls .%s(), which lists the checkpoint and downloads every file of it: the template files are read by Content alone", sel.Sel.Name)
 			}
 			switch sel.Sel.Name {
 			case "Status", "SubResource":
@@ -397,6 +425,9 @@ func guardAttachSource(name string, src []byte, kind int) []string {
 const (
 	attachGlob    = "attach*.go"
 	attachWorldGo = "attach.go"
+	recomputeGo   = "recompute.go"
+	hubGo         = "hub.go"
+	reportGo      = "report.go"
 	wrapperGo     = "../alpha/sanomodel_attach.go"
 	liveGo        = "../alpha/sanomodel_attach_live_test.go"
 )
@@ -420,8 +451,9 @@ func globNonTest(pattern string) ([]string, error) {
 	return files, nil
 }
 
-// attachFiles are the files the guard covers: every non-test attach*.go of this package, which must include the world's own file, the row's wrapper and the live
-// test's file, which builds the world and reads nothing from the API itself. Each must exist: a missing file fails.
+// attachFiles are the files the guard covers: every non-test attach*.go of this package, which must include the world's own file, the recompute's, the Hub read's and the
+// report's (each by its own glob, which fails when it matches no file), the row's wrapper and the live test's file, which builds the world and reads nothing from the API
+// itself. Each must exist: a missing file fails.
 func attachFiles(t *testing.T) (world string, files []string, wrapper, live string) {
 	t.Helper()
 	files, err := globNonTest(attachGlob)
@@ -437,6 +469,23 @@ func attachFiles(t *testing.T) (world string, files []string, wrapper, live stri
 		}
 	}
 	return attachWorldGo, files, wrapperGo, liveGo
+}
+
+// kindedFiles are the files of this package that the guard covers beside the attach*.go ones, each with the kind of rules it is held to. Each glob must match: a file
+// moved or renamed fails the guard instead of leaving it covering nothing.
+func kindedFiles(t *testing.T) map[string]int {
+	t.Helper()
+	out := map[string]int{}
+	for f, kind := range map[string]int{recomputeGo: guardRecompute, hubGo: guardHub, reportGo: guardReport} {
+		m, err := globNonTest(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range m {
+			out[g] = kind
+		}
+	}
+	return out
 }
 
 // A glob that matches nothing fails, and one that matches only tests fails too: the guard never passes by covering no file.
@@ -465,6 +514,15 @@ func TestAttachFilesCannotWrite(t *testing.T) {
 			kind = guardWorld
 		}
 		for _, p := range guardAttachSource(f, src, kind) {
+			t.Error(p)
+		}
+	}
+	for f, kind := range kindedFiles(t) {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range guardAttachSource(f, b, kind) {
 			t.Error(p)
 		}
 	}
@@ -610,6 +668,55 @@ func TestTheAttachGuardSeesWhatItIsMeantToSee(t *testing.T) {
 	} {
 		t.Run(m.name, func(t *testing.T) {
 			got := guardAttachSource(world, []byte(replaceOnce(t, wsrc, m.old, m.new)), guardWorld)
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, m.want) }) {
+				t.Errorf("the mutant %q is not reported with %q:\n%s", m.name, m.want, strings.Join(got, "\n"))
+			}
+		})
+	}
+}
+
+// The mutants of the guard on the other files it covers: the recompute, the Hub read and the report. Each is added to the real source in memory, and the guard must report
+// that thing; the unmutated sources report nothing.
+func TestTheGuardSeesWhatItIsMeantToSeeInTheRecomputeTheHubReadAndTheReport(t *testing.T) {
+	files := kindedFiles(t)
+	read := func(f string) string {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	for _, f := range []string{recomputeGo, hubGo, reportGo} {
+		if _, ok := files[f]; !ok {
+			t.Fatalf("%s is not among the files the guard covers: %v", f, files)
+		}
+		if base := guardAttachSource(f, []byte(read(f)), files[f]); len(base) != 0 {
+			t.Fatalf("the unmutated %s is reported, so no mutant's report shows anything: %v", f, base)
+		}
+	}
+	for _, m := range []struct {
+		name, file, anchor, edit, want string
+	}{
+		{"net/http in the Hub read", hubGo, "\n// The checkpoint-root files", "\nimport _ \"net/http\"\n", "imports net/http, which is not on the list"},
+		{"os/exec in the Hub read", hubGo, "\n// The checkpoint-root files", "\nimport _ \"os/exec\"\n", "imports os/exec, which no attach-mode file may"},
+		{"a listing of the whole checkpoint in the Hub read", hubGo, "", "\nfunc mutantFiles(c *hubfiles.Client) { c.Files(nil, \"\", \"\") }\n", "calls .Files()"},
+		{"a TemplateSources call in the Hub read", hubGo, "", "\nfunc mutantTemplates(c *hubfiles.Client) { c.TemplateSources(nil, \"\", \"\", nil) }\n", "calls .TemplateSources()"},
+		{"a second kind of request in the Hub read", hubGo, "", "\nfunc mutantPost(c interface{ Post() }) { c.Post() }\n", "calls .Post(), which is not the one POST of the one client"},
+		{"net/http in the recompute", recomputeGo, "\n// TemplateReader reads", "\nimport _ \"net/http\"\n", "imports net/http, which is not on the list"},
+		{"os/exec in the recompute", recomputeGo, "\n// TemplateReader reads", "\nimport _ \"os/exec\"\n", "imports os/exec, which no attach-mode file may"},
+		{"a Delete in the recompute", recomputeGo, "", "\nfunc mutantDelete(c interface{ Delete() }) { c.Delete() }\n", "uses .Delete, a method that changes the API"},
+		{"the REST client in the report", reportGo, "\n// Verdict is the verdict", "\nimport _ \"k8s.io/client-go/rest\"\n", "imports k8s.io/client-go/rest, which no attach-mode file may"},
+		{"a client widened in the report", reportGo, "", "\nfunc mutantWiden(r client.Reader) { _ = r.(client.Client) }\n", "uses client.Client, which is wider than the Reader"},
+		{"an Update in the report", reportGo, "", "\nfunc mutantUpdate(r client.Reader) { r.Update(nil, nil) }\n", "uses .Update, a method that changes the API"},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			src := read(m.file)
+			if strings.HasPrefix(strings.TrimSpace(m.edit), "import ") {
+				src = replaceOnce(t, src, m.anchor, m.edit+m.anchor)
+			} else {
+				src += m.edit
+			}
+			got := guardAttachSource(m.file, []byte(src), files[m.file])
 			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, m.want) }) {
 				t.Errorf("the mutant %q is not reported with %q:\n%s", m.name, m.want, strings.Join(got, "\n"))
 			}

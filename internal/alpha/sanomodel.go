@@ -134,7 +134,8 @@ func modelChecks(row Row, o ModelServeObs) []modelcheck.Check {
 	opt := modelcheck.Options{Images: row.ImageCheck}
 	if o.Attach == nil {
 		f := identityChecks(o.Identity)
-		opt.Identity = &modelcheck.Check{Name: modelcheck.NameIdentity, Failures: f, Facts: passWord(len(f) == 0)}
+		c := modelcheck.NewFailureCheck(modelcheck.NameIdentity, f, passWord(len(f) == 0))
+		opt.Identity = &c
 	}
 	return modelcheck.Checks(o.judged(), opt)
 }
@@ -156,7 +157,7 @@ func VerifyModelServe(row Row, o ModelServeObs, jobs []provider.Job) []string {
 		f = append(f, "the Instance was not seen ready")
 	}
 	for _, c := range modelChecks(row, o) {
-		f = append(f, c.Failures...)
+		f = append(f, c.Problems()...)
 	}
 	return dedupe(f)
 }
@@ -173,7 +174,7 @@ func VerifyModelAttach(row Row, o ModelServeObs) []string {
 		f = append(f, "the Instance was not seen ready")
 	}
 	for _, c := range modelChecks(row, o) {
-		f = append(f, c.Failures...)
+		f = append(f, c.Problems()...)
 	}
 	return dedupe(f)
 }
@@ -267,7 +268,10 @@ func modelEngineLine(what string, o ModelServeObs) string {
 func modelCheckLine(c modelcheck.Check, o ModelServeObs, fp string) string {
 	attach := o.Attach != nil
 	verdict := "ok"
-	if len(c.Failures) > 0 {
+	switch {
+	case c.Result == modelcheck.ResultNotApplicable:
+		verdict = "not applicable"
+	case len(c.Problems()) > 0: // a row made the deployment itself: an answer it did not get is a failure there, as it always was
 		verdict = "FAILED"
 	}
 	line := fmt.Sprintf("- %s: %s", c.Name, verdict)
@@ -289,8 +293,12 @@ func modelCheckLine(c modelcheck.Check, o ModelServeObs, fp string) string {
 		case o.LoggedKVRead:
 			logged = fmt.Sprint(o.LoggedKV)
 		}
-		line += fmt.Sprintf("; status.kvCacheTokens: %s; %s: %d; the verification record's maxModelLen: %d; the engine's logged \"GPU KV cache size\" (information): %s",
-			kv, flag, o.AskedMaxModelLen, o.Record.MaxModelLen, logged)
+		asked := fmt.Sprint(o.AskedMaxModelLen)
+		if o.NoMaxModelLenFlag {
+			asked = "absent, so the engine's own context, the verification record's maxModelLen, is the bound"
+		}
+		line += fmt.Sprintf("; status.kvCacheTokens: %s; %s: %s; the verification record's maxModelLen: %d; the engine's logged \"GPU KV cache size\" (information): %s",
+			kv, flag, asked, o.Record.MaxModelLen, logged)
 		if !attach || o.LoggedKVRead {
 			line += " tokens"
 		}

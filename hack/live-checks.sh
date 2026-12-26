@@ -37,7 +37,7 @@
 # usage error (exit 2). Its test gets the settings below as HPCBURST_ATTACH_* variables (paths, never the key or the kubeconfig's text), the commit this
 # script ran from (HPCBURST_ATTACH_CHECK_COMMIT, with HPCBURST_ATTACH_CHECK_DIRTY=1 when a tracked file differs from it), and a record directory of its
 # own, which holds posts.md and record.json; the text to post says that it is an attach-mode run, and what it did not read. Its timeout is its own
-# (ATTACH_TIMEOUT_MIN below): five requests, each bounded, over the package's worst case.
+# (ATTACH_TIMEOUT_MIN below): five requests, each bounded, the read of the checkpoint's template files and the API reads, over the package's worst case.
 #
 # Exit codes: 0 all passed; 1 a test failed, skipped, left a job behind or
 # timed out; 2 usage error, an unreadable range or a table of this script
@@ -163,6 +163,9 @@
 #   LIVE_ATTACH_DEPLOYMENT       <namespace>/<name> of the ModelDeployment to check
 #   LIVE_ATTACH_IMAGE_CHECK      1 to run the image check (a deployment that takes images), 0 not to
 #   LIVE_ATTACH_SERVICE_COMMIT   the commit the service runs from: 7 to 40 lowercase hex characters, posted as given
+#   LIVE_ATTACH_HUB_TOKEN_FILE   optional: a file of mode 600 that holds the Hub token, for a gated checkpoint. The row recomputes the deployment ID from the deployment's
+#                                current spec, and reads the checkpoint's chat-template files from the Hub when the spec has no template of its own (hpcburst check does the
+#                                same with --hub-token-file); unset reads anonymously
 #   The alpha rows (issue #194; docs/alpha-runbook.md) also read, for the rows that run the stack
 #   (alpha-*, tunnel-hour-*):
 #   LIVE_DIALHOME_MODE           direct, ssh or host-dialed: how the jobs and the host reach each other (HBEP-6); the reach
@@ -713,7 +716,7 @@ load_settings() {
     [ "$k" != "$line" ] || continue
     v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
     case $k in
-      LIVE_OUT_DIR|LIVE_LOCK_DIR|LIVE_BUILD_LOCK|LIVE_LLMLAB_CREDENTIALS|LIVE_LLMLAB_MODEL|LIVE_STUDYLOAD_BIN|LIVE_STUDYLOAD_OMIT_MIN_TOKENS|LIVE_BASELINE_PHASES|LIVE_CONF_CREDENTIALS_HELIOS|LIVE_CONF_CREDENTIALS_ATHENA|LIVE_CONF_CREDENTIALS_SANO|ACCOUNT_HELIOS_CPU|ACCOUNT_HELIOS_GH200|ACCOUNT_ATHENA_A100|ACCOUNT_SANO_GPU|LIVE_SANO_STAGING_DIR|LIVE_ATTACH_FRONT|LIVE_ATTACH_KEY_FILE|LIVE_ATTACH_KUBECONFIG|LIVE_ATTACH_DEPLOYMENT|LIVE_ATTACH_IMAGE_CHECK|LIVE_ATTACH_SERVICE_COMMIT|LIVE_DIALHOME_MODE|LIVE_DIALHOME_ADDR|LIVE_DIALHOME_KEY|LIVE_DIALHOME_LISTEN|LIVE_BIN_DIR|LIVE_OWNER_GO_HELIOS_NOW|LIVE_OWNER_GO_ATHENA_NOW|LIVE_TUNNEL_LEASE_MINUTES|LIVE_PROBE_HOST|LIVE_PROBE_PORT|LIVE_PROBE_LABEL|LIVE_FRONT_HOST_LABEL)
+      LIVE_OUT_DIR|LIVE_LOCK_DIR|LIVE_BUILD_LOCK|LIVE_LLMLAB_CREDENTIALS|LIVE_LLMLAB_MODEL|LIVE_STUDYLOAD_BIN|LIVE_STUDYLOAD_OMIT_MIN_TOKENS|LIVE_BASELINE_PHASES|LIVE_CONF_CREDENTIALS_HELIOS|LIVE_CONF_CREDENTIALS_ATHENA|LIVE_CONF_CREDENTIALS_SANO|ACCOUNT_HELIOS_CPU|ACCOUNT_HELIOS_GH200|ACCOUNT_ATHENA_A100|ACCOUNT_SANO_GPU|LIVE_SANO_STAGING_DIR|LIVE_ATTACH_FRONT|LIVE_ATTACH_KEY_FILE|LIVE_ATTACH_KUBECONFIG|LIVE_ATTACH_DEPLOYMENT|LIVE_ATTACH_IMAGE_CHECK|LIVE_ATTACH_SERVICE_COMMIT|LIVE_ATTACH_HUB_TOKEN_FILE|LIVE_DIALHOME_MODE|LIVE_DIALHOME_ADDR|LIVE_DIALHOME_KEY|LIVE_DIALHOME_LISTEN|LIVE_BIN_DIR|LIVE_OWNER_GO_HELIOS_NOW|LIVE_OWNER_GO_ATHENA_NOW|LIVE_TUNNEL_LEASE_MINUTES|LIVE_PROBE_HOST|LIVE_PROBE_PORT|LIVE_PROBE_LABEL|LIVE_FRONT_HOST_LABEL)
         S[$k]=$v ;;
     esac
   done 2>/dev/null < "$HPCBURST_LIVE_SETTINGS"
@@ -794,6 +797,8 @@ check_attach_settings() {
   if attach_need LIVE_ATTACH_SERVICE_COMMIT; then
     [[ ${S[LIVE_ATTACH_SERVICE_COMMIT]} =~ ^[0-9a-f]{7,40}$ ]] || { say "live-checks: LIVE_ATTACH_SERVICE_COMMIT must be 7 to 40 lowercase hex characters"; bad=1; }
   fi
+  # Optional: the Hub token of a gated checkpoint. When it is given it is a private file.
+  if [ -n "${S[LIVE_ATTACH_HUB_TOKEN_FILE]:-}" ]; then private_file LIVE_ATTACH_HUB_TOKEN_FILE "${S[LIVE_ATTACH_HUB_TOKEN_FILE]}" || bad=1; fi
   return $bad
 }
 
@@ -1716,7 +1721,7 @@ run_local() { # <name>
 
 # The attach row's timeout (issue #735): five requests of the flow (the text, the tool call, two images and the stream), each bounded by the package's
 # ModelAttachRequestCap (8 min), and the API reads and the build's margin: above the package's own ModelAttachWorstCase (hack/livechecks compares them).
-ATTACH_TIMEOUT_MIN=45
+ATTACH_TIMEOUT_MIN=55
 ATTACH_OUT=""       # the attach row's record directory
 ATTACH_COMMIT=""    # the commit the check ran from: HEAD of this script's repository
 ATTACH_DIRTY=0      # 1 when a tracked file of that tree differs from it
@@ -1747,6 +1752,7 @@ env_attach() {
   export HPCBURST_ATTACH_DEPLOYMENT=${S[LIVE_ATTACH_DEPLOYMENT]} HPCBURST_ATTACH_IMAGE_CHECK=${S[LIVE_ATTACH_IMAGE_CHECK]}
   export HPCBURST_ATTACH_SERVICE_COMMIT=${S[LIVE_ATTACH_SERVICE_COMMIT]} HPCBURST_ATTACH_CHECK_COMMIT=$ATTACH_COMMIT HPCBURST_ATTACH_CHECK_DIRTY=$ATTACH_DIRTY
   export HPCBURST_ATTACH_OUT=$ATTACH_OUT
+  if [ -n "${S[LIVE_ATTACH_HUB_TOKEN_FILE]:-}" ]; then export HPCBURST_ATTACH_HUB_TOKEN_FILE=${S[LIVE_ATTACH_HUB_TOKEN_FILE]}; fi
 }
 
 # The one-host rehearsal (issue #193). Its test binary is never run on its own: hack/rehearsal.sh runs it in a
