@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -66,6 +67,24 @@ func TestResumeAfterDownStartsWithTheKeptOptions(t *testing.T) {
 	}
 	if st.Ports.Base() != resumeTestBase || st.Nice != 9 {
 		t.Errorf("the resumed stack runs with port base %d and nice %d; want %d and 9", st.Ports.Base(), st.Nice, resumeTestBase)
+	}
+
+	// After a crash: k3s is killed and its record stays, stale. A resume replaces the record, as up
+	// does, and starts with the kept options.
+	pid := st.Procs[0].PID
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(30 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("k3s pid %d did not exit after SIGKILL", pid)
+		}
+	}
+	if _, err := Up(ctx, o); err != nil {
+		t.Fatalf("resume after a crash: %v", err)
+	}
+	if st, err = l.loadState(); err != nil || st == nil || st.Ports.Base() != resumeTestBase || st.Nice != 9 {
+		t.Errorf("after a crash, the resumed record: %+v, %v; want port base %d and nice 9", st, err, resumeTestBase)
 	}
 }
 

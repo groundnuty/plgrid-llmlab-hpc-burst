@@ -136,8 +136,8 @@ func TestPreflightFreeSpace(t *testing.T) {
 			if c.warned != (len(ws) > 0) {
 				t.Fatalf("warned %v, want %v: %v", len(ws) > 0, c.warned, ws)
 			}
-			if c.warned && !(strings.Contains(ws[0], "10.0 GB") || strings.Contains(ws[0], "10 GB")) {
-				t.Logf("warning: %s", ws[0])
+			if c.warned && (!strings.Contains(ws[0], FormatByteSize(c.free)) || !strings.Contains(ws[0], FormatByteSize(15*gb)) || !strings.Contains(ws[0], "--min-free")) {
+				t.Errorf("the warning names the free space, the floor and --min-free: %s", ws[0])
 			}
 		})
 	}

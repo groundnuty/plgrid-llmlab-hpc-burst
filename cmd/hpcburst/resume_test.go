@@ -63,3 +63,38 @@ func TestUpResumeAcceptsItsFlags(t *testing.T) {
 		t.Errorf("the resume failed, but not on the k3s binary: %q", r.err)
 	}
 }
+
+// The front's client address for up's preflight comes from the front's own loader, so a
+// configuration without clientListen means its default; none without a front; a configuration the
+// loader refuses is reported, not checked here.
+func TestFrontClientListenUsesTheFrontsLoader(t *testing.T) {
+	work := t.TempDir()
+	keys := filepath.Join(work, "client-keys.json")
+	if err := os.WriteFile(keys, []byte(`{"keys":[{"id":"e2e","key":"listen-default-client-key-`+strings.Repeat("6", 20)+`"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) string {
+		p := filepath.Join(work, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	var log strings.Builder
+	noListen := write("default.json", `{"clientKeysFile":"`+keys+`","usageDir":"`+filepath.Join(work, "usage")+`"}`)
+	if got := frontClientListen(noListen, &log); got != "127.0.0.1:8000" {
+		t.Errorf("a configuration without clientListen: %q, want the front's default 127.0.0.1:8000 (%s)", got, log.String())
+	}
+	set := write("set.json", `{"clientListen":"127.0.0.1:29941","clientKeysFile":"`+keys+`","usageDir":"`+filepath.Join(work, "usage")+`"}`)
+	if got := frontClientListen(set, &log); got != "127.0.0.1:29941" {
+		t.Errorf("a configuration with clientListen: %q", got)
+	}
+	if got := frontClientListen("", &log); got != "" {
+		t.Errorf("no front: %q", got)
+	}
+	log.Reset()
+	bad := write("bad.json", `{"clientListn":"127.0.0.1:1"}`)
+	if got := frontClientListen(bad, &log); got != "" || !strings.Contains(log.String(), "was not checked") {
+		t.Errorf("a refused configuration: %q, log %q", got, log.String())
+	}
+}

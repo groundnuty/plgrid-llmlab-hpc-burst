@@ -220,3 +220,46 @@ func TestKeepLastUpWarnsOnFailure(t *testing.T) {
 		t.Fatalf("a refused file was written: %v", err)
 	}
 }
+
+// A successful upgrade keeps its options from the new record, written by "upgrade", and carries
+// --front-addr-external from the previous file, which the record does not hold.
+func TestUpgradeKeepsItsOptionsAndTheExternalAddress(t *testing.T) {
+	l, err := newLayout(shortDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := keptState(t)
+	st.Front = Front{Mode: "direct", Addr: "198.51.100.7:8443"}
+	prev, err := lastUpFrom(st, "/opt/hb/old-bins", true, "up", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.saveLastUp(prev); err != nil {
+		t.Fatal(err)
+	}
+	nst := keptState(t)
+	nst.Front = Front{Mode: "direct", Addr: "198.51.100.7:8443"}
+	nst.Version = "v1.37.1+k3s1"
+	if w := l.keepUpgradeLastUp(nst, "/opt/hb/new-bins", nil); w != "" {
+		t.Fatal(w)
+	}
+	got, err := l.readLastUp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.WrittenBy != "upgrade" || got.BinDir != "/opt/hb/new-bins" || !got.FrontAddrExternal {
+		t.Errorf("after the upgrade: by %q, bin_dir %q, front_addr_external %v; want upgrade, /opt/hb/new-bins, true", got.WrittenBy, got.BinDir, got.FrontAddrExternal)
+	}
+	// With no earlier file (a stack started before last-up.json existed), the upgrade writes one,
+	// without the flag.
+	l2, err := newLayout(shortDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := l2.keepUpgradeLastUp(nst, "/opt/hb/new-bins", nil); w != "" {
+		t.Fatal(w)
+	}
+	if got, err := l2.readLastUp(); err != nil || got.FrontAddrExternal {
+		t.Errorf("an upgrade with no earlier file: %+v, %v; want a file without the flag", got, err)
+	}
+}
