@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
@@ -53,9 +54,13 @@ func (c *Client) Qualify(ctx context.Context, req agentapi.QualifyRequest, s age
 		res.Checks = append(res.Checks, failedOutcome(name, reason, message))
 	}
 	add(agentapi.CheckHealth, "", c.Probe(ctx))
+	var maxModelLen int64 // 0 when the engine reports none
 	if cards, err := c.models(ctx); err == nil {
 		for _, m := range cards {
 			res.ServedModelNames = append(res.ServedModelNames, cut(m.ID))
+		}
+		if len(cards) > 0 {
+			maxModelLen = cards[0].MaxModelLen
 		}
 	}
 	if m, err := c.metrics(ctx); err == nil {
@@ -65,7 +70,7 @@ func (c *Client) Qualify(ctx context.Context, req agentapi.QualifyRequest, s age
 	res.Fingerprint = cut(fp)
 	add(agentapi.CheckChat, "", err)
 	if req.ToolCalls {
-		add(agentapi.CheckToolCall, "", c.toolCallCheck(ctx, s, req.Shapes.OutputTypical))
+		add(agentapi.CheckToolCall, "", c.toolCallCheck(ctx, s, req.Shapes.OutputTypical, maxModelLen))
 	}
 	add(agentapi.CheckCorruption, "", c.corruptionCheck(ctx, s))
 	run, err := c.behaviourCheck(ctx, s, req)
@@ -111,13 +116,19 @@ const toolCallTokens = 128
 // larger of toolCallTokens and outputTypical, plus reasoningTokens (HBEP-7,
 // Instance start, Reasoning models; amended 2026-12-26, #834). The floor keeps
 // a workload whose typical output is toolCallTokens or less at the budget it
-// had before. vLLM caps max_tokens at what max-model-len leaves after the
-// prompt, so a budget past that is cut, never refused.
-func (c *Client) toolCallCheck(ctx context.Context, s agentapi.Sampling, outputTypical int32) error {
-	budget := int32(toolCallTokens)
+// had before. The budget is capped at maxModelLen, the max_model_len the
+// engine reports (0 for none): vLLM refuses a max_tokens above it outright
+// (TokenizeParams, renderers/params.py:279-291 in v0.35.0), and clamps one at
+// or below it to what the prompt leaves (get_max_tokens).
+func (c *Client) toolCallCheck(ctx context.Context, s agentapi.Sampling, outputTypical int32, maxModelLen int64) error {
+	limit := int64(toolCallTokens)
 	if c.reasoning {
-		budget = max(budget, outputTypical) + reasoningTokens
+		limit = max(limit, int64(outputTypical)) + reasoningTokens
 	}
+	if maxModelLen > 0 {
+		limit = min(limit, maxModelLen)
+	}
+	budget := int32(min(limit, math.MaxInt32))
 	r, err := c.chat(ctx, s, string(agentapi.CheckToolCall), chatRequest{
 		Messages:   []message{{Role: "user", Content: toolPrompt}},
 		MaxTokens:  budget,

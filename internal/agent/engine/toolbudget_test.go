@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/agent/enginedouble"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
@@ -49,6 +50,29 @@ func TestToolCallBudgetFollowsTypicalOutput(t *testing.T) {
 				t.Errorf("max_tokens of the tool-call smoke test = %d, want %d", got[0], tc.want)
 			}
 		})
+	}
+}
+
+// The smoke test's budget never exceeds the max_model_len the engine reports:
+// vLLM refuses a max_tokens above max_model_len outright (TokenizeParams,
+// renderers/params.py:279-291 in v0.35.0), before it would clamp one at or
+// below it to what the prompt leaves (get_max_tokens). A reasoning workload
+// whose typical output is near the window (13,000 on a 16,384-token engine)
+// would otherwise ask for 17,096 and have the request refused. The engine
+// double refuses the same way (enginedouble's overWindow), so the request it
+// records must carry 16,384, written out by hand, and the check must pass.
+func TestToolCallBudgetStaysWithinMaxModelLen(t *testing.T) {
+	sh := shapes
+	sh.OutputTypical = 13000
+	sh.OutputLongest = 13000
+	c, rec := doubleWith(t, "", func(cfg *enginedouble.Config) { cfg.MaxModelLen = 16384 }, nil, WithReasoning(true))
+	res := c.Qualify(context.Background(), agentapi.QualifyRequest{Shapes: sh, ToolCalls: true}, testGreedy)
+	if o := outcomeOf(t, res, agentapi.CheckToolCall); !o.Passed {
+		t.Errorf("tool-call check: %s %q, want passed", o.Reason, o.Message)
+	}
+	got := rec.maxTokensOf(true)
+	if len(got) == 0 || got[0] != 16384 {
+		t.Errorf("max_tokens of the requests with tools = %v, want the smoke test's first, at 16384", got)
 	}
 }
 
