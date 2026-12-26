@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
@@ -214,18 +215,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // for no Instance, or has reached its end time (HBEP-7, Release). The Operations step asks it again after it writes the
 // spec (applySpec), so a Scale to zero and an End take effect in the pass that commits them.
 func (p *pass) shutsDown() bool {
-	md := p.md
-	switch {
-	case md == nil:
-		return true
-	case md.Spec.Source.Managed != nil:
-		return true
-	case !md.DeletionTimestamp.IsZero(), md.Spec.Instances == 0:
-		return true
-	case md.Spec.EndTime != nil && !p.now.Before(md.Spec.EndTime.Time):
-		return true
-	}
-	return false
+	down, _ := deploymentspec.ShutsDown(p.md, p.now)
+	return down
 }
 
 func (p *pass) run() error {

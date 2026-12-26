@@ -4,7 +4,7 @@ This page takes you from a clone of the repository, or from the release archive,
 
 The route is **Athena, in `host-dialed` mode**. Your host dials each job through the login node, so no compute node ever has to reach your machine. Sano is beta and takes the same steps with a few changes, in `host-dialed` or `direct` mode ([Sano](#sano-beta)). Helios is beta and waits for the GH200 nodes to return ([Helios](#helios-beta)).
 
-The framework is alpha. The release notes give its live runs so far: [v0.1.0-alpha.1](releases/v0.1.0-alpha.1.md)'s on Athena, and [v0.1.0-alpha.2](releases/v0.1.0-alpha.2.md)'s and [v0.1.0-alpha.3](releases/v0.1.0-alpha.3.md)'s on Sano. The criteria still open are tracked in [issue #145](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/145). [Alpha's limits](#alphas-limits) at the end lists what to expect.
+The framework is alpha. The release notes give its live runs so far: [v0.1.0-alpha.1](releases/v0.1.0-alpha.1.md)'s on Athena, and [v0.1.0-alpha.2](releases/v0.1.0-alpha.2.md)'s, [v0.1.0-alpha.3](releases/v0.1.0-alpha.3.md)'s and [v0.1.0-alpha.4](releases/v0.1.0-alpha.4.md)'s on Sano. The criteria still open are tracked in [issue #145](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/145). [Alpha's limits](#alphas-limits) at the end lists what to expect.
 
 Read [HBEP-2](../hbep/0002-scope-and-user-story/README.md) first for what the framework is for. Each rule this page relies on lives in an HBEP, and the steps link there instead of repeating it.
 
@@ -55,15 +55,15 @@ hack/build-agents.sh "$STATE/agent-builds" x86_64
 
 The controller records the agent build's sha256 with every job it submits. The script pins the Go toolchain, the flags and the environment, so the same source gives the same digest on any machine. It prints each digest with the Go version beside it.
 
-### Release archive (v0.1.0-alpha.3)
+### Release archive (v0.1.0-alpha.4)
 
-Release v0.1.0-alpha.3 is a GitHub pre-release, built from the `v0.1.0-alpha.3` tag, so you can unpack its archive instead of building. The archive is for Linux on x86_64 and replaces the two blocks above. It holds the files of that tag, Sano's profile and examples and a Workload's sticky routes included, so what reaches `main` after it is not in it. [Its notes](releases/v0.1.0-alpha.3.md) say what it adds since [v0.1.0-alpha.2](releases/v0.1.0-alpha.2.md) and what was measured. To build that release from source instead, check out the `v0.1.0-alpha.3` tag in a clone and follow [Build from source](#build-from-source) above.
+Release v0.1.0-alpha.4 is a GitHub pre-release, built from the `v0.1.0-alpha.4` tag, so you can unpack its archive instead of building. The archive is for Linux on x86_64 and replaces the two blocks above. It holds the files of that tag, Sano's profile and examples (Nanbeige4.3-3B and Inkling-2-Mini among them) included, so what reaches `main` after it is not in it. [Its notes](releases/v0.1.0-alpha.4.md) say what it adds since [v0.1.0-alpha.3](releases/v0.1.0-alpha.3.md) and what was measured. To build that release from source instead, check out the `v0.1.0-alpha.4` tag in a clone and follow [Build from source](#build-from-source) above.
 
-You need no clone of the repository. Besides the binaries, the archive carries the `config/crd`, `profiles/` and `examples/` that the later steps read ([HBEP-15](../hbep/0015-dependencies-and-provenance/README.md), Releases). Make an empty directory, download `hpcburst-v0.1.0-alpha.3-linux-amd64.tar.gz` and `SHA256SUMS` from the release page into it, and run the rest of this page from there. Check the archive, unpack it in place, check every file it unpacked, and put k3s, frps and the agent builds where the launcher and the controller read them:
+You need no clone of the repository. Besides the binaries, the archive carries the `config/crd`, `profiles/` and `examples/` that the later steps read ([HBEP-15](../hbep/0015-dependencies-and-provenance/README.md), Releases). Make an empty directory, download `hpcburst-v0.1.0-alpha.4-linux-amd64.tar.gz` and `SHA256SUMS` from the release page into it, and run the rest of this page from there. Check the archive, unpack it in place, check every file it unpacked, and put k3s, frps and the agent builds where the launcher and the controller read them:
 
 ```
 sha256sum -c --ignore-missing SHA256SUMS
-tar -xzf hpcburst-v0.1.0-alpha.3-linux-amd64.tar.gz
+tar -xzf hpcburst-v0.1.0-alpha.4-linux-amd64.tar.gz
 sha256sum -c --quiet SHA256SUMS
 mkdir -p "$BIN"
 cp -r bin/k3s-1.36.5 bin/frp-0.71.1 "$BIN"/

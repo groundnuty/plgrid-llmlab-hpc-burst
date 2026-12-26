@@ -69,7 +69,7 @@ var alphaShapes = []alphaShape{
 	// 4 CPUs and 65536Mi (cpusPerGpu and memPerGpu since 19 Nov 2026), the shortest lease of the profile's default clock, no slot and no start wait.
 	{"alpha-sano-handover", "TestAlphaSanoHandover", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, at most 2 jobs at once, each of this shape, no requeue", "", "SEEDACCT-sano", true},
 	{"alpha-sano-serve", "TestAlphaSanoServe", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, one job, no requeue", "", "SEEDACCT-sano", true},
-	// The model rows (issue #735; internal/alpha, sanomodel.go): the serve row's shape, serving a model of our own through the agent path.
+	// The model rows (issue #735; internal/alpha, sanomodel.go, over internal/modelcheck): the serve row's shape, serving a model of our own through the agent path.
 	{"alpha-sano-model-nanbeige", "TestAlphaSanoModelNanbeige", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, one job, no requeue", "", "SEEDACCT-sano", true},
 	{"alpha-sano-model-inkling", "TestAlphaSanoModelInkling", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, one job, no requeue", "", "SEEDACCT-sano", true},
 	// The baseline row (issue #764): the serve row's shape on Sano, with LLMLab attached and the generator run beside it.
