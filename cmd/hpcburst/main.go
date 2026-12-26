@@ -53,7 +53,7 @@ const (
 	exitStopped   = 3
 	exitBuilds    = 4
 	envBinDir     = "HPCBURST_BIN_DIR"
-	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|accounting|scale|end|release|confirm|approvals|approve|operation|inventory|version> [flags]  (hpcburst <command> -h lists a command's flags)"
+	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|accounting|scale|end|release|confirm|approvals|approve|operation|inventory|check|version> [flags]  (hpcburst <command> -h lists a command's flags)"
 	stateDirUsage = "state directory (default $XDG_STATE_HOME/hpcburst, or ~/.local/state/hpcburst)"
 	binDirUsage   = "directory with the pinned k3s binaries, as hack/fetch-k3s.sh lays them out (default $" + envBinDir + ", or $XDG_CACHE_HOME/hpcburst/k3s, or ~/.cache/hpcburst/k3s)"
 )
@@ -103,6 +103,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "operation":
 		return cmdAgent(ctx, args, stdout, stderr)
 	case "inventory":
+		return cmdAgent(ctx, args, stdout, stderr)
+	case "check":
 		return cmdAgent(ctx, args, stdout, stderr)
 	case "version":
 		return version.Command("hpcburst", args[1:], stdout, stderr)

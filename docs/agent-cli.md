@@ -1,6 +1,6 @@
-# The agent commands: Operations, approvals and the inventory
+# The agent commands: Operations, approvals, the inventory and the model checks
 
-`hpcburst scale`, `end`, `release`, `confirm`, `approvals`, `approve` and `operation` drive HBEP-10's Operations and Approvals without YAML, and `hpcburst inventory` reads what the framework holds. Each takes `--json` for agents. This page is the contract of those commands: what they send, what they print, and the shape of the JSON. The package is `internal/agentcli`; the inventory's lister and printer are in `internal/inventory`.
+`hpcburst scale`, `end`, `release`, `confirm`, `approvals`, `approve` and `operation` drive HBEP-10's Operations and Approvals without YAML, `hpcburst inventory` reads what the framework holds, and `hpcburst check` runs the model checks against a deployment that is served. Each takes `--json` for agents. This page is the contract of those commands: what they send, what they print, and the shape of the JSON. The package is `internal/agentcli`; the inventory's lister and printer are in `internal/inventory`, and the checks are `internal/modelcheck`.
 
 ## The commands
 
@@ -14,10 +14,11 @@
 | `hpcburst approve <operation> --plan <id>` | approves the plan with that ID |
 | `hpcburst operation <name>` | shows the plan, the phase, the conditions and the per-target report |
 | `hpcburst inventory [-n NS \| -A] [--owner USER]` | one read-only query: every ModelDeployment, Allocation and Instance the caller can read, each Provider's last read, and the Operations waiting for approval (see [The inventory](#the-inventory)) |
+| `hpcburst check <md> --front <url> --key-file <file> [--images] [--hub-token-file <file>]` | runs the model checks against a deployment that is already served, and gives a verdict: PASS, FAIL or UNKNOWN (see [`hpcburst check`](#hpcburst-check)) |
 
 `scale`, `end` and `release` also take `--key`, `--purpose`, `--timeout` (default `2m`), `-n` (the namespace) and `--json`. Every command takes `--kubeconfig`, `-n` and `--json`. A positional argument may come before or after the flags.
 
-Exit codes: `0` success, `1` a refusal or a failure (the reason is on stderr), `2` a usage error.
+Exit codes: `0` success, `1` a refusal or a failure (the reason is on stderr), `2` a usage error. `hpcburst check` adds `3`, UNKNOWN, which is no pass and no failure (see [its section](#hpcburst-check)).
 
 ## The credential
 
@@ -59,6 +60,7 @@ The output is the CLI's own structure, never the Kubernetes object. Every output
 | `approvals` | `{"schemaVersion": 1, "operations": [Approvable, ...]}` |
 | `approve` | `{"schemaVersion": 1, "result": "approved" \| "alreadyApproved", "approval": Approval}` |
 | `inventory` | the [Inventory](#inventory-json) |
+| `check` | `{"schemaVersion": 1, "check": Check}` (see [`check --json`](#check---json)) |
 
 ### Operation
 
@@ -220,3 +222,37 @@ Times are RFC 3339 in UTC and durations are Go duration strings, as above. A val
 **providers**: `{"name", "lastSuccessfulStatusRead", "age"}`. Each of the last two is a time or a duration, or `{"unknown": "never read"}`.
 
 **operationsAwaitingApproval**: `{"namespace", "name", "modelDeployment", "action", "planID", "owner"}`, one per Operation in phase `AwaitingApproval`. An Operation in any other phase is not listed. `planID` is `{"unknown": "the Operation has no plan"}` when the status holds none, which cannot happen in `AwaitingApproval`.
+
+## `hpcburst check`
+
+`hpcburst check <md> --front <url> --key-file <file> [-n NS] [--images] [--hub-token-file <file>] [--json] [--kubeconfig <file>]` runs the model checks that the live model rows run (`internal/modelcheck`) against a deployment that is already served, and gives a verdict that a person can read and a JSON form that an agent can parse (HBEP-10, Operator checks; beta). It is an agent command: it acts with the caller's own kubeconfig, as the other commands here do.
+
+- **What it checks.** A served ModelDeployment. A managed one (HBEP-5) has no Instance to check and is refused with exit 2.
+- **What it reads.** From the API, as the caller: the ModelDeployment (get); the Instances in its namespace (one list); the owner of any other `ready` Instance that has the same Provider and deployment ID, so that its model can be compared (get); the Instance's identity record and verification record, two ControllerRevisions (get). Like every command, it makes one SelfSubjectReview to learn who the caller is. From the front (`--front`: `http` or `https`, a host and a port, no path, no credentials; `https` uses the system's roots): only `POST /v1/chat/completions`, with the key in `--key-file` (mode 600, owned by the caller) as the bearer, and every request naming the deployment pinned to its Provider and display ID, `<model>@<provider>/<12 hex>`. It follows no redirect, and each request is bounded by 8 minutes. From the Hub, only when the deployment's spec has no chat template of its own: the checkpoint's template files at its pinned revision, listed and downloaded as the controller does (`--hub-token-file`, mode 600, for a gated checkpoint).
+- **What it writes: nothing.** It creates, changes and deletes no object (the SelfSubjectReview is answered and kept nowhere), sends no request but those chats, and starts no process. The keys are never printed, logged or put on a command line. `internal/agentcli`'s guard test checks it by parsing the command's files.
+- **Which Instance.** The pinned name selects by Provider and display ID only: the front routes it to any `ready` Instance, of any ModelDeployment of the model, that has that Provider and display ID. The command therefore needs exactly one such `ready` Instance, the deployment's own (its controller owner reference names the ModelDeployment by name and UID). None, or two or more (a handover in progress, `spec.instances` above 1, or another deployment of the same model and ID on that Provider): the verdict is UNKNOWN, naming them, and no request is sent. There is no `--instance`, since no request can be steered to one Instance.
+
+### The checks
+
+| Check | What it needs |
+|---|---|
+| the deployment ID | the Instance's `spec.deploymentID`, its label, its identity record's name and labels, and every reply's `Hpcburst-Deployment-Id` agree and are well formed; and the ID recomputed from the deployment's current serving spec equals it (the file list and accelerator class from the identity record; the chat template's hash from the spec's own template, else from the checkpoint's template files; never the record's own template hash). A recomputed ID that differs, or a template that cannot be read, is UNKNOWN before any request |
+| the text check | one chat, 17 × 23, `max_tokens` 8192: HTTP 200, `finish_reason` `stop`, `391` as a whole number in `message.content`. A `finish_reason` of `length` is its own failure |
+| the tool check | when the flags turn on auto tool choice (`enable-auto-tool-choice` `true` with a `tool-call-parser`), else not applicable: one chat with a `get_weather` tool and `tool_choice` `auto`: HTTP 200, `finish_reason` `tool_calls`, a call of `get_weather` whose arguments parse as a JSON object with a non-empty string `city`, and no raw tool-call markup in `message.content` |
+| the image check | only with `--images`, else not applicable: a red and a blue 64 × 64 PNG, each answer naming its own colour and not the other's |
+| the fingerprint check | the text reply's `system_fingerprint` is non-empty; the verification record's is printed beside it |
+| the KV check | `status.kvCacheTokens` is at least the `max-model-len` flag and the verification record's `maxModelLen` equals it; with no such flag, at least the record's `maxModelLen`, and it says so |
+| the stream | one streamed chat of exactly 1,024 completion tokens, complete and not cut; its rate is printed, with no threshold |
+| attribution | every reply carries `Hpcburst-Emitter: instance` and names this Provider, this deployment ID and this Instance by name and UID |
+
+What the command cannot read in this mode, the engine's logged KV line and the staging the agent logged, is listed as `notRead`; the job's name in the cluster's queue and the Allocation's tag are named as not read in the deployment ID check.
+
+**Results.** Each check is `ok`, `fail`, `unknown`, `notApplicable` or `notRead`. A check is judged only on the replies of its own requests that got an HTTP response other than 401 or 403. A request with no HTTP response at all (a refused connection, a DNS or TLS failure, no headers within its bound), or answered 401 or 403 (the key refused), makes every check that needs that reply `unknown`, never `fail`. Every other response is judged, so a 503 from the front fails the check it answers, and a stream that got its headers and then broke off fails the stream check.
+
+**Exit codes.** `0` PASS: every check `ok`, `notApplicable` or `notRead`. `1` FAIL: a check failed; a failure judged on a real reply wins over every UNKNOWN. `2` a usage error, or a managed deployment: a bad flag, name, `--front` or key file (all found before anything is read), no kubeconfig or one that cannot be used, or a controller's ServiceAccount credential, which the other agent commands refuse with exit 1, a code that would read as FAIL here. `3` UNKNOWN: no check failed, and a check is `unknown` or a condition decided before any request holds (no single `ready` Instance the pinned name reaches, a recomputed ID that differs, a template that cannot be read, an API read that failed, the SelfSubjectReview included). UNKNOWN is never a pass.
+
+**Output.** Text by default: one line per check, `<result> <check>: <facts>` (a failed check's failures under it, and an unknown check's reasons at the start of its facts), then `verdict: PASS`, `FAIL` or `UNKNOWN` with its reasons, then the deployment (with its model), the Instance (its name, UID and Provider), the full deployment ID and the engine (name, version, image digest) it checked. A condition decided before any request lists every check that applies as `unknown` with `not run: <reason>`, `notApplicable` ones as they are, and sends nothing. The text never holds the key, the Hub token or anything the model wrote.
+
+### `check --json`
+
+`{"schemaVersion": 1, "check": Check}`, where Check is `{"deployment": {"namespace", "name", "model"}, "instance": {"name", "uid", "provider"}, "deploymentID": "<64 hex>", "engine": {"name", "version", "imageDigest"}, "checks": [{"name", "result", "failures", "facts"}, ...], "verdict": "pass" | "fail" | "unknown", "reasons": [...]}`. The checks are named as the table above names them, in its order, then the two things this mode cannot read, `the engine's logged KV line` and `the staging the agent logged`, each with result `notRead`: ten entries, never fewer. `instance.name` is `<namespace>/<name>`. `instance` and `deploymentID` are left out when no single Instance was found. `failures` holds the failures judged on a real reply or on the API; the reasons a check is `unknown` are in its `facts`, beginning `unknown: `. `reasons` are the failures of a `fail` verdict, or what makes an `unknown` one.

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -45,6 +46,12 @@ var errController = errors.New("a controller's credential is outside the capacit
 type usageError struct{ error }
 
 func (u usageError) Unwrap() error { return u.error }
+
+// apiReadError marks a failure to learn who the caller is: the SelfSubjectReview did not answer, or answered with no user. It is an API read that failed. Every command
+// reports it as it always did (open: exit 1); hpcburst check, whose exit 1 means a check failed, reports it as UNKNOWN (exit 3).
+type apiReadError struct{ error }
+
+func (a apiReadError) Unwrap() error { return a.error }
 
 // caller is who runs a command: the client that acts as them, and the user name and groups the API server
 // reports for them. Every write of the commands goes through c.
@@ -93,10 +100,10 @@ func loadCaller(ctx context.Context, flagPath string, env Env, stderr io.Writer)
 	wrapTransport(rc, env.WrapTransport)
 	user, groups, err := whoAmI(ctx, rc)
 	if err != nil {
-		return nil, err
+		return nil, apiReadError{err}
 	}
 	if user == "" {
-		return nil, errors.New("the API server reported no user name for this kubeconfig (SelfSubjectReview)")
+		return nil, apiReadError{errors.New("the API server reported no user name for this kubeconfig (SelfSubjectReview)")}
 	}
 	if isController(user, groups) {
 		return nil, errController
@@ -166,6 +173,10 @@ func isController(user string, groups []string) bool {
 func scheme() (*runtime.Scheme, error) {
 	s := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(s); err != nil {
+		return nil, err
+	}
+	// apps/v1: the identity and verification records are ControllerRevisions (HBEP-11, Ownership, records and deletion), which hpcburst check reads.
+	if err := appsv1.AddToScheme(s); err != nil {
 		return nil, err
 	}
 	return s, nil
