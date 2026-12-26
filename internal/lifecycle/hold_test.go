@@ -1,7 +1,8 @@
 package lifecycle
 
 // The crash-loop hold (HBEP-7, Health and restarts, The crash-loop hold; #834; amendment PR #837, proposed): the cases
-// that the science agent's ruling on open question 15 does not change. A RestartLoop, a QualificationFailed of an
+// that the science agent's ruling on open question 15 (26 Dec 2026) settles: a hold begins only when no Instance of
+// the deployment ID is ready, and lifts by itself when one becomes ready. A RestartLoop, a QualificationFailed of an
 // Instance never ready and a StartTimeout of an Instance never ready each hold the deployment: after the failed end the
 // controller submits no job and creates no Allocation and no Instance, Degraded carries Held naming the failed
 // Instance, and a Held event is raised. A Drained end holds nothing. A hold survives a controller restart. The
@@ -276,4 +277,136 @@ func TestHoldAChangedShapeLiftsAFailedFirstStartsHold(t *testing.T) {
 		}
 	})
 	startUntil(rg, "md", 10*time.Minute, "a ready Instance with the new shapes", func() bool { return rg.readyCount("md") == 1 })
+}
+
+// holdTwoEngines gives the first Allocation it is asked about first(), and every later one rest(), so a row can make
+// one Instance fail and another pass whatever names the rig gives their Allocations.
+func holdTwoEngines(first, rest func() afake.Engine) func(string) afake.Engine {
+	seen := map[string]bool{}
+	var firstAlloc string
+	return func(alloc string) afake.Engine {
+		if !seen[alloc] {
+			seen[alloc] = true
+			if firstAlloc == "" {
+				firstAlloc = alloc
+			}
+		}
+		if alloc == firstAlloc {
+			return first()
+		}
+		return rest()
+	}
+}
+
+// A hold lifts by itself when an Instance of the held ID becomes ready (the ruling's self-lift). instances 2: both
+// Instances are made in the first pass; the first's qualification fails at once, while the second's engine runs only
+// after 5 minutes. So the first fails with no Instance of the ID ready, and that holds: nothing new is made while the
+// second starts. When the second becomes ready the hold lifts, with one HoldLifted event, and the missing primary is
+// made again. The pending second Instance was never cancelled.
+func TestHoldLiftsByItselfWhenAnInstanceOfTheIDBecomesReady(t *testing.T) {
+	rg := newRig(t)
+	rg.engine = holdTwoEngines(holdFailingQualify, func() afake.Engine { return afake.Engine{StartDelay: 5 * time.Minute} })
+	md := mdSpec("md")
+	md.Spec.Instances = 2
+	rg.create(md)
+	startUntil(rg, "md", 2*time.Minute, "two Instances and their two jobs", func() bool {
+		return len(rg.instances("md")) == 2 && rg.submissions() == 2
+	})
+	orig := holdSnapshot(rg) // only these two Instances, two Allocations and two jobs may exist until the lift
+	var failed, second string
+	startUntil(rg, "md", 10*time.Minute, "an Instance ended", func() bool {
+		for _, in := range rg.instances("md") {
+			if in.Status.Phase == v1alpha1.InstanceEnded {
+				failed = in.Name
+			}
+		}
+		return failed != ""
+	})
+	for _, in := range rg.instances("md") {
+		if in.Name != failed {
+			second = in.Name
+		}
+	}
+	if st := rg.instance(failed).Status; st.EndReason != v1alpha1.ReasonQualificationFailed || st.ReadyTime != nil {
+		t.Fatalf("Instance %s ended %q, ready time %v; want QualificationFailed, never ready", failed, st.EndReason, st.ReadyTime)
+	}
+	if rg.readyCount("md") != 0 {
+		t.Fatalf("an Instance is ready when %s failed; the row needs none", failed)
+	}
+	holdOnlyOrig := func() {
+		t.Helper()
+		now := holdSnapshot(rg)
+		if now.jobs != orig.jobs {
+			t.Fatalf("at %s: %d jobs submitted, want %d until the hold lifts", rg.clock.Now().Format(time.TimeOnly), now.jobs, orig.jobs)
+		}
+		for _, n := range now.insts {
+			if !slices.Contains(orig.insts, n) {
+				t.Fatalf("at %s: a new Instance %s before the hold lifted", rg.clock.Now().Format(time.TimeOnly), n)
+			}
+		}
+		for _, n := range now.allocs {
+			if !slices.Contains(orig.allocs, n) {
+				t.Fatalf("at %s: a new Allocation %s before the hold lifted", rg.clock.Now().Format(time.TimeOnly), n)
+			}
+		}
+	}
+	holdOnlyOrig()
+	startStep(rg, "md", startTick)
+	holdOnlyOrig()
+	holdShows(t, rg, failed)
+	for rg.readyCount("md") == 0 {
+		if rg.instance(second).Status.Phase == v1alpha1.InstanceEnded {
+			t.Fatalf("the pending Instance %s ended (%s) while held; a hold cancels nothing", second, rg.instance(second).Status.EndReason)
+		}
+		holdOnlyOrig()
+		if rg.clock.Now().After(rigStart.Add(30 * time.Minute)) {
+			t.Fatalf("Instance %s not ready by %s", second, rg.clock.Now().Format(time.TimeOnly))
+		}
+		startStep(rg, "md", startTick)
+	}
+	startStep(rg, "md", startTick)
+	lifted := rg.rec.Find(eventReady, holdLiftedReason)
+	if len(lifted) != 1 {
+		t.Fatalf("%d %s/%s events after %s became ready, want 1", len(lifted), eventReady, holdLiftedReason, second)
+	}
+	if c := rg.condition("md", v1alpha1.ConditionDegraded); c.Reason == holdReason {
+		t.Errorf("Degraded is still %s after the self-lift", c.Reason)
+	}
+	startUntil(rg, "md", 5*time.Minute, "the missing primary made again", func() bool {
+		for _, n := range holdSnapshot(rg).insts {
+			if !slices.Contains(orig.insts, n) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// A replacement that fails beside a ready primary of the SAME ID holds nothing (the ruling's (b)): the ID is proven,
+// so the next replacement is made at once and the loop pause alone bounds the retries. The handover timeline
+// (handover_test.go's header): the primary is ready at 08:01:10, its replacement R1 is planned at 09:19:30, starts
+// at 09:19:40 and fails its qualification about 40 s later; R2 follows.
+func TestHoldAFailedSameIDReplacementBesideAReadyPrimaryHoldsNothing(t *testing.T) {
+	rg := newRig(t, withMaxTime(4*time.Hour))
+	rg.engine = holdTwoEngines(func() afake.Engine { return afake.Engine{} }, holdFailingQualify)
+	p := hoStart(rg, nil)
+	hoStepTo(rg, hoT(9, 25, 0), time.Minute, nil)
+	repl := hoRepl(rg, p.Name)
+	if len(repl) == 0 {
+		t.Fatalf("no replacement of %s by 09:25", p.Name)
+	}
+	r1 := repl[0].Name
+	if st := rg.instance(r1).Status; st.Phase != v1alpha1.InstanceEnded || st.EndReason != v1alpha1.ReasonQualificationFailed || st.ReadyTime != nil {
+		t.Fatalf("replacement %s is %s/%q, ready time %v; want ended QualificationFailed, never ready", r1, st.Phase, st.EndReason, st.ReadyTime)
+	}
+	if st := rg.instance(p.Name).Status; st.Phase != v1alpha1.InstanceReady {
+		t.Fatalf("the primary %s is %s, want ready beside its failed replacement", p.Name, st.Phase)
+	}
+	startUntil(rg, "md", 5*time.Minute, "a second replacement", func() bool { return len(hoRepl(rg, p.Name)) >= 2 })
+	if c := rg.condition("md", v1alpha1.ConditionDegraded); c.Reason == holdReason {
+		t.Errorf("Degraded is %s after a same-ID replacement failed beside a ready primary, want no hold", c.Reason)
+	}
+	if n := len(holdRecords(rg)); n != 0 {
+		t.Errorf("%d hold records, want 0", n)
+	}
 }
