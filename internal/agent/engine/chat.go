@@ -189,6 +189,8 @@ func (r chatResponse) reasoning() string {
 // reasoningTokens is the reasoning budget the tool-call smoke test and the
 // behaviour check add to their own answer budget when the launch declares a
 // reasoning parser (WithReasoning). Science agent's ruling of 31 Oct 2026.
+// Both answer budgets follow the workload's typical output (HBEP-7, amended
+// 2026-12-26, #834); this figure does not.
 //
 // Known limit: the figure is fixed in alpha. A model that reasons for longer
 // than this before its final answer fails both checks with
