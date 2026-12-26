@@ -49,6 +49,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -74,6 +75,7 @@ type Client struct {
 
 	mu           sync.Mutex
 	model        string
+	maxModelLen  int64 // the max_model_len /v1/models last reported; 0 for none
 	overhead     int32
 	haveOverhead bool
 	wordsFor     map[promptKey]int // calibrated filler lengths
@@ -220,7 +222,34 @@ func (c *Client) models(ctx context.Context) ([]modelCard, error) {
 	if err := c.getJSON(ctx, "/v1/models", &out); err != nil {
 		return nil, err
 	}
+	if len(out.Data) > 0 {
+		c.mu.Lock()
+		c.maxModelLen = out.Data[0].MaxModelLen
+		c.mu.Unlock()
+	}
 	return out.Data, nil
+}
+
+// capToWindow caps an output budget at the max_model_len the engine reports,
+// and returns it as a request's max_tokens. vLLM refuses a max_tokens above
+// max_model_len outright (TokenizeParams, renderers/params.py:279-291 in
+// v0.35.0), and limits one at or below it to what the prompt leaves
+// (get_max_tokens); so a budget computed from the workload, such as the typical
+// output plus reasoningTokens, is capped here (HBEP-7, Instance start,
+// Reasoning models; amended 2026-12-26, #834). The value is the one
+// servedModel read from /v1/models with the model's name, once per client, so
+// capping makes no request of its own; an engine that reports none leaves the
+// budget uncapped.
+func (c *Client) capToWindow(ctx context.Context, budget int64) int32 {
+	if _, err := c.servedModel(ctx); err == nil {
+		c.mu.Lock()
+		limit := c.maxModelLen
+		c.mu.Unlock()
+		if limit > 0 {
+			budget = min(budget, limit)
+		}
+	}
+	return int32(min(budget, math.MaxInt32))
 }
 
 // servedModel returns the name the engine serves, which every request names.
