@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"time"
 
@@ -65,6 +66,24 @@ type UpOptions struct {
 	EventLog                                           bool
 	EventLogEventsCap, EventLogUsageCap, EventLogFloor ByteSize
 
+	// Preflight, set by the command's up (and so by up --resume), runs preflight.go's checks after
+	// the check of a recorded host and before anything is written or started: the front's client
+	// address, a direct-mode front address on this host, and the free space (HBEP-11, Single-user
+	// host, the launcher; open question 9). Library callers that leave it unset keep the earlier
+	// behaviour.
+	Preflight bool
+	// ClientListen is the front's client address as the front's own loader gives it, defaults
+	// applied: cmd/hpcburst reads it with front.LoadConfig, since this package can't import the
+	// front. "" when no front runs, or when its configuration could not be read (the front's own
+	// start then fails on it).
+	ClientListen string
+	// FrontAddrExternal is up --front-addr-external: the direct-mode front address is a NAT or
+	// floating address this host can't see on its interfaces. It is kept in last-up.json.
+	FrontAddrExternal bool
+	// MinFree is up --min-free: below it, the free space on the state directory's file system is a
+	// refusal instead of a warning. 0 means no refusal.
+	MinFree ByteSize
+
 	// supervisorArgv, set by tests only, replaces the supervisor's command line.
 	supervisorArgv []string
 	// limitReader, set by tests only, replaces the read of a tunnel process's open-files limits
@@ -73,6 +92,10 @@ type UpOptions struct {
 	// eventTTL and omitEventTTL, set by tests only, are launchSpec's fields of the same names.
 	eventTTL     string
 	omitEventTTL bool
+	// preflightFree, preflightAddrs and preflightLookup, set by tests only, are preflight's seams.
+	preflightFree   func(path string) (int64, error)
+	preflightAddrs  func() ([]net.IP, error)
+	preflightLookup func(ctx context.Context, host string) ([]net.IP, error)
 }
 
 // UpReport is the outcome of a start.
@@ -331,6 +354,21 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 			return nil, err
 		}
 	}
+	// The command's checks, after the check of a recorded host (so a running stack says that it
+	// runs, not that its own front holds the client address) and before anything is written.
+	var preWarnings []string
+	if o.Preflight {
+		pf := preflight{clientListen: o.ClientListen, front: front, external: o.FrontAddrExternal, minFree: int64(o.MinFree),
+			eventLog: eventLog != nil, ports: ports, free: o.preflightFree, localAddrs: o.preflightAddrs, lookup: o.preflightLookup}
+		ws, err := pf.check(ctx, l.dir)
+		if err != nil {
+			return nil, fmt.Errorf("refusing to start: %w", err)
+		}
+		for _, w := range ws {
+			logf(o.Log, "%s", w)
+		}
+		preWarnings = ws
+	}
 	// The same version rule holds after a stale record as after a clean stop.
 	version, err := startVersion(l, o.Version)
 	if err != nil {
@@ -397,6 +435,7 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	if rss, err := rssMiB([]int{rep.PID}); err == nil {
 		rep.RSSMiB = rss
 	}
+	rep.Warnings = append(rep.Warnings, preWarnings...)
 	// Either fully up or not up: a failure from here on stops what was started, so a retry
 	// starts from a known state.
 	abort := func(what string, cause error) (*UpReport, error) {
@@ -490,6 +529,11 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	if !front.Set() {
 		rep.Warnings = append(rep.Warnings, frontWarning)
 		logf(o.Log, "%s", frontWarning)
+	}
+	// The start succeeded: the host is ready and its controllers run. Its options are kept for up
+	// --resume; a problem with the builds below is not a failed start either.
+	if w := l.keepLastUp(st, o.BinDir, o.FrontAddrExternal, "up", o.Log); w != "" {
+		rep.Warnings = append(rep.Warnings, w)
 	}
 	if ctrlBin != "" {
 		// Last, with the host and its controllers up: a problem with the builds is not a failed

@@ -198,6 +198,16 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 			}
 		}
 	}
+	// The upgrade succeeded: its options are kept for up --resume, as an up's are (HBEP-11, the
+	// launcher). The record holds all of them but --front-addr-external, which the previous
+	// last-up.json carries, if there is one.
+	external := false
+	if prev, err := l.readLastUp(); err == nil {
+		external = prev.FrontAddrExternal
+	}
+	if w := l.keepLastUp(nst, o.BinDir, external, "upgrade", o.Log); w != "" {
+		rep.Warnings = append(rep.Warnings, w)
+	}
 	return rep, nil
 }
 

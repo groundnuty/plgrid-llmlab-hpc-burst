@@ -42,6 +42,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/version"
 )
@@ -197,6 +198,10 @@ func cmdUp(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.Var(&o.EventLogEventsCap, "event-log-events-cap", "with --event-log: the events stream's cap in logical bytes, for example 2GiB (the default); a full events stream refuses new events and keeps every old one, and status says \"degraded: event log full\" (GiB, MiB are powers of 1,024, GB, MB of 1,000)")
 	fs.Var(&o.EventLogUsageCap, "event-log-usage-cap", "with --event-log: the usage stream's cap in logical bytes, for example 2GiB (the default); it is a rolling copy of the usage files, so at the cap its oldest records go")
 	fs.Var(&o.EventLogFloor, "event-log-floor", "with --event-log: the free space the log leaves on its store's file system, for example 15GB (the default): the log starts only when the free space, less what the streams (their caps less the store's size on disk) and the upgrade's copy (the caps less the previous copy's size) can still grow, is at least this; upgrade refuses to copy the store when it would leave less")
+	fs.BoolVar(&o.FrontAddrExternal, "front-addr-external", false, "direct mode: the front address is a NAT or floating address this host can't see on its interfaces; without it, up refuses a direct-mode front address that is not one of this host's addresses")
+	fs.Var(&o.MinFree, "min-free", "refuse to start when the state directory's file system has less free space than this, for example 20GB (without it, low free space is a warning)")
+	var resume bool
+	fs.BoolVar(&resume, "resume", false, "start the stack with exactly the options of its last successful up or upgrade, kept in <state>/"+launcher.LastUpFileName+"; only --state-dir, --ready-timeout, --json and --min-free may be given beside it")
 	fs.BoolVar(&asJSON, "json", false, "print the result as JSON")
 	if code, done := parse(fs, args); done {
 		return code
@@ -205,10 +210,16 @@ func cmdUp(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if o.StateDir, err = stateDir(sd); err != nil {
 		return fail(stderr, err)
 	}
-	if o.BinDir, err = binDir(bd); err != nil {
+	if resume {
+		if o, err = resumeOptions(fs, o); err != nil {
+			return fail(stderr, err)
+		}
+	} else if o.BinDir, err = binDir(bd); err != nil {
 		return fail(stderr, err)
 	}
 	o.Log = stderr
+	o.Preflight = true
+	o.ClientListen = frontClientListen(o.FrontConfig, stderr)
 	rep, err := launcher.Up(ctx, o)
 	// An AgentBuildsError comes with the report: the host is up, and the builds are the operator's
 	// to fix. The report is printed as usual, and the ERROR and the exit code come last.
@@ -534,6 +545,46 @@ func cmdDown(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "stopped; %d listening sockets released\n", rep.GoneListeners)
 	}
 	return exitOK
+}
+
+// resumeAllowed are the flags up --resume takes beside itself: the rest of the options come from the
+// last successful start (HBEP-11, the launcher; open question 9).
+var resumeAllowed = map[string]bool{"resume": true, "state-dir": true, "ready-timeout": true, "json": true, "min-free": true}
+
+// resumeOptions refuses every flag that was set beside --resume but the allowed ones, whatever its
+// value (a flag set to its default is still set), and reads the last successful start's options.
+func resumeOptions(fs *flag.FlagSet, given launcher.UpOptions) (launcher.UpOptions, error) {
+	var extra []string
+	fs.Visit(func(f *flag.Flag) {
+		if !resumeAllowed[f.Name] {
+			extra = append(extra, "--"+f.Name)
+		}
+	})
+	if len(extra) > 0 {
+		return given, fmt.Errorf("up --resume takes only --state-dir, --ready-timeout, --json and --min-free beside it; %s was given (to change an option, run up with all of them)", strings.Join(extra, ", "))
+	}
+	lu, err := launcher.ReadLastUp(given.StateDir)
+	if err != nil {
+		return given, fmt.Errorf("up --resume: %w", err)
+	}
+	o := lu.Options(given.StateDir)
+	o.ReadyTimeout, o.MinFree = given.ReadyTimeout, given.MinFree
+	return o, nil
+}
+
+// frontClientListen is the front's client address, read with the front's own loader so its
+// defaults apply, for up's preflight; "" when no front runs. A configuration the loader refuses is
+// reported and not checked here: the front's own start fails on it.
+func frontClientListen(config string, stderr io.Writer) string {
+	if config == "" {
+		return ""
+	}
+	c, err := front.LoadConfig(config)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: the front's configuration could not be read, so its client address was not checked before the start: %v\n", err)
+		return ""
+	}
+	return c.ClientListen
 }
 
 func cmdUpgrade(ctx context.Context, args []string, stdout, stderr io.Writer) int {
