@@ -238,7 +238,7 @@ func (p *pass) climbWith(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, sign
 	}
 	if part == "" {
 		return p.fail(in, alloc, v1alpha1.ReasonRestartLoop,
-			fmt.Sprintf("%s: the worker and whole-Instance rungs are spent within %s; a new Allocation replaces it", msg, st.restartWindow))
+			fmt.Sprintf("%s: the worker and whole-Instance rungs are spent within %s; its Allocation is released, and a new one replaces it unless the crash-loop hold holds its deployment ID", msg, st.restartWindow))
 	}
 	reason := v1alpha1.ReasonWorkerRestart
 	if part == v1alpha1.PartInstance {

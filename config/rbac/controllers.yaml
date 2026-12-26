@@ -133,11 +133,11 @@ rules:
   - apiGroups: ["hpcburst.groundnuty.github.io"]
     resources: ["providers/status"]
     verbs: ["patch"]
-  # The identity and verification records (ControllerRevisions): watched, read by the API reader, listed by
-  # label, created once.
+  # The identity, verification and crash-loop hold records (ControllerRevisions): watched, read by the API reader,
+  # listed by label, created once; a hold record's lifted mark, an annotation, is patched (HBEP-7, The crash-loop hold).
   - apiGroups: ["apps"]
     resources: ["controllerrevisions"]
-    verbs: ["get", "list", "watch", "create"]
+    verbs: ["get", "list", "watch", "create", "patch"]
   # The typed events (events.k8s.io) of the lifecycle controller, the observers and the tunnel state.
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]

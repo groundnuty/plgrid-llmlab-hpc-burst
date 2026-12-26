@@ -226,10 +226,12 @@ func TestMetricsDrainEndsOnAKnownZeroReadAfterTheDrainBegan(t *testing.T) {
 // TestQualifyReasoningBudgetExhaustedIsAnOrdinaryFailure (science-agent
 // ruling, 31 Oct 2026): a behaviour check that fails with
 // ReasoningBudgetExhausted fails the Instance like any failed check, the
-// reason code is recorded, and its class is not stopped: the controller
-// provisions again. The control, a max-model-len contradiction in the same
-// rig, does stop the class (one submission, Degraded VerificationFailed), so
-// the observation can see a stop.
+// reason code is recorded, and it sets no verification stop in its class. As
+// a failed first start with no Instance of its ID ready it holds that ID (HBEP-7,
+// Instance start and The crash-loop hold, as amended by #837): one submission,
+// Degraded CrashLoopHeld, never VerificationFailed. The control, a max-model-len
+// contradiction in the same rig, stops the class by verification (one
+// submission, Degraded VerificationFailed), so the two stops are told apart.
 func TestQualifyReasoningBudgetExhaustedIsAnOrdinaryFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -250,8 +252,8 @@ func TestQualifyReasoningBudgetExhaustedIsAnOrdinaryFailure(t *testing.T) {
 				}
 				return
 			}
-			if rg.submissions() < 2 || degraded.Reason == v1alpha1.ReasonVerificationFailed {
-				t.Fatalf("submissions %d, Degraded %s/%s; a ReasoningBudgetExhausted failure must not stop the class", rg.submissions(), degraded.Status, degraded.Reason)
+			if rg.submissions() != 1 || degraded.Reason != v1alpha1.ReasonCrashLoopHeld {
+				t.Fatalf("submissions %d, Degraded %s/%s; a ReasoningBudgetExhausted first start must hold its ID (CrashLoopHeld), not stop the class by verification", rg.submissions(), degraded.Status, degraded.Reason)
 			}
 			if st.EndReason != v1alpha1.ReasonQualificationFailed {
 				t.Errorf("end reason %q, want %s", st.EndReason, v1alpha1.ReasonQualificationFailed)

@@ -226,6 +226,29 @@ func JobTag(namespace, name string, uid types.UID) string {
 	return "hb-" + n + "-" + hex.EncodeToString(sum[:])[:DisplayIDLength]
 }
 
+// CrashLoopHoldRecordName returns the name of the crash-loop hold record that an Instance's failed end writes:
+// crash-loop-hold-<failed Instance UID> (HBEP-7, Health and restarts, The crash-loop hold). It returns an error for a UID that
+// is not a lowercase UUID, the form the API server gives every object.
+func CrashLoopHoldRecordName(instance types.UID) (string, error) {
+	if !uuid.MatchString(string(instance)) {
+		return "", fmt.Errorf("a hold record needs the failed Instance's UID, a lowercase UUID; got %q", instance)
+	}
+	return CrashLoopHoldRecordPrefix + string(instance), nil
+}
+
+// NewCrashLoopHoldRecord returns the crash-loop hold record of a failed Instance, labelled with the record kind crash-loop-hold, its
+// ModelDeployment and the deployment ID it held (HBEP-7, The crash-loop hold). data is the record's JSON.
+func NewCrashLoopHoldRecord(namespace, modelDeployment, deploymentID string, instance types.UID, data []byte) (*appsv1.ControllerRevision, error) {
+	if _, err := IdentityRecordName(deploymentID); err != nil {
+		return nil, err
+	}
+	name, err := CrashLoopHoldRecordName(instance)
+	if err != nil {
+		return nil, err
+	}
+	return newRecord(name, namespace, RecordCrashLoopHold, modelDeployment, deploymentID, instance, data)
+}
+
 func newRecord(name, namespace, kind, modelDeployment, deploymentID string, instance types.UID, data []byte) (*appsv1.ControllerRevision, error) {
 	if modelDeployment == "" {
 		return nil, fmt.Errorf("a record needs the name of its ModelDeployment")

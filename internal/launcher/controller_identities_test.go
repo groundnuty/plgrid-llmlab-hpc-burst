@@ -86,7 +86,7 @@ var wantControllerRules = map[string][]string{
 		"hpcburst.groundnuty.github.io allocations: get list watch create update delete",
 		"hpcburst.groundnuty.github.io modeldeployments/status operations/status: update",
 		"hpcburst.groundnuty.github.io providers/status: patch",
-		"apps controllerrevisions: get list watch create",
+		"apps controllerrevisions: get list watch create patch",
 		"events.k8s.io events: create patch",
 	},
 	"hpcburst-provider": {

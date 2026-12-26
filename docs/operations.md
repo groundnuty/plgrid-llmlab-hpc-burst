@@ -231,6 +231,23 @@ A ModelDeployment with a managed source (an entry LLMLab serves) gets none of th
 
   Declare the value as the engine reports it (a model hook can rewrite one, HBEP-7's known limit), or fix the workload. The message says what lifts the stop: "until the serving spec changes" for a contradiction, and for a misfit whose record holds no context limit; "until the serving spec or the workload's resolved shapes change" for any other misfit, for which a `workload` edit that makes the shapes fit is enough.
 
+### `CrashLoopHeld`
+
+- **Means:** an Instance of the deployment ended `RestartLoop`, or ended `QualificationFailed` or `StartTimeout` without ever having been ready (a failed first start; a miss of the throughput gate excepted), while no Instance of its deployment ID was ready. The message names the trigger, the failed Instance, the held ID and the hold record, `crash-loop-hold-<failed Instance UID>`.
+- **The controller** creates no Allocation and no Instance on that ID while the hold stands. It cancels, drains and blocks nothing that exists: a pending Instance goes on, and a ready one serves until its drain. It lifts the hold by itself when an Instance of the held ID becomes ready, when the serving spec changes (a new ID), or, after a failed first start, when the workload changes; each lift fires one `ready` event `CrashLoopHoldLifted` and marks the record lifted ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Health and restarts, The crash-loop hold).
+- **You:** find why the Instance failed, from its end reason and conditions in `hbk describe instance <instance>`, and read the record:
+
+  ```
+  hbk get controllerrevisions -l hpcburst.groundnuty.github.io/record=crash-loop-hold
+  hbk get controllerrevision <record> -o yaml
+  ```
+
+  Fix the spec or the workload: a qualification-only change, such as a larger `outputTokens.typical` or a shorter `contextTokens.longest`, lifts a failed first start's hold. To try the same spec again, name the record in the annotation; a value that names no unlifted record lifts nothing:
+
+  ```
+  hbk annotate modeldeployment <name> hpcburst.groundnuty.github.io/lift-crash-loop-hold=<record> --overwrite
+  ```
+
 ### `IdentityUnresolved`
 
 - **Means:** the deployment ID of an accelerator class cannot be computed. Either the Hub failed permanently (401, 403, 404, a size or blob mismatch, a bad token file), or the identity record `id-<first 12 hex>` already holds another full ID: a collision. The message names the cause.
@@ -346,7 +363,7 @@ The controller raises a `failing` event `HeartbeatMissed` regarding an Instance 
 
 ### Its failing reasons
 
-An Instance that fails ends with one of these reasons in `status.endReason`, and a `failing` event with the same reason. The controller then releases its Allocation at once, since nothing on it serves, which cancels the job, and creates a replacement. Each failed end counts toward its class's `RestartLoop` streak ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Reconcile loop, step 5; Release).
+An Instance that fails ends with one of these reasons in `status.endReason`, and a `failing` event with the same reason. The controller then releases its Allocation at once, since nothing on it serves, which cancels the job, and creates a replacement, unless the end is a `RestartLoop` or a failed first start with no Instance of its deployment ID ready, which holds that ID instead ([`CrashLoopHeld`](#crashloopheld)). Each failed end counts toward its class's `RestartLoop` streak ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Reconcile loop, step 5; Release).
 
 | Reason | Means | What to do |
 |---|---|---|
@@ -369,7 +386,7 @@ An Instance that fails ends with one of these reasons in `status.endReason`, and
 A model served with a `reasoning-parser` engine flag can fail qualification with the reason `ReasoningBudgetExhausted` in the message of its `QualificationFailed` end.
 
 - **Means:** a check asked for a short answer and got only reasoning back: the reply holds reasoning, no final answer and no tool call, and stopped at its output limit. Only the final answer is judged, so this is never counted as a wrong answer. The two checks ask for different budgets. The behaviour check (`behaviour`) asks for the workload's `outputTokens.typical` plus 4,096 tokens, and shortens its prompt to leave room for them. The tool-call smoke test (`toolCall`) asks for the larger of 128 and the workload's `outputTokens.typical`, plus 4,096. Both checks, and warm-up's tool-call request, ask for no more than the engine's `max-model-len`, since vLLM refuses a request that asks for more (`internal/agent/engine/client.go:243`). The 4,096 is fixed in alpha, a known limit; a per-deployment setting comes after alpha ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Instance start, Reasoning models). The message names the check and, for the behaviour check, the context it ran at: "the behaviour check failed (`ReasoningBudgetExhausted`) at <n> context tokens: the model ran out of reasoning budget ..." (`internal/agent/engine/qualify.go:103-131,212-231`; `internal/agent/engine/chat.go:234`; `internal/lifecycle/judge.go:387`).
-- **The controller** fails the Instance like any failed qualification: it ends with `QualificationFailed`, releases the Allocation and creates a replacement. The failure counts toward the class's `RestartLoop` streak, which bounds the repeats, and does not stop provisioning in the class, so a model that always runs out of budget fails again on each replacement until `RestartLoop` pauses the class or the workload changes (`internal/lifecycle/judge.go:383-395`).
+- **The controller** fails the Instance like any failed qualification: it ends with `QualificationFailed` and releases the Allocation. On a first start with no Instance of its deployment ID ready, that holds the ID ([`CrashLoopHeld`](#crashloopheld)): no replacement until the workload changes, the spec changes or you lift the hold. Otherwise it creates a replacement; the failure counts toward the class's `RestartLoop` streak, which bounds the repeats, and it sets no verification stop in the class (`internal/lifecycle/judge.go:383-395`).
 - **You:** for a reasoning model, declare `spec.workload.outputTokens.typical` as the typical total output, reasoning included. Reasoning tokens are generated tokens, so that describes the workload as it is. The same figure sets the behaviour check's budget (`internal/agent/engine/qualify.go:217-230`), the tool-call smoke test's when it is above 128 (`qualify.go:117-121`), and the behaviour check's prompt: the check runs at the smaller of `contextTokens.longest` and `max-model-len` minus the template overhead minus `outputTokens.typical` minus 4,096, and never below `contextTokens.typical` (`pkg/agentapi/checks.go:73-75`; `qualify.go:225`). It also feeds the rest of the workload's shapes:
   - the output length of every warm-up request (`internal/agent/engine/warmup.go:56-75`);
   - the fit of each context length beside it in `max-model-len` (`internal/lifecycle/spec.go:214-220`): a shape that does not fit is refused, never shortened, as [`SpecUnsupported`](#specunsupported) when the spec declares `max-model-len`, or at verification as [`VerificationFailed`](#verificationfailed);
