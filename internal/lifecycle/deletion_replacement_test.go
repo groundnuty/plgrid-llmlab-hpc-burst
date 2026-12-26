@@ -379,8 +379,9 @@ func TestAFailedReadBeforeACreateFailsThePassAndCreatesNothing(t *testing.T) {
 	}
 }
 
-// TestAnAllocationTheLadderMadeIsReleasedAtOnceOnDelete: the restart ladder's last rung fails the Instance with RestartLoop, releases its
-// Allocation and makes a new one (health.go, restart; HBEP-7, Health and restarts). That new Allocation, pending in the queue or already
+// TestAnAllocationTheLadderMadeIsReleasedAtOnceOnDelete: the restart ladder's last rung fails the Instance with RestartLoop and releases its
+// Allocation (health.go, restart; HBEP-7, Health and restarts); with no other Instance of its ID ready that holds the ID (The crash-loop hold,
+// #837), and the operator's lift annotation lets the controller make the new one. That new Allocation, pending in the queue or already
 // running, is released at once when the deployment is deleted, like any other under HBEP-7's "as shutdown" and the release at once (#503;
 // the science agent's guidance on the ladder). The climb is the one of TestHealthRepeatedFailuresClimbLadder: two worker restarts, two
 // Instance restarts, then the loop. After the delete no further Allocation or submission appears, and none is left.
@@ -410,6 +411,14 @@ func TestAnAllocationTheLadderMadeIsReleasedAtOnceOnDelete(t *testing.T) {
 			if got := rg.instance(in.Name); got.Status.Phase != v1alpha1.InstanceEnded || got.Status.EndReason != v1alpha1.ReasonRestartLoop {
 				t.Fatalf("Instance %s (%s), want ended/RestartLoop: the climb did not reach its last rung", got.Status.Phase, got.Status.EndReason)
 			}
+			startUntil(rg, "md", time.Minute, "the crash-loop hold's record", func() bool { return len(holdRecords(rg)) == 1 })
+			rec := holdRecords(rg)[0].Name
+			rg.mutateMD("md", func(m *v1alpha1.ModelDeployment) {
+				if m.Annotations == nil {
+					m.Annotations = map[string]string{}
+				}
+				m.Annotations[v1alpha1.AnnotationLiftCrashLoopHold] = rec
+			})
 			var made string
 			startUntil(rg, "md", 3*time.Minute, "the failed Allocation released and the ladder's new one made", func() bool {
 				if _, alive := rg.allocation(alloc); alive {
