@@ -457,7 +457,8 @@ func csBase(t *testing.T, how jobHow) (*csWorld, string) {
 		return o
 	}
 	w.add(op("op-done", true, v1alpha1.OperationPhaseDone), op("op-stale", true, v1alpha1.OperationPhaseStale),
-		op("op-refused", true, v1alpha1.OperationPhaseRefused), op("op-planned", false, v1alpha1.OperationPhasePlanned),
+		op("op-refused", true, v1alpha1.OperationPhaseRefused), op("op-partly-failed", true, v1alpha1.OperationPhasePartlyFailed),
+		op("op-planned", false, v1alpha1.OperationPhasePlanned),
 		op("op-executing", true, v1alpha1.OperationPhaseExecuting))
 	return w, tagJ
 }

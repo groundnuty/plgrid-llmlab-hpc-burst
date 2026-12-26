@@ -341,13 +341,13 @@ func allocationIsLive(a *v1alpha1.Allocation) bool {
 }
 
 // operationIsOpen says whether an Operation is confirmed and not finished (HBEP-10): the owner confirmed a
-// plan, and the phase is not Done, Stale or Refused.
+// plan, and the phase is not a final one: Done, PartlyFailed, Stale or Refused.
 func operationIsOpen(o *v1alpha1.Operation) bool {
 	if o.Spec.Confirm == nil {
 		return false
 	}
 	switch o.Status.Phase {
-	case v1alpha1.OperationPhaseDone, v1alpha1.OperationPhaseStale, v1alpha1.OperationPhaseRefused:
+	case v1alpha1.OperationPhaseDone, v1alpha1.OperationPhasePartlyFailed, v1alpha1.OperationPhaseStale, v1alpha1.OperationPhaseRefused:
 		return false
 	}
 	return true
