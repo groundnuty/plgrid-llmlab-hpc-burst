@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/deploymentid"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/hubfiles"
 )
@@ -353,17 +354,7 @@ func (r *Reconciler) computeIDs(ctx context.Context, md *v1alpha1.ModelDeploymen
 	if err != nil {
 		return fail(err)
 	}
-	spec := deploymentid.ServingSpec{
-		Checkpoint:         deploymentid.Checkpoint{Repository: s.Checkpoint.Repository, Revision: s.Checkpoint.Revision},
-		Engine:             deploymentid.Engine{Name: s.Engine.Name, Version: s.Engine.Version, ImageDigest: s.Engine.ImageDigest},
-		ChatTemplateSHA256: tmpl,
-	}
-	for _, f := range s.Flags {
-		spec.Flags = append(spec.Flags, deploymentid.Flag{Name: f.Name, Value: f.Value})
-	}
-	for _, e := range s.Env {
-		spec.Env = append(spec.Env, deploymentid.EnvVar{Name: e.Name, Value: e.Value})
-	}
+	spec := deploymentspec.ServingSpec(s, tmpl)
 	for _, c := range cls {
 		cid := classID{class: c}
 		id, err := deploymentid.Compute(spec, deploymentid.Accelerator{GPUModel: c.GPUModel, CPUArch: c.CPUArch}, files)

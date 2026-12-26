@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/alpha"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"
 )
 
 const (
@@ -341,16 +342,16 @@ func attachTimeoutMinutes(t *testing.T) int {
 	return n
 }
 
-// The row's timeout is over the package's worst case: five requests, each bounded, and the margin of the calls round them (alpha.ModelAttachWorstCase). A
+// The row's timeout is over the package's worst case: five requests, each bounded, and the margin of the calls round them (modelcheck.AttachWorstCase). A
 // timeout that fires first would end a healthy run as a timeout; one the test's own deadline is over would hide its message.
 func TestTheAttachRowsTimeoutIsOverThePackagesWorstCase(t *testing.T) {
 	n := time.Duration(attachTimeoutMinutes(t)) * time.Minute
-	if n <= alpha.ModelAttachWorstCase+time.Minute {
-		t.Errorf("the attach row's timeout %s does not clear the package's worst case %s by a minute", n, alpha.ModelAttachWorstCase)
+	if n <= modelcheck.AttachWorstCase+time.Minute {
+		t.Errorf("the attach row's timeout %s does not clear the package's worst case %s by a minute", n, modelcheck.AttachWorstCase)
 	}
 	// The worst case is itself the five requests at their cap and the margin: no figure of the script's own.
-	if alpha.ModelAttachWorstCase < alpha.ModelAttachMostRequests*alpha.ModelAttachRequestCap {
-		t.Errorf("the worst case %s is under %d requests of %s", alpha.ModelAttachWorstCase, alpha.ModelAttachMostRequests, alpha.ModelAttachRequestCap)
+	if modelcheck.AttachWorstCase < modelcheck.AttachMostRequests*modelcheck.AttachRequestCap {
+		t.Errorf("the worst case %s is under %d requests of %s", modelcheck.AttachWorstCase, modelcheck.AttachMostRequests, modelcheck.AttachRequestCap)
 	}
 }
 

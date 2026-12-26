@@ -156,7 +156,7 @@ var nowServeFaults = []string{"cut", "short-stream", "past-deadline", "unattribu
 	"events-missing", "events-unchecked", "gauge-problem", "not-ready", "untagged", "wrong-partition", "default-lease", "short-lease", "duplicate-tag",
 	"extra-allocation"}
 
-// modelServeFaults are the model rows' failing faults (issue #735; internal/alpha, sanomodel_dry_test.go's modelCases), and modelServePassing the variants of the
+// modelServeFaults are the model rows' failing faults (issue #735; internal/alpha, sanomodel_dry_test.go's modelCases (the checks are internal/modelcheck's)), and modelServePassing the variants of the
 // stand-in that must still pass them: an answer in a sentence, the information the post carries whatever it shows (the engine's logged KV, a status.throughput that
 // is not reported, the staging the agent logged, cold or not), and a KV cache of exactly the example's max-model-len. The image faults are the Inkling row's alone.
 // Its NOT RUN is a job that never starts (TestEveryRowMapsAJobThatNeverStartedToNotRun).

@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +22,7 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/usage"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/frpsplugin"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"
 )
 
 // FrpsTimeLayout is how the pinned frps (v0.71.1) writes a proxy's
@@ -436,7 +436,7 @@ func WorkerRestarts(ins []v1alpha1.Instance) int {
 }
 
 // deploymentIDRE is the display form of a deployment ID (HBEP-5, Attribution headers): 12 hex characters.
-var deploymentIDRE = regexp.MustCompile(`^[0-9a-f]{12}$`)
+var deploymentIDRE = modelcheck.DisplayIDRE
 
 // Attributed reports whether a response carries HBEP-5's attribution headers
 // (hbep/0005-llmlab-compatible-front/README.md, Attribution headers): the
@@ -457,19 +457,6 @@ func Attributed(h http.Header, uids map[string]bool) bool {
 		return h.Get("Hpcburst-Provider") != "" && h.Get("Hpcburst-Deployment-Id") != ""
 	}
 	return false
-}
-
-// AttributedToAttached is the attach-mode rule of attribution (issue #735, the review of PR 829): a reply counts only when it names THE deployment the run attached
-// to, on its Provider, and the one Instance it read. Attributed (above) is the other rows' rule and is left as it is: it takes a reply a Provider or the front
-// emitted, and any deployment's, so a request that was routed to another deployment (a managed overflow, another deployment of the model's name) would still
-// count. Here every one of these must hold: an emitter that is the Instance (not the front, which also names a target in an error it raises about it, and
-// not a Provider), the Provider the Instance runs on, the deployment ID in its display form, the Instance's namespace/name and its UID.
-func AttributedToAttached(h http.Header, provider, displayID, instance, instanceUID string) bool {
-	return h.Get("Hpcburst-Request-Id") != "" && h.Get("Hpcburst-Emitter") == "instance" &&
-		provider != "" && h.Get("Hpcburst-Provider") == provider &&
-		deploymentIDRE.MatchString(displayID) && h.Get("Hpcburst-Deployment-Id") == displayID &&
-		instance != "" && h.Get("Hpcburst-Instance") == instance &&
-		instanceUID != "" && h.Get("Hpcburst-Instance-Uid") == instanceUID
 }
 
 // ErrSelectorDeployment is a deployment that picks its Providers by label: the
