@@ -297,7 +297,18 @@ func (p *pass) resumeHoldEnd(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) 
 	if !ok || ended(in) {
 		return false, nil
 	}
-	return true, p.fail(in, alloc, trigger, fmt.Sprintf("its %s was decided and its crash-loop hold recorded, and the pass that ended it was cut short", trigger))
+	msg := fmt.Sprintf("its %s was decided and its crash-loop hold recorded, and the pass that ended it was cut short", trigger)
+	// Each trigger by its constant, so every end reason the controller writes is one the scan of reasons can read
+	// (endreasons_scan_test.go).
+	switch trigger {
+	case v1alpha1.ReasonRestartLoop:
+		return true, p.fail(in, alloc, v1alpha1.ReasonRestartLoop, msg)
+	case v1alpha1.ReasonQualificationFailed:
+		return true, p.fail(in, alloc, v1alpha1.ReasonQualificationFailed, msg)
+	case v1alpha1.ReasonStartTimeout:
+		return true, p.fail(in, alloc, v1alpha1.ReasonStartTimeout, msg)
+	}
+	return false, nil
 }
 
 func holdMore(n int) string {
