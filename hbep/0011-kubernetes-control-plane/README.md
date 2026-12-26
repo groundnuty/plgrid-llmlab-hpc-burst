@@ -286,6 +286,8 @@ A small k3s cluster. Controllers and the front may run as pods there; models nev
 
 Added 2026-12-26 (#834). One launcher command says whether anything of this host's stack can still submit a job, and lists what can. It is the check an operator makes before leaving a stack unattended or giving a Provider back, which the Sano service of December 2026 made by hand. It runs on the control-plane host, because it reads each Provider's queue with the Provider's own credentials, which only that host holds (Credentials).
 
+The study operator's own runbook of December 2026 shows the need: an `idle` target ran a hand-written script over every deployment's `instances` and `endTime`, the live Instances and the jobs, and a `queue` target listed every job of the shared batch login, unfiltered, through a Provider's own ssh credential. This command makes the first a framework verdict and replaces the second's unfiltered list with a match by each Allocation's exact tag.
+
     hpcburst can-submit [--state-dir DIR | --kubeconfig FILE] [-n NS | -A] [--json]
 
 **What it reads, and nothing else.**

@@ -427,6 +427,8 @@ The first commands, in beta. They use the caller's own kubeconfig (`KUBECONFIG`,
 
 Added 2026-12-26 (#834; the owner's principle there: "if the framework is good enough then you should not be needed"). `hpcburst check` runs the model checks that the live model rows run (#735, #822; attach mode #829; the parsers' markers #832) against a deployment that is already served, as an operator command with a verdict a person can read and a JSON form an agent can parse. It is an agent command (The CLI): it acts with the caller's own kubeconfig, never the launcher's admin one.
 
+The study operator's own runbook of December 2026 shows the need: its `verify` judged a stack only by its front's answers (a keyless request refused, a keyed one answered) and its health, and nothing it ran judged whether a deployment served correctly; that took the test harness. This command is that judgement, per deployment.
+
     hpcburst check <md> --front <url> --key-file <file> [-n NS] [--images] [--instance <name>] [--json] [--kubeconfig <file>]
 
 **What it reads, and nothing else.**
