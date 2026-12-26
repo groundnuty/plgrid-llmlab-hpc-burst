@@ -23,7 +23,7 @@
 // up also starts the controllers' supervisor, a hidden "hpcburst supervise" process that keeps
 // hpcburst-controller running and restarts it when it exits.
 //
-// Exit codes: 0 success, 1 failure (status: unhealthy), 2 usage error, 3 (status only) stopped,
+// Exit codes: 0 success, 1 failure (status: unhealthy; can-submit: unsafe), 2 usage error, 3 (status) stopped or (can-submit) unknown,
 // 4 (up only) the host is up and left running, but an agent build or frpc build that a
 // PlatformProfile partition needs is missing or does not match its pin (or the check could not
 // read the profiles): fix the builds (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds) and
