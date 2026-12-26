@@ -71,8 +71,7 @@ func cmdAccounting(ctx context.Context, args []string, stdout, stderr io.Writer)
 // ControllerRevision registered. The file is loaded by agentcli.RESTConfigFromKubeconfig, the one loader the
 // agent commands and can-submit use: its error names the file and the kind of fault and never the text of
 // client-go's error, which can quote the file and so the credentials in it (two users of one name make it print
-// the whole list of users, bearer tokens included). An empty file is refused there, never read as the in-cluster
-// configuration.
+// the whole list of users, bearer tokens included).
 func accountingClient(kubeconfig string) (client.Client, error) {
 	cfg, err := agentcli.RESTConfigFromKubeconfig(kubeconfig)
 	if err != nil {

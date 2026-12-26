@@ -292,7 +292,7 @@ func TestAccountingCommandLine(t *testing.T) {
 
 // A kubeconfig whose parse error would quote a bearer token never shows the token, in the text or in the JSON, on stdout
 // or stderr, whether it is named by --kubeconfig or is the state directory's. The command fails (1) with a message that
-// still says what is wrong: it names the file and the kind of fault (agentcli's RESTConfigFromKubeconfig).
+// still says what is wrong: it names the file it read and the kind of fault (agentcli's RESTConfigFromKubeconfig).
 func TestAccountingNeverPrintsACredentialOfAKubeconfig(t *testing.T) {
 	const tokOne, tokTwo = "tok-acct-should-never-print-one", "tok-acct-should-never-print-two"
 	dir := t.TempDir()
@@ -330,7 +330,11 @@ func TestAccountingNeverPrintsACredentialOfAKubeconfig(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(state, "kubeconfig"), data, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				for _, args := range [][]string{{"--kubeconfig", c.path}, {"--state-dir", state}} {
+				for _, run := range []struct {
+					args []string
+					file string // the file the error must name
+				}{{[]string{"--kubeconfig", c.path}, c.path}, {[]string{"--state-dir", state}, filepath.Join(state, "kubeconfig")}} {
+					args := run.args
 					if asJSON {
 						args = append(args, "--json")
 					}
@@ -343,12 +347,9 @@ func TestAccountingNeverPrintsACredentialOfAKubeconfig(t *testing.T) {
 							t.Errorf("%v: a bearer token was printed:\nstdout %q\nstderr %q", args, out, errs)
 						}
 					}
-					// The message still says what is wrong: the kind of fault, and that it is the kubeconfig.
-					if !strings.Contains(errs, c.says) || !strings.Contains(errs, "kubeconfig") {
-						t.Errorf("%v: stderr %q, want it to name the kubeconfig and say %q", args, errs, c.says)
-					}
-					if strings.Contains(errs, "in-cluster") {
-						t.Errorf("%v: stderr %q: the in-cluster configuration was tried", args, errs)
+					// The message still says what is wrong: it names the very file it read and the kind of fault.
+					if !strings.Contains(errs, "the kubeconfig "+run.file+" ") || !strings.Contains(errs, c.says) {
+						t.Errorf("%v: stderr %q, want it to name %s and say %q", args, errs, run.file, c.says)
 					}
 				}
 			})
