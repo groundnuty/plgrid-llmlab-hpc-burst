@@ -442,3 +442,69 @@ func TestUnusableAddedAfterCreationApplies(t *testing.T) {
 	u.Step()
 	u.releasedByRule(alloc, "the field added to the deployment")
 }
+
+// An Operation's drain: a Scale whose target is a primary under releaseWhenUnusable lists that Allocation's release in
+// its plan as needing approval, whether the target has 30 h or 1 h of lease left: the drain's own row names it, and the
+// emptied Allocation's Keep target needs approval too, with the same effects at both leases (HBEP-7, Retention, In an
+// Operation's plan). r1 has the nearest hard end, so the scale-down drains it; r2 stays.
+func TestUnusableAnOperationsDrainCountsTheReleaseAtAnyLease(t *testing.T) {
+	const litKeepUnusable = "Keep an Allocation until no Instance of its deployment can use it, then release it before its hard end (releaseWhenUnusable)"
+	for _, left := range []time.Duration{30 * time.Hour, time.Hour} {
+		t.Run(left.String(), func(t *testing.T) {
+			f := newOpFixture(t, 2)
+			f.withGlobalPolicy()
+			f.md.Spec.RetentionPolicy = &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, ReleaseWhenUnusable: true}
+			he := opAt.Add(left)
+			f.addInstance(instOpts{name: "r1", phase: v1alpha1.InstanceReady, started: true, hardEnd: tp(he), created: 0})
+			f.addInstance(instOpts{name: "r2", phase: v1alpha1.InstanceReady, started: true, hardEnd: tp(opAt.Add(40 * time.Hour)), created: time.Minute})
+			plan, refusal := f.plan(scaleOp(1))
+			checkPlan(t, plan, refusal, []wantTarget{
+				// It stands for a release before the hard end, so it shows its cost, as every target that lowers capacity does.
+				{kind: tAlloc, name: "alloc-r1", effect: v1alpha1.PlanEffectKeep, needs: true, rule: litKeepUnusable + ", until " + he.UTC().Format(time.RFC3339), cost: true},
+				{kind: tInst, name: "r1", effect: v1alpha1.PlanEffectDrainInstance, needs: true, rule: litDrainReleased, cost: true},
+			})
+		})
+	}
+}
+
+// An unfinished Operation's target is left alone: an Allocation that a committed, unfinished Operation targets, or
+// whose Instance it targets, is not released by this rule when that Instance's drain has ended; once the Operation is
+// done, it is. HBEP-7 names a Repurpose in progress, which drains the old Instance and then places the new one on the
+// same Allocation; the Operation API has no Repurpose yet (Scale, End and Release), so the row gives the pass an
+// Executing Operation committed to the Allocation, then to its Instance, and runs the pass's retention step on the store.
+func TestUnusableAnUnfinishedOperationsTargetIsLeftAlone(t *testing.T) {
+	u := newUnRig(t, 6*time.Hour)
+	inst, alloc := u.startPrimary(unMD(true, nil))
+	u.seedStartToReady(45 * time.Minute)
+	u.emptyByScaleDown(inst)
+	u.stepToLease(alloc, 3*time.Hour+41*time.Minute, 10*time.Minute)
+	u.kept(alloc, "with 3 h 41 min left")
+	u.clock.Advance(2*time.Hour + 41*time.Minute) // 1 h left
+	a, _ := u.allocation(alloc)
+	in := u.instance(inst)
+	executing := func(target v1alpha1.CommittedTarget) *v1alpha1.Operation {
+		return &v1alpha1.Operation{
+			ObjectMeta: metav1.ObjectMeta{Name: "repurpose-like", Namespace: rigNS},
+			Status:     v1alpha1.OperationStatus{Phase: v1alpha1.OperationPhaseExecuting, Committed: []v1alpha1.CommittedTarget{target}},
+		}
+	}
+	for _, target := range []v1alpha1.CommittedTarget{
+		{Kind: v1alpha1.TargetKindAllocation, Name: a.Name, UID: a.UID, Effect: v1alpha1.PlanEffectKeep},
+		{Kind: v1alpha1.TargetKindInstance, Name: in.Name, UID: in.UID, Effect: v1alpha1.PlanEffectDrainInstance},
+	} {
+		p := u.passOf("md")
+		p.ops = []*v1alpha1.Operation{executing(target)}
+		if err := p.retention(); err != nil {
+			t.Fatal(err)
+		}
+		u.kept(alloc, "an unfinished Operation targets its "+string(target.Kind))
+	}
+	p := u.passOf("md")
+	done := executing(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindAllocation, Name: a.Name, UID: a.UID, Effect: v1alpha1.PlanEffectKeep})
+	done.Status.Phase = v1alpha1.OperationPhaseDone
+	p.ops = []*v1alpha1.Operation{done}
+	if err := p.retention(); err != nil {
+		t.Fatal(err)
+	}
+	u.releasedByRule(alloc, "once the Operation is done")
+}
