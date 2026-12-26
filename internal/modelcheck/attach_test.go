@@ -190,3 +190,30 @@ func TestAttributedToAttachedNamesTheDeploymentTheProviderAndTheInstance(t *test
 		t.Errorf("a reply is attributed to a Provider, an ID, an Instance or a UID that is empty or malformed")
 	}
 }
+
+// The command validates the front and the name before it reads anything: the same rules as the world's, by their own names.
+func TestCheckFrontAndCheckNameAreTheWorldsRules(t *testing.T) {
+	for f, want := range map[string]string{
+		"https://front.example:8443":         "",
+		"http://127.0.0.1:8080":              "",
+		"front.example:8443":                 "the front's URL is neither http nor https",
+		"ftp://front.example:21":             "the front's URL is neither http nor https",
+		"https://user:pw@front.example:8443": "the front's URL holds credentials",
+		"https://front.example:8443/v1":      "the front's URL holds more than a scheme, a host and a port",
+		"https://front.example:70000":        "the front's URL has a port that is not 1 to 65535",
+		"https://:8443":                      "the front's URL has no host",
+	} {
+		err := CheckFront(f)
+		if (want == "") != (err == nil) || (err != nil && err.Error() != want) {
+			t.Errorf("CheckFront(%q) is %v, want %q", f, err, want)
+		}
+		if err != nil && strings.Contains(err.Error(), "user:pw") {
+			t.Errorf("the refusal carries the value")
+		}
+	}
+	for n, ok := range map[string]bool{"example-deployment": true, "a": true, "a.b-c": true, "Example": false, "a/b": false, "": false, "-a": false, "a-": false} {
+		if err := CheckName(n); (err == nil) != ok {
+			t.Errorf("CheckName(%q) is %v, want ok %t", n, err, ok)
+		}
+	}
+}

@@ -1,0 +1,286 @@
+package modelcheck
+
+// The report of `hpcburst check` (HBEP-10, Operator checks): the deployment, the Instance, the full ID and the engine it checked, each check with its result, and
+// the verdict with its reasons. Inspect makes it, from a deployment's name and a reader of its API, and the command prints it as text or as JSON.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// Verdict is the verdict of a report: pass, fail or unknown. Unknown is never a pass.
+type Verdict string
+
+const (
+	VerdictPass    Verdict = "pass"
+	VerdictFail    Verdict = "fail"
+	VerdictUnknown Verdict = "unknown"
+)
+
+// ErrUsage is a setting the run refuses before it reads or sends anything: the deployment's name, the front's URL or the key. The command exits 2.
+var ErrUsage = errors.New("usage")
+
+// DeploymentRef is the deployment checked.
+type DeploymentRef struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Model     string `json:"model,omitempty"`
+}
+
+// InstanceRef is the Instance checked: its name and UID, and the Provider it runs on.
+type InstanceRef struct {
+	Name     string `json:"name"`
+	UID      string `json:"uid"`
+	Provider string `json:"provider"`
+}
+
+// EngineRef is the engine the deployment pins: its version and image digest.
+type EngineRef struct {
+	Name        string `json:"name,omitempty"`
+	Version     string `json:"version,omitempty"`
+	ImageDigest string `json:"imageDigest,omitempty"`
+}
+
+// The names of two checks in a report: the spec's words (HBEP-10, Operator checks, "the deployment ID" and "the stream"), where a live row's post, which must not change,
+// says "the deployment ID under its tag" and "the throughput stream". The other six are the same in both.
+const (
+	ReportIdentity = "the deployment ID"
+	ReportStream   = "the stream"
+)
+
+// reportName is a check's name in a report.
+func reportName(n string) string {
+	switch n {
+	case NameIdentity:
+		return ReportIdentity
+	case NameStream:
+		return ReportStream
+	}
+	return n
+}
+
+// CheckResult is one check of a report, as it is in JSON: its name and result, its failures (an array, never null) and its facts. A check that is unknown
+// carries its reasons at the start of its facts, "unknown: <reason>", since the failures are only what was judged on a real reply or on the API.
+type CheckResult struct {
+	Name     string   `json:"name"`
+	Result   Result   `json:"result"`
+	Failures []string `json:"failures"`
+	Facts    string   `json:"facts"`
+}
+
+// Report is what `hpcburst check` reports. Instance and DeploymentID are left out when no single Instance was found.
+type Report struct {
+	Deployment   DeploymentRef `json:"deployment"`
+	Instance     *InstanceRef  `json:"instance,omitempty"`
+	DeploymentID string        `json:"deploymentID,omitempty"`
+	Engine       EngineRef     `json:"engine"`
+	Checks       []CheckResult `json:"checks"`
+	Verdict      Verdict       `json:"verdict"`
+	// Reasons are the failures of a fail verdict, or what makes an unknown one (a check that is unknown, a condition decided before any request).
+	Reasons []string `json:"reasons,omitempty"`
+}
+
+// JudgeChecks is the verdict of a list of checks and of the conditions decided before any request (pre): FAIL when a check failed, and a failure wins over every
+// unknown; UNKNOWN when none failed and a check is unknown or a condition holds; PASS when every check is ok, notApplicable or notRead. The reasons are the
+// failures, or the unknown reasons, in the order of the checks, each once.
+func JudgeChecks(cs []Check, pre []string) (Verdict, []string) {
+	var failed, unknown []string
+	for _, c := range cs {
+		switch c.Result {
+		case ResultFail:
+			failed = append(failed, c.Failures()...)
+		case ResultUnknown:
+			unknown = append(unknown, c.Unknowns()...)
+		}
+	}
+	switch {
+	case len(failed) > 0:
+		return VerdictFail, dedupe(failed)
+	case len(pre) > 0 || len(unknown) > 0:
+		return VerdictUnknown, dedupe(append(append([]string(nil), pre...), unknown...))
+	}
+	return VerdictPass, nil
+}
+
+// The shapes a printed reading must have: what the engine reports as a fingerprint, and a duration as Go writes it. A value of another shape is shown in words,
+// never as it is: nothing the engine or the model wrote is echoed.
+var (
+	shownFingerprintRE = regexp.MustCompile(`^[A-Za-z0-9._:+=-]{1,80}$`)
+	shownDurationRE    = regexp.MustCompile(`^[0-9a-zA-Z.µ]{1,24}$`)
+)
+
+func shown(v string, re *regexp.Regexp) string {
+	switch {
+	case v == "":
+		return "(none)"
+	case !re.MatchString(v):
+		return "(present, of a shape that is not shown)"
+	}
+	return v
+}
+
+// readings are what a check measured, beside its own facts: the values a person wants next to the result, as information.
+func readings(name string, o Obs) string {
+	switch name {
+	case NameFingerprint:
+		return fmt.Sprintf("the text reply's system_fingerprint: %s; the verification record's (information, not compared): %s", shown(FingerprintOf(o.Text), shownFingerprintRE), shown(o.Record.Fingerprint, shownFingerprintRE))
+	case NameKV:
+		kv, flag := "unset", "absent"
+		if o.KVCacheTokens != nil {
+			kv = fmt.Sprint(*o.KVCacheTokens)
+		}
+		if !o.NoMaxModelLenFlag {
+			flag = fmt.Sprint(o.AskedMaxModelLen)
+		}
+		return fmt.Sprintf("status.kvCacheTokens: %s; the deployment's max-model-len flag: %s; the verification record's maxModelLen: %d", kv, flag, o.Record.MaxModelLen)
+	case NameStream:
+		s := fmt.Sprintf("%d completion tokens of the %d asked, cut: %t; %.1f tokens/s from the client's first byte to the stream's end (information, no threshold)", o.Stream.Tokens, StreamTokens, o.Stream.CutBy != "", o.Stream.TokensPerSecond())
+		if t := o.InstanceThroughput; t != nil {
+			s += fmt.Sprintf("; the Instance's status.throughput: %s per output token and %s to the first token at %d sessions", shown(t.TimePerOutputToken, shownDurationRE), shown(t.TimeToFirstToken, shownDurationRE), t.TargetSessions)
+		} else {
+			s += "; the Instance's status.throughput: not reported"
+		}
+		return s
+	}
+	return ""
+}
+
+// render is a check as the report holds it: its facts, then what it measured, and for a check that is unknown its reasons first. A check that was not made
+// (notApplicable) keeps its own words.
+func render(c Check, o *Obs) CheckResult {
+	r := CheckResult{Name: reportName(c.Name), Result: c.Result, Failures: c.Failures()}
+	if r.Failures == nil {
+		r.Failures = []string{}
+	}
+	var parts []string
+	if u := c.Unknowns(); len(u) > 0 {
+		parts = append(parts, "unknown: "+strings.Join(u, " | "))
+	}
+	if c.Facts != "" {
+		parts = append(parts, c.Facts)
+	}
+	if o != nil && c.Result != ResultNotApplicable {
+		if x := readings(c.Name, *o); x != "" {
+			parts = append(parts, x)
+		}
+	}
+	if c.NotRead != "" {
+		parts = append(parts, "not read: "+c.NotRead)
+	}
+	r.Facts = strings.Join(parts, "; ")
+	return r
+}
+
+// The two readings a check cannot make in this mode, listed as notRead (HBEP-10, Operator checks): never as passed.
+var notReadChecks = []Check{
+	{Name: "the engine's logged KV line", Result: ResultNotRead, Facts: "the engine's log is on the cluster, which this command does not reach"},
+	{Name: "the staging the agent logged", Result: ResultNotRead, Facts: "the agent's log is on the cluster, which this command does not reach"},
+}
+
+// Inspection is what Inspect is given: the caller's API as a Reader (the command hands in nothing wider), the deployment, the front and its key, whether to
+// send the two images, and a reader of the checkpoint's template files (nil reads none: a spec with no template of its own then leaves the ID unknown).
+type Inspection struct {
+	Reader    client.Reader
+	Namespace string
+	Name      string
+	Front     string
+	Key       string
+	Images    bool
+	Templates TemplateReader
+	Logf      func(format string, args ...any)
+}
+
+// Inspect runs the checks against the deployment and reports. It returns ErrManaged for a managed deployment, and an error that matches ErrUsage for a setting it
+// refuses before reading or sending anything. Everything else is a report: a condition decided before any request is an UNKNOWN verdict whose checks are
+// unknown, "not run", with nothing sent.
+func Inspect(ctx context.Context, in Inspection) (Report, error) {
+	rep := Report{Deployment: DeploymentRef{Namespace: in.Namespace, Name: in.Name}}
+	w, err := NewAttachFromReader(AttachConfig{Front: in.Front, Key: in.Key, Deployment: in.Namespace + "/" + in.Name, Templates: in.Templates, Logf: in.Logf}, in.Reader)
+	if err != nil {
+		return rep, fmt.Errorf("%w: %v", ErrUsage, err)
+	}
+	o, err := Observe(ctx, w, Settings{Images: in.Images, Logf: in.Logf})
+	if errors.Is(err, ErrManaged) {
+		return rep, ErrManaged
+	}
+	md := w.Deployment()
+	a := w.Attached()
+	rep.Deployment.Model = a.Model
+	if sv := md.Spec.Source.Served; sv != nil {
+		rep.Engine = EngineRef{Name: sv.Engine.Name, Version: sv.Engine.Version, ImageDigest: sv.Engine.ImageDigest}
+	}
+	if a.Instance != "" {
+		rep.Instance = &InstanceRef{Name: a.Instance, UID: a.InstanceUID, Provider: a.Provider}
+		rep.DeploymentID = a.DeploymentID
+	}
+	var (
+		checks []Check
+		pre    []string
+		u      *Undecided
+	)
+	switch {
+	case errors.As(err, &u):
+		pre = u.Reasons
+		checks = notRun(u, md.Spec.Source.Served != nil && !toolFlagsOn(md.Spec.Source.Served), in.Images)
+	case err != nil:
+		// Run has no other error to give a world like this; if it ever does, it is not a pass.
+		pre = []string{"the run broke: " + err.Error()}
+		checks = notRun(&Undecided{Reasons: pre}, false, in.Images)
+	default:
+		checks = Checks(o, Options{Images: in.Images, ListNotApplicable: true})
+		for i := range checks {
+			rep.Checks = append(rep.Checks, render(checks[i], &o))
+		}
+		checks = append(checks, notReadChecks...)
+		for _, c := range notReadChecks {
+			rep.Checks = append(rep.Checks, render(c, nil))
+		}
+		rep.Verdict, rep.Reasons = JudgeChecks(checks, nil)
+		return rep, nil
+	}
+	for _, c := range checks {
+		rep.Checks = append(rep.Checks, render(c, nil))
+	}
+	rep.Verdict, rep.Reasons = JudgeChecks(checks, pre)
+	return rep, nil
+}
+
+// notRun is the list of checks of a run that decided, before any request, that it cannot judge the deployment (u): every check that applies is unknown,
+// "not run", and the identity check also holds the legs the API settles when the run got as far as the Instance's identity: a leg that fails is a failure,
+// and wins over the unknown. noTool says the deployment's flags do not turn on auto tool choice, and images that --images was given.
+func notRun(u *Undecided, noTool, images bool) []Check {
+	notRunFindings := func() []Finding {
+		var fs []Finding
+		for _, r := range u.Reasons {
+			fs = append(fs, Finding{Text: "not run: " + r, Unknown: true})
+		}
+		return fs
+	}
+	var cs []Check
+	idf := notRunFindings()
+	if u.Identity != nil {
+		idf = append(failing(IdentityIDChecks(*u.Identity)...), idf...)
+	}
+	idc := NewCheck(NameIdentity, idf, "")
+	idc.NotRead = IdentityNotRead
+	cs = append(cs, idc, NewCheck(NameText, notRunFindings(), ""))
+	if noTool {
+		cs = append(cs, Check{Name: NameTool, Result: ResultNotApplicable, Facts: "the deployment's flags do not turn on auto tool choice (enable-auto-tool-choice true with a tool-call-parser)"})
+	} else {
+		cs = append(cs, NewCheck(NameTool, notRunFindings(), ""))
+	}
+	if images {
+		cs = append(cs, NewCheck(NameImage, notRunFindings(), ""))
+	} else {
+		cs = append(cs, Check{Name: NameImage, Result: ResultNotApplicable, Facts: "the image check is made only with --images"})
+	}
+	for _, n := range []string{NameFingerprint, NameKV, NameStream, NameAttribution} {
+		cs = append(cs, NewCheck(n, notRunFindings(), ""))
+	}
+	return append(cs, notReadChecks...)
+}

@@ -367,3 +367,29 @@ func TestScrubBlanksATokenInAnyErrorText(t *testing.T) {
 		t.Errorf("with no token, scrub changed the error: %v", got)
 	}
 }
+
+// CheckTokenFile is readToken's verdict and nothing else: the files readToken refuses, it refuses, with the same error and none of the content; the ones it reads, it accepts.
+func TestCheckTokenFileIsReadTokensVerdict(t *testing.T) {
+	good := writeToken(t, testToken+"\n", 0o600)
+	if err := CheckTokenFile(good); err != nil {
+		t.Errorf("a good token file: %v", err)
+	}
+	for name, path := range map[string]string{
+		"empty":      writeToken(t, "", 0o600),
+		"blank":      writeToken(t, "\n \n", 0o600),
+		"two lines":  writeToken(t, testToken+"\nsecond\n", 0o600),
+		"with space": writeToken(t, "to ken", 0o600),
+		"too large":  writeToken(t, strings.Repeat("a", maxTokenFileBytes+1), 0o600),
+		"mode 644":   writeToken(t, testToken, 0o644),
+		"not there":  filepath.Join(t.TempDir(), "none"),
+	} {
+		err := CheckTokenFile(path)
+		_, want := readToken(path)
+		if err == nil || !errors.Is(err, ErrTokenFile) || err.Error() != want.Error() {
+			t.Errorf("%s: CheckTokenFile is %v, readToken's is %v", name, err, want)
+		}
+		if err != nil && strings.Contains(err.Error(), testToken) {
+			t.Errorf("%s: the error holds the token: %v", name, err)
+		}
+	}
+}

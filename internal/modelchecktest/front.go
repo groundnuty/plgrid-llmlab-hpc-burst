@@ -1,0 +1,247 @@
+package modelchecktest
+
+// The fake front: it answers a chat completion as the fake engine does, behind the attribution headers of an Instance's reply (HBEP-5), and writes down every request it
+// took, whatever it was, so that a request of another kind or to another path is seen. Its faults are the front's own (a reply that names another deployment, a 401, a
+// reply that is cut) and, besides them, those of the Engine.
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// Seen is one request the front took.
+type Seen struct {
+	Method, Path, Auth string
+	Body               string
+}
+
+// Front is the fake front, an http.Handler.
+//
+// Fault names what it gets wrong. Of the engine's: every fault of Engine (text-wrong-answer, tool-http-only, stream-short, ...). Of its own: redirect;
+// unattributed (the first reply lacks the Instance's UID); reply-other-deployment, reply-other-provider, reply-from-front, reply-provider-emitter,
+// reply-other-instance, reply-other-instance-name, reply-no-deployment-id, reply-malformed-deployment-id; and, for a request of one kind (text, tool, image or
+// stream, or all of them), <kind>-401, <kind>-403 (the key refused, with the front's own headers), <kind>-no-response (the connection ends with no reply) and
+// <kind>-body-cut (the headers come, and the body ends short).
+type Front struct {
+	T     *testing.T
+	Fault string
+	// Other is a second server a "redirect" fault points at: it must take nothing.
+	Other string
+	// Display is the display form of the deployment ID the Instance serves, which every reply names: Standard's when empty.
+	Display string
+
+	mu   sync.Mutex
+	seen []Seen
+	hdrs []http.Header
+	n    int
+}
+
+// Requests are the requests the front took, in order.
+func (f *Front) Requests() []Seen {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.seen)
+}
+
+// ResponseHeaders are the headers of the replies the front answered, as it finished them, in order: what a world keeps of each reply.
+func (f *Front) ResponseHeaders() []http.Header {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.hdrs)
+}
+
+// kindOf is the kind of a request, by its body: the stream, the image request, the tool call or the arithmetic text.
+func kindOf(body []byte) string {
+	var req struct {
+		Stream bool              `json:"stream"`
+		Tools  []json.RawMessage `json:"tools"`
+	}
+	_ = json.Unmarshal(body, &req)
+	switch {
+	case req.Stream:
+		return "stream"
+	case strings.Contains(string(body), "image_url"):
+		return "image"
+	case len(req.Tools) > 0:
+		return "tool"
+	}
+	return "text"
+}
+
+// faultFor is the front's fault for a request of this kind: "401", "403", "no-response" or "body-cut", or "" for none.
+func (f *Front) faultFor(kind string) string {
+	for _, k := range []string{kind, "all"} {
+		for _, e := range []string{"401", "403", "no-response", "body-cut"} {
+			if f.Fault == k+"-"+e {
+				return e
+			}
+		}
+	}
+	return ""
+}
+
+func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	f.mu.Lock()
+	f.seen = append(f.seen, Seen{r.Method, r.URL.Path, r.Header.Get("Authorization"), string(b)})
+	f.n++
+	n := f.n
+	f.mu.Unlock()
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+		http.NotFound(w, r)
+		return
+	}
+	if f.Fault == "redirect" {
+		http.Redirect(w, r, f.Other+"/v1/chat/completions", http.StatusTemporaryRedirect)
+		return
+	}
+	h := w.Header()
+	f.mu.Lock()
+	f.hdrs = append(f.hdrs, h) // the live map: the handler finishes it before it writes, and a reader looks once the run is over
+	f.mu.Unlock()
+	h.Set("Hpcburst-Request-Id", fmt.Sprintf("req-%d", n))
+	h.Set("Hpcburst-Emitter", "instance")
+	h.Set("Hpcburst-Provider", Provider)
+	display := f.Display
+	if display == "" {
+		display = Display
+	}
+	pinned := Model + "@" + Provider + "/" + display
+	h.Set("Hpcburst-Deployment-Id", display)
+	h.Set("Hpcburst-Instance", Namespace+"/"+InstanceName)
+	h.Set("Hpcburst-Instance-Uid", string(InstanceUID))
+	kind := kindOf(b)
+	switch f.faultFor(kind) {
+	case "401", "403":
+		// The key is refused: the front answers in its own name, with no deployment's headers.
+		h.Del("Hpcburst-Provider")
+		h.Del("Hpcburst-Deployment-Id")
+		h.Del("Hpcburst-Instance")
+		h.Del("Hpcburst-Instance-Uid")
+		h.Set("Hpcburst-Emitter", "front")
+		h.Set("Content-Type", "application/json")
+		code := 401
+		if f.faultFor(kind) == "403" {
+			code = 403
+		}
+		w.WriteHeader(code)
+		_, _ = io.WriteString(w, `{"error":{"code":"unauthorized"}}`)
+		return
+	case "no-response":
+		panic(http.ErrAbortHandler) // the connection ends with no reply
+	case "body-cut":
+		h.Set("Content-Type", "application/json")
+		h.Set("Content-Length", "100000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-dry","choices":[{"index":0,"mess`)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		panic(http.ErrAbortHandler)
+	}
+	switch f.Fault {
+	case "unattributed":
+		if n == 1 {
+			h.Del("Hpcburst-Instance-Uid")
+		}
+	case "reply-other-deployment":
+		h.Set("Hpcburst-Deployment-Id", OtherDisplay)
+	case "reply-other-provider":
+		h.Set("Hpcburst-Provider", "other-provider")
+	case "reply-from-front":
+		h.Set("Hpcburst-Emitter", "front")
+	case "reply-provider-emitter":
+		// What a managed Provider's reply holds: the other rows' rule of attribution takes it as attributed, whatever it names.
+		h.Set("Hpcburst-Emitter", "provider")
+		h.Del("Hpcburst-Instance")
+		h.Del("Hpcburst-Instance-Uid")
+	case "reply-other-instance":
+		h.Set("Hpcburst-Instance-Uid", "00000000-0000-4000-8000-0000000000e9")
+	case "reply-other-instance-name":
+		h.Set("Hpcburst-Instance", Namespace+"/another-instance")
+	case "reply-no-deployment-id":
+		h.Del("Hpcburst-Deployment-Id")
+	case "reply-malformed-deployment-id":
+		h.Set("Hpcburst-Deployment-Id", "xyz")
+	}
+	var req struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	if err := json.Unmarshal(b, &req); err != nil {
+		f.T.Errorf("the run sent a body that is not JSON: %v", err)
+		http.Error(w, "bad body", http.StatusBadRequest)
+		return
+	}
+	switch req.Model {
+	case pinned:
+	case Model:
+		// The plain model name: the front routes it by its own policy, here to a managed overflow that answers as well as the engine does, under a deployment
+		// ID that is not the attached one's, and with no Instance. A run that sends the plain name gets healthy bodies and the wrong deployment's headers.
+		h.Set("Hpcburst-Emitter", "provider")
+		h.Set("Hpcburst-Provider", "managed-overflow")
+		h.Set("Hpcburst-Deployment-Id", OtherDisplay)
+		h.Del("Hpcburst-Instance")
+		h.Del("Hpcburst-Instance-Uid")
+	default:
+		h.Set("Hpcburst-Emitter", "front")
+		h.Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"unknown_model"}}`)
+		return
+	}
+	eng := Engine{Fault: func(name string) bool { return name == f.Fault }}
+	if req.Stream {
+		tokens, err := eng.StreamTokens(string(b))
+		if err != nil {
+			f.T.Errorf("%v", err)
+		}
+		f.stream(w, tokens)
+		return
+	}
+	rep, err := eng.Chat(string(b))
+	if err != nil {
+		f.T.Errorf("%v", err)
+	}
+	if rep.NoAnswer {
+		panic(http.ErrAbortHandler) // the connection ends with no reply
+	}
+	h.Set("Content-Type", "application/json")
+	w.WriteHeader(rep.Status)
+	_, _ = io.WriteString(w, rep.Body)
+}
+
+// stream writes the throughput stream as an engine behind the front would: a few token chunks, a finish, the usage chunk and [DONE].
+func (f *Front) stream(w http.ResponseWriter, tokens int) {
+	if f.Fault == "stream-short" {
+		tokens = 1000
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	fl, _ := w.(http.Flusher)
+	send := func(s string) {
+		_, _ = io.WriteString(w, "data: "+s+"\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	send(`{"choices":[{"index":0,"delta":{"role":"assistant"}}]}`)
+	for i := 0; i < 3; i++ {
+		send(`{"choices":[{"index":0,"delta":{"content":"tok"}}]}`)
+	}
+	if f.Fault == "stream-cut" {
+		send(`{"error":{"code":"stream_cut"}}`)
+		return // no usage chunk and no [DONE]: the stream is cut
+	}
+	if f.Fault != "stream-incomplete" {
+		send(`{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`)
+	}
+	send(fmt.Sprintf(`{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":%d,"total_tokens":%d}}`, tokens, tokens+20))
+	send("[DONE]")
+}
