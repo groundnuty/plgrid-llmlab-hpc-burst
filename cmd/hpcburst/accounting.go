@@ -15,11 +15,11 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/accounting"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/agentcli"
 )
 
 // accountingUsage is the help of hpcburst accounting.
@@ -68,9 +68,12 @@ func cmdAccounting(ctx context.Context, args []string, stdout, stderr io.Writer)
 }
 
 // accountingClient is a client of the API the kubeconfig names, with the framework's types and the
-// ControllerRevision registered.
+// ControllerRevision registered. The file is loaded by agentcli.RESTConfigFromKubeconfig, the one loader the
+// agent commands and can-submit use: its error names the file and the kind of fault and never the text of
+// client-go's error, which can quote the file and so the credentials in it (two users of one name make it print
+// the whole list of users, bearer tokens included).
 func accountingClient(kubeconfig string) (client.Client, error) {
-	cfg, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	cfg, err := agentcli.RESTConfigFromKubeconfig(kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("read the kubeconfig: %w", err)
 	}
