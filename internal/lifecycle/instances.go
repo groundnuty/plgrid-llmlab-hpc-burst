@@ -56,6 +56,9 @@ func (p *pass) instance(in *v1alpha1.Instance) error {
 	if !in.DeletionTimestamp.IsZero() || p.shutdown || p.stale[in.UID] {
 		return p.shutdownInstance(in, alloc)
 	}
+	if acted, err := p.resumeHoldEnd(in, alloc); acted || err != nil {
+		return err
+	}
 	switch in.Status.Phase {
 	case "", v1alpha1.InstancePending:
 		return p.pending(in, alloc)

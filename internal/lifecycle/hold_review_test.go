@@ -133,3 +133,81 @@ func TestHoldNoWorkloadNeverPanicsAnEnd(t *testing.T) {
 		t.Errorf("%d hold records under a spec with no workload, want 0", n)
 	}
 }
+
+// holdEndFault refuses, once when armed, the status write that ends an Instance with RestartLoop: a pass cut short
+// between the hold's record and the end.
+type holdEndFault struct {
+	mu    sync.Mutex
+	armed bool
+}
+
+func (f *holdEndFault) funcs() interceptor.Funcs {
+	return interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		if in, ok := obj.(*v1alpha1.Instance); ok && in.Status.EndReason == v1alpha1.ReasonRestartLoop {
+			f.mu.Lock()
+			hit := f.armed
+			f.armed = false
+			f.mu.Unlock()
+			if hit {
+				return errors.New("injected: the status write that ends " + in.Name + " is refused once")
+			}
+		}
+		return c.SubResource(sub).Update(ctx, obj, opts...)
+	}}
+}
+
+// A RestartLoop pass cut short after the hold's record and before the end: the Instance is still ready when the next
+// pass reads the holds. It must not lift its own hold; the next pass carries out its end, and nothing is made on the
+// held ID. The ladder is TestHoldARestartLoopHolds's, with each restart back to ready before the next crash.
+func TestHoldARestartLoopCutShortKeepsItsHold(t *testing.T) {
+	fault := &holdEndFault{}
+	rg, in, alloc := healthRig(t, func() afake.Engine { return afake.Engine{} }, withInterceptors(fault.funcs()))
+	ag := rg.agentOf(alloc).agent
+	// Each restart is let back to ready before the next crash, so the last rung fails a ready Instance.
+	for k := 0; k < 4; k++ {
+		starts := len(ag.Starts())
+		ag.CrashWorker(healthWorker, 1)
+		healthUntilEvent(rg, in.Name, k, 3*time.Minute, startTick)
+		for len(ag.Starts()) == starts {
+			startStep(rg, "md", startTick)
+		}
+		startUntil(rg, "md", 5*time.Minute, "ready again", func() bool { return rg.instance(in.Name).Status.Phase == v1alpha1.InstanceReady })
+	}
+	fault.mu.Lock()
+	fault.armed = true
+	fault.mu.Unlock()
+	ag.CrashWorker(healthWorker, 1)
+	key := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rigNS, Name: "md"}}
+	var refused bool
+	for end := rg.clock.Now().Add(3 * time.Minute); len(holdRecords(rg)) == 0; {
+		if !rg.clock.Now().Before(end) {
+			t.Fatalf("no hold record by %s", rg.clock.Now().Format(time.TimeOnly))
+		}
+		rg.clock.Advance(startTick)
+		if err := rg.prov.Sync(rg.ctx); err != nil {
+			t.Fatal(err)
+		}
+		rg.syncAgents()
+		if _, err := rg.r.Reconcile(rg.ctx, key); err != nil {
+			refused = true
+		}
+	}
+	if !refused || rg.instance(in.Name).Status.Phase != v1alpha1.InstanceReady {
+		t.Fatalf("refused %v, phase %s: the row needs the end cut short with the Instance still ready", refused, rg.instance(in.Name).Status.Phase)
+	}
+	jobs := rg.submissions()
+	startUntil(rg, "md", 3*time.Minute, "the Instance ended", func() bool { return ended(rg.instance(in.Name)) })
+	if got := rg.instance(in.Name).Status.EndReason; got != v1alpha1.ReasonRestartLoop {
+		t.Fatalf("the Instance ended %q, want RestartLoop", got)
+	}
+	holdNothingNew(t, rg, holdSnapshot(rg), holdWatch)
+	if rg.submissions() != jobs {
+		t.Errorf("%d submissions, want %d: nothing is made on the held ID", rg.submissions(), jobs)
+	}
+	if n := len(rg.rec.Find(eventReady, holdLiftedReason)); n != 0 {
+		t.Errorf("%d %s events: the ending Instance lifted its own hold", n, holdLiftedReason)
+	}
+	if n := holdUnlifted(rg); n != 1 {
+		t.Errorf("%d unlifted records, want 1", n)
+	}
+}

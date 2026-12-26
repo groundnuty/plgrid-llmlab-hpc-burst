@@ -112,7 +112,10 @@ type pass struct {
 	ids       map[v1alpha1.AcceleratorClass]*classID
 	// holds are the crash-loop holds that stand in this pass, each ID and class, the current IDs' and the others'
 	// (hold.go): a second record on a held ID raises no second event.
-	holds     map[holdKey]bool
+	holds map[holdKey]bool
+	// holdEnds are the failed Instances of the unlifted crash-loop hold records, each with its trigger: one not ended
+	// yet had its end cut short, which resumeHoldEnd carries out.
+	holdEnds  map[types.UID]string
 	classList []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation

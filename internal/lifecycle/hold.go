@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -83,11 +84,11 @@ func holdTrigger(in *v1alpha1.Instance, reason string) (trigger, firstStart bool
 	return false, false
 }
 
-// readyOfID reports whether an Instance of the deployment ID other than skip is ready. A stale Instance, of an
-// earlier deployment of the same name, never counts, nor does one being deleted: it is on its way out.
-func (p *pass) readyOfID(id v1alpha1.FullDeploymentID, skip types.UID) bool {
+// readyOfID reports whether an Instance of the deployment ID other than those in skip is ready. A stale Instance, of
+// an earlier deployment of the same name, never counts, nor does one being deleted: it is on its way out.
+func (p *pass) readyOfID(id v1alpha1.FullDeploymentID, skip ...types.UID) bool {
 	for _, o := range p.insts {
-		if o.UID != skip && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
+		if !slices.Contains(skip, o.UID) && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
 			return true
 		}
 	}
@@ -244,9 +245,19 @@ func (p *pass) applyHolds() error {
 		g := groups[k]
 		sort.Slice(g, func(i, j int) bool { return g[i].rec.Name < g[j].rec.Name })
 		cid := p.ids[k.class]
+		// An Instance that wrote one of the group's records is ending, though a pass cut short may have left it ready:
+		// it never lifts its own hold (its end is carried out, resumeHoldEnd).
+		var own []types.UID
+		for _, r := range g {
+			own = append(own, r.data.InstanceUID)
+			if p.holdEnds == nil {
+				p.holdEnds = map[types.UID]string{}
+			}
+			p.holdEnds[r.data.InstanceUID] = r.data.Trigger
+		}
 		cause := ""
 		switch {
-		case p.readyOfID(k.id, ""):
+		case p.readyOfID(k.id, own...):
 			cause = "an Instance of the held ID is ready"
 		case cid != nil && cid.problem == "" && cid.id != "" && cid.id != k.id:
 			cause = "the serving spec changed"
@@ -275,6 +286,18 @@ func (p *pass) applyHolds() error {
 		p.degrade(v1alpha1.ReasonCrashLoopHeld, "provisioning in class %s/%s is held: %s", k.class.GPUModel, k.class.CPUArch, msg)
 	}
 	return nil
+}
+
+// resumeHoldEnd carries out an end that a crash-loop hold's record decided and a pass did not finish: the record is
+// written before the end, so a pass cut short between the two (a crash, a conflict on the status write) leaves an
+// Instance that has not ended under its own unlifted record. Like resumeGateFailure, it ends it with the record's
+// trigger. It reports whether it acted.
+func (p *pass) resumeHoldEnd(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) (bool, error) {
+	trigger, ok := p.holdEnds[in.UID]
+	if !ok || ended(in) {
+		return false, nil
+	}
+	return true, p.fail(in, alloc, trigger, fmt.Sprintf("its %s was decided and its crash-loop hold recorded, and the pass that ended it was cut short", trigger))
 }
 
 func holdMore(n int) string {
