@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -321,6 +322,101 @@ func TestCheckEachCheckFailsOnItsOwn(t *testing.T) {
 }
 
 // Exit 3, UNKNOWN: no check failed, and a check is unknown or a condition decided before any request holds. Never a pass, and never a failure.
+// With no ready Instance, the UNKNOWN reason names why (HBEP-10, Operator checks, "None"): the deployment's Degraded reason and message
+// when it is True, and each of its own Instances with its phase and the conditions in its way, judged by each one's polarity. Nothing
+// is sent, and the exit is 3. A reason that listed every condition whatever its polarity, or none, fails here.
+func TestCheckWithNoReadyInstanceNamesWhy(t *testing.T) {
+	cond := func(typ string, st metav1.ConditionStatus, reason, msg string) metav1.Condition {
+		return metav1.Condition{Type: typ, Status: st, Reason: reason, Message: msg, LastTransitionTime: metav1.Now()}
+	}
+	degraded := func(st metav1.ConditionStatus, reason, msg string) *v1alpha1.ModelDeployment {
+		md := modelchecktest.Deployment()
+		md.Status.Conditions = []metav1.Condition{cond(v1alpha1.ConditionDegraded, st, reason, msg)}
+		return md
+	}
+	const shortMsg = "partition gpu of Provider example-provider: its time limit 1h46m0s, set by leaseLimit, is not longer than the lead 3h40m0s an Instance needs"
+	verifying := func(agentUnreachable metav1.ConditionStatus) *v1alpha1.Instance {
+		in := modelchecktest.Instance("example-deployment-v", "00000000-0000-4000-8000-0000000000e1", v1alpha1.InstanceVerifying)
+		in.Status.Conditions = []metav1.Condition{
+			cond(v1alpha1.ConditionVerified, metav1.ConditionTrue, "Passed", "verified"),
+			cond(v1alpha1.ConditionQualified, metav1.ConditionTrue, "Passed", "qualified"),
+			cond(v1alpha1.ConditionWarmedUp, metav1.ConditionTrue, "Passed", "warmed up"),
+			cond(v1alpha1.ConditionAgentUnreachable, agentUnreachable, "Reporting", "the agent's reports"),
+			cond(v1alpha1.ConditionTunnelConnected, metav1.ConditionUnknown, "ProxyListUnreadable", "frps's proxy list could not be read"),
+		}
+		return in
+	}
+	none := []*v1alpha1.Instance{}
+	cases := []struct {
+		name      string
+		o         modelchecktest.Opts
+		want, not []string
+	}{
+		{"a deployment that never provisions: Degraded PartitionTooShort, no Instance",
+			modelchecktest.Opts{Deployment: degraded(metav1.ConditionTrue, "PartitionTooShort", shortMsg), Instances: none},
+			[]string{"the deployment has no ready Instance (0 of its own, none ready)", "the deployment is degraded: PartitionTooShort: " + shortMsg},
+			[]string{"Instance example-ns/"}},
+		{"an Instance stuck verifying on its tunnel, its agent reporting",
+			modelchecktest.Opts{Instances: []*v1alpha1.Instance{verifying(metav1.ConditionFalse)}},
+			[]string{"the deployment has no ready Instance (1 of its own, none ready)",
+				"Instance example-ns/example-deployment-v is verifying; in its way: TunnelConnected=Unknown ProxyListUnreadable: frps's proxy list could not be read"},
+			[]string{"AgentUnreachable", "Verified=", "Qualified=", "WarmedUp=", "the deployment is degraded"}},
+		{"the same Instance with its agent unreachable",
+			modelchecktest.Opts{Instances: []*v1alpha1.Instance{verifying(metav1.ConditionTrue)}},
+			[]string{"in its way: AgentUnreachable=True Reporting: the agent's reports; TunnelConnected=Unknown ProxyListUnreadable"},
+			[]string{"Verified="}},
+		{"a deployment that is not degraded names no Degraded reason",
+			modelchecktest.Opts{Deployment: degraded(metav1.ConditionFalse, "AsDesired", "no degradation"), Instances: none},
+			[]string{"the deployment has no ready Instance (0 of its own, none ready)"},
+			[]string{"degraded", "AsDesired"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for _, asJSON := range []bool{false, true} {
+				w := newCheckWorld(t, c.o)
+				var code int
+				if asJSON {
+					code = w.run("--json")
+				} else {
+					code = w.run()
+				}
+				if code != exitUnknown {
+					t.Fatalf("json %t: exit %d, want %d\nstdout %s\nstderr %s", asJSON, code, exitUnknown, w.out.String(), w.errs.String())
+				}
+				out := w.out.String()
+				if asJSON {
+					var env struct {
+						Check struct {
+							Verdict string   `json:"verdict"`
+							Reasons []string `json:"reasons"`
+						} `json:"check"`
+					}
+					if err := json.Unmarshal([]byte(out), &env); err != nil {
+						t.Fatalf("the JSON: %v\n%s", err, out)
+					}
+					if env.Check.Verdict != "unknown" {
+						t.Errorf("verdict %q, want unknown", env.Check.Verdict)
+					}
+					out = strings.Join(env.Check.Reasons, "\n")
+				}
+				for _, s := range c.want {
+					if !strings.Contains(out, s) {
+						t.Errorf("json %t: the reasons lack %q:\n%s", asJSON, s, out)
+					}
+				}
+				for _, s := range c.not {
+					if strings.Contains(out, s) {
+						t.Errorf("json %t: the reasons hold %q, which is not in the way:\n%s", asJSON, s, out)
+					}
+				}
+				if n := len(w.rig.Front.Requests()); n != 0 {
+					t.Errorf("json %t: the front took %d request(s), want none", asJSON, n)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckUnknownCases(t *testing.T) {
 	readyAs := func(name string, uid types.UID) *v1alpha1.Instance {
 		return modelchecktest.Instance(name, uid, v1alpha1.InstanceReady)

@@ -41,6 +41,12 @@ func cmdSupervise(ctx context.Context, args []string, _, stderr io.Writer) int {
 
 // printSupervision writes what status found about the supervisor and the processes it keeps.
 func printSupervision(w io.Writer, r *launcher.StatusReport) {
+	// A stack that needs a frps and records none (HBEP-11, #834) says so where the supervised frps's line would be.
+	defer func() {
+		if r.FrpsAbsent != "" {
+			fmt.Fprintf(w, "supervised frps: absent (%s)\n", r.FrpsAbsent)
+		}
+	}()
 	if r.Supervisor == nil {
 		if r.Version != "" {
 			fmt.Fprintln(w, "controllers: none (no controller binary was found when the host started)")

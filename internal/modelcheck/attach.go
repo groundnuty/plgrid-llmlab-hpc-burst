@@ -438,11 +438,13 @@ func (w *attachWorld) Start(ctx context.Context) (Started, error) {
 		return Started{}, undecided("the Instances of the namespace could not be listed: %v", err)
 	}
 	owned, ready, others := 0, []v1alpha1.Instance(nil), []v1alpha1.Instance(nil)
+	var own []v1alpha1.Instance
 	for i := range il.Items {
 		in := &il.Items[i]
 		switch {
 		case attachOwns(in, w.name, string(md.UID)):
 			owned++
+			own = append(own, *in)
 			if in.Status.Phase == v1alpha1.InstanceReady {
 				ready = append(ready, *in)
 			}
@@ -452,7 +454,7 @@ func (w *attachWorld) Start(ctx context.Context) (Started, error) {
 	}
 	switch {
 	case len(ready) == 0:
-		return Started{}, undecided("the deployment has no ready Instance (%d of its own, none ready), so no request was sent", owned)
+		return Started{}, &Undecided{Reasons: whyNoReadyInstance(&md, own)}
 	case len(ready) > 1:
 		return Started{}, undecided("the deployment has %d ready Instances (%s), and the pinned name reaches them all, so the status the run reads and the replies it counts cannot be tied to one: no request was sent", len(ready), instanceNames(ready))
 	}

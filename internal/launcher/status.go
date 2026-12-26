@@ -27,7 +27,10 @@ type ProcHealth struct {
 // StatusReport is the health of the host in a state directory, judged from the recorded
 // processes and the sockets they hold. Every reason that makes it unhealthy is listed.
 type StatusReport struct {
-	Health     string       `json:"health"`
+	Health string `json:"health"`
+	// FrpsAbsent says why no frps runs when the controllers run, a front mode is set and no frps is recorded (HBEP-11,
+	// the launcher's status, #834): Instances then cannot open their dial-home tunnels, and the host is unhealthy. Empty otherwise.
+	FrpsAbsent string       `json:"frps_absent,omitempty"`
 	Reasons    []string     `json:"reasons,omitempty"`
 	StateDir   string       `json:"state_dir"`
 	Version    string       `json:"version,omitempty"`
@@ -215,6 +218,7 @@ func Status(ctx context.Context, o StatusOptions) (*StatusReport, error) {
 	checkSupervision(l, st, sup, rep, now, bad)
 	checkFrpsNamesTheFront(l, st, bad)
 	checkFrpsBulkNamesTheFront(l, st, bad)
+	checkFrpsRecorded(st, rep, bad)
 	if statusStageHook != nil {
 		statusStageHook("listeners")
 	}

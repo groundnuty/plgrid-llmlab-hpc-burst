@@ -25,6 +25,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 )
 
 var (
@@ -462,5 +464,23 @@ func TestControllerSupervision(t *testing.T) {
 	}
 	if got := fileOf(keyFile); got != string(pair.key) {
 		t.Error("the refused key file was modified")
+	}
+}
+
+// A stack that needs a frps and records none prints the frps's line as absent (HBEP-11, #834), with or without a recorded
+// supervisor; a report with no such reason prints no such line.
+func TestPrintSupervisionShowsAnAbsentFrps(t *testing.T) {
+	const line = "supervised frps: absent (no frps was found at up: Instances cannot open their dial-home tunnels)\n"
+	for _, sup := range []*launcher.SupervisorHealth{nil, {PID: 4242, Running: true}} {
+		var b bytes.Buffer
+		printSupervision(&b, &launcher.StatusReport{Version: "v1", Supervisor: sup, FrpsAbsent: "no frps was found at up: Instances cannot open their dial-home tunnels"})
+		if !strings.Contains(b.String(), line) {
+			t.Errorf("supervisor %v: printed %q, want the absent frps's line", sup != nil, b.String())
+		}
+		b.Reset()
+		printSupervision(&b, &launcher.StatusReport{Version: "v1", Supervisor: sup})
+		if strings.Contains(b.String(), "supervised frps: absent") {
+			t.Errorf("supervisor %v: printed %q with no absent frps", sup != nil, b.String())
+		}
 	}
 }

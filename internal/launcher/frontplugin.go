@@ -114,3 +114,18 @@ func postFrontPluginAt(addr, path string) error {
 	}
 	return nil
 }
+
+// frpsAbsentWhy is the reason status gives for a stack that runs no frps when it needs one.
+const frpsAbsentWhy = "no frps was found at up: Instances cannot open their dial-home tunnels"
+
+// checkFrpsRecorded reports a stack that needs a frps and records none (HBEP-11, the launcher's status, #834): the controllers run,
+// a front mode is set and no frps is recorded, exactly the condition under which up refuses to start (HBEP-11, refusing an up that
+// can't work). It covers a stack started before that refusal that still runs. With no front mode, or with a recorded frps, it
+// reports nothing; a recorded frps that dies is a supervised process that does not run, which checkSupervision reports.
+func checkFrpsRecorded(st *State, rep *StatusReport, bad func(string, ...any)) {
+	if st.Controllers == nil || st.Front.Mode == "" || st.Frps != nil {
+		return
+	}
+	rep.FrpsAbsent = frpsAbsentWhy
+	bad("supervised frps: absent (%s)", frpsAbsentWhy)
+}
