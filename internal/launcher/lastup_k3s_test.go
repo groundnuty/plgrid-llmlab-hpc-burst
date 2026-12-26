@@ -118,6 +118,9 @@ func TestAStartThatNeverFinishedKeepsNoOptions(t *testing.T) {
 	}
 
 	earlier := filepath.Join(shortDir(t), "st")
+	if err := os.MkdirAll(earlier, 0o700); err != nil { // an earlier start made it; up would too
+		t.Fatal(err)
+	}
 	l, err := newLayout(earlier)
 	if err != nil {
 		t.Fatal(err)
