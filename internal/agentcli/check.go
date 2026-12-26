@@ -80,7 +80,8 @@ func (rt *cli) cmdCheck(ctx context.Context, args []string, stdout, stderr io.Wr
 		werr = printCheck(stdout, rep)
 	}
 	if werr != nil {
-		return failf(stderr, exitFail, "write the output: %v", werr)
+		// The verdict did not reach the caller, so it is no verdict: UNKNOWN, never 1 (a check failed) and never 0.
+		return failf(stderr, exitUnknown, "write the output: %v", werr)
 	}
 	switch rep.Verdict {
 	case modelcheck.VerdictPass:

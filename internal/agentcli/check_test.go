@@ -173,6 +173,27 @@ func TestCheckPassesAHealthyDeploymentAndPrintsWhatItChecked(t *testing.T) {
 	}
 }
 
+// brokenOutput is a stdout that takes nothing: a closed pipe, a full disk.
+type brokenOutput struct{}
+
+func (brokenOutput) Write([]byte) (int, error) { return 0, errors.New("the output is closed") }
+
+// An output that cannot be written leaves the caller with no verdict, so the command exits 3, UNKNOWN: never 1, which here says a check failed, and never 0,
+// though every check passed.
+func TestCheckAnUnwritableOutputIsUnknown(t *testing.T) {
+	w := newCheckWorld(t, modelchecktest.Opts{})
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"check", modelchecktest.DeploymentName, "--front", w.rig.FrontURL, "--key-file", w.keyFile}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		w.errs.Reset()
+		if code := w.cli.run(context.Background(), args, strings.NewReader(""), brokenOutput{}, &w.errs); code != exitUnknown {
+			t.Errorf("json %t: exit %d, want %d (UNKNOWN)\nstderr %s", asJSON, code, exitUnknown, w.errs.String())
+		}
+	}
+}
+
 func TestCheckJSONIsTheEnvelopeOfItsReport(t *testing.T) {
 	w := newCheckWorld(t, modelchecktest.Opts{})
 	code, r := w.json("--images")
