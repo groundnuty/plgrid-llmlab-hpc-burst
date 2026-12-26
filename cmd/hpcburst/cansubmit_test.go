@@ -1159,12 +1159,16 @@ func TestCanSubmitCommandLine(t *testing.T) {
 // validated credentials, makes its control directory private and removes it when the run is done, and connects to
 // nothing by itself: no cluster is reached until the first listing.
 func TestCanSubmitProductionOpenerBuildsTheBatchAndCleansUp(t *testing.T) {
-	// A short base: sshrun caps the control socket's path at 90 bytes, which a long TMPDIR would exceed.
-	base, err := os.MkdirTemp("/tmp", "cs")
-	if err != nil {
-		t.Fatal(err)
+	// A short base: sshrun caps the control socket's path at 90 bytes, and the opener adds about 55 to the base's.
+	base := shortTmp(t, false)
+	if len(base) > 30 {
+		d, err := os.MkdirTemp("/tmp", "cs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(d) })
+		base = d
 	}
-	t.Cleanup(func() { os.RemoveAll(base) })
 	t.Setenv("XDG_RUNTIME_DIR", base)
 	open, done := sshQueueOpener()
 	v := slurm.Validated{
