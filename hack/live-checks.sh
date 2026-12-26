@@ -29,11 +29,11 @@
 # test's -test.timeout of 30 minutes, then the scope's teardown. An interrupt waits for that teardown.
 #
 # alpha-sano-model-attach (issue #735; the owner's direction of 16 Dec 2026) is a local row of a different kind: the model rows' checks, the same code
-# (internal/alpha, sanomodel.go), run against a deployment that a persistent service stack already serves on Sano, read-only. It has no job of its own and
+# (internal/modelcheck, which internal/alpha's sanomodel_attach.go wraps), run against a deployment that a persistent service stack already serves on Sano, read-only. It has no job of its own and
 # starts nothing: no estimate, no --yes, no cluster call, no agent build, no stack, no run lock, and no job tag, so nothing of it ever reaches the cleanup or
 # a cancel. The service is a live study deployment, and nothing may create, change, restart or delete anything of it: writes are impossible by the
 # ServiceAccount of the kubeconfig (server-side), and the test's world holds a Reader of its API and an HTTP client for its front and can do no more
-# (internal/alpha, TestAttachFilesCannotWrite checks the code, best-effort). It runs alone: naming it with another row is a
+# (internal/modelcheck, TestAttachFilesCannotWrite checks the code, best-effort). It runs alone: naming it with another row is a
 # usage error (exit 2). Its test gets the settings below as HPCBURST_ATTACH_* variables (paths, never the key or the kubeconfig's text), the commit this
 # script ran from (HPCBURST_ATTACH_CHECK_COMMIT, with HPCBURST_ATTACH_CHECK_DIRTY=1 when a tracked file differs from it), and a record directory of its
 # own, which holds posts.md and record.json; the text to post says that it is an attach-mode run, and what it did not read. Its timeout is its own

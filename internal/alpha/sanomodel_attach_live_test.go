@@ -1,18 +1,20 @@
 package alpha
 
-// The live test of the attach-mode row (sanomodel_attach.go): the model checks of the rows, run against a deployment a persistent service stack already
+// The live test of the attach-mode row (sanomodel_attach.go, over internal/modelcheck's attach.go): the model checks of the rows, run against a deployment a persistent service stack already
 // serves, reading its API and sending its requests through its front, and creating, changing or deleting nothing of it. hack/live-checks.sh runs it as the
 // local row SanoModelAttachName (no estimate, no --yes, no cluster, no job, no run lock), with the settings it reads from the private settings file passed as
 // the variables below; a run any other way is a skip, and the script counts a skip as a failure.
 //
-// Nothing in this file orders a step or judges: RunModelAttach and SaveModelAttach do, over the same checks as the rows'. The dry tests of the attach world
-// build it from an AttachConfig and never read the environment, so they are no live test.
+// Nothing in this file orders a step or judges: RunModelAttach and SaveModelAttach do, over the same checks as the rows' (internal/modelcheck's). The dry tests of
+// the attach world build it from an AttachConfig and never read the environment, so they are no live test.
 
 import (
 	"context"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"
 )
 
 // attachGate is the variable that asks for the row, as hack/live-checks.sh's table names it: the row's name, which the test refuses another of.
@@ -58,14 +60,14 @@ func TestAlphaSanoModelAttach(t *testing.T) {
 	default:
 		t.Fatal("HPCBURST_ATTACH_IMAGE_CHECK is neither 1 nor 0")
 	}
-	cfg := AttachConfig{
+	cfg := modelcheck.AttachConfig{
 		Front:      attachEnv(t, "HPCBURST_ATTACH_FRONT"),
 		Key:        strings.TrimSpace(string(attachFile(t, "HPCBURST_ATTACH_KEY_FILE"))),
 		Kubeconfig: attachFile(t, "HPCBURST_ATTACH_KUBECONFIG"),
 		Deployment: attachEnv(t, "HPCBURST_ATTACH_DEPLOYMENT"),
 		Logf:       t.Logf,
 	}
-	ids := ModelAttachIDs{
+	ids := modelcheck.AttachIDs{
 		ServiceCommit: attachEnv(t, "HPCBURST_ATTACH_SERVICE_COMMIT"),
 		CheckCommit:   attachEnv(t, "HPCBURST_ATTACH_CHECK_COMMIT"),
 		CheckDirty:    os.Getenv("HPCBURST_ATTACH_CHECK_DIRTY") == "1",
@@ -74,14 +76,14 @@ func TestAlphaSanoModelAttach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the record directory: %v", err)
 	}
-	w, err := NewModelAttach(cfg)
+	w, err := modelcheck.NewAttach(cfg)
 	if err != nil {
 		t.Fatalf("the attach-mode world could not be made: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), ModelAttachWorstCase)
+	ctx, cancel := context.WithTimeout(context.Background(), modelcheck.AttachWorstCase)
 	defer cancel()
 	row := SanoModelAttachRow(images)
-	o, err := RunModelAttach(ctx, w, ModelSettings{Images: images, Logf: t.Logf}, ids)
+	o, err := RunModelAttach(ctx, w, modelcheck.Settings{Images: images, Logf: t.Logf}, ids)
 	if err != nil {
 		t.Fatalf("%s did not finish: %v", row.Name, err)
 	}

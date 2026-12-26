@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"
 )
 
 // dryModelFacts are the facts of each model row's example, typed by hand: the max-model-len its flags ask for and the engine version it pins. A new model row
@@ -203,6 +204,11 @@ type dryModel struct {
 	maxed int64
 	// responses counts the replies the run kept.
 	responses int
+	// What the row keeps beside the checks' seam (Row).
+	deployment DeploymentSpec
+	drainStart time.Time
+	identity   IdentityObs
+	staging    WarmObs
 }
 
 // ModelServe is a model row over the fake cluster.
@@ -211,7 +217,7 @@ func (d *drySteps) ModelServe(ctx context.Context, p Plan) (ModelServeObs, error
 		return ModelServeObs{}, d.pendPastBound(p)
 	}
 	w := &dryModel{d: d, p: p, maxed: dryModelFacts[p.Row.Name].maxModelLen}
-	o, err := RunModelServe(ctx, w, ModelSettings{Images: p.Row.ImageCheck, Logf: p.Logf})
+	o, err := RunModelServe(ctx, w, modelcheck.Settings{Images: p.Row.ImageCheck, Logf: p.Logf})
 	if err != nil {
 		return ModelServeObs{}, err
 	}
@@ -219,7 +225,7 @@ func (d *drySteps) ModelServe(ctx context.Context, p Plan) (ModelServeObs, error
 	return o, nil
 }
 
-func (w *dryModel) Start(context.Context) (ModelStarted, error) {
+func (w *dryModel) Start(context.Context) (modelcheck.Started, error) {
 	d, p := w.d, w.p
 	tm := p.Row.Clock()
 	uid := "00000000-0000-4000-8000-" + strings.Repeat("0", 11) + "1"
@@ -237,9 +243,10 @@ func (w *dryModel) Start(context.Context) (ModelStarted, error) {
 	if d.fault("wrong-identity") {
 		identity.DisplayLabel = full[1:13]
 	}
-	st := ModelStarted{Model: "dry/model", ReadyAt: ready, DrainStart: started.Add(d.deployment().LeaseLimit - DrainWindow(tm.MaxRequestDuration, tm.DrainMargin, 0)),
-		Deployment: d.deployment(), Identity: identity,
-		Engine:           ModelEngineObs{Name: "vllm", Version: dryModelFacts[p.Row.Name].engineVersion, ImageDigest: dryModelDigest},
+	w.deployment, w.identity = d.deployment(), identity
+	w.drainStart = started.Add(d.deployment().LeaseLimit - DrainWindow(tm.MaxRequestDuration, tm.DrainMargin, 0))
+	st := modelcheck.Started{Model: "dry/model", ReadyAt: ready, Identity: identity.core(),
+		Engine:           modelcheck.EngineObs{Name: "vllm", Version: dryModelFacts[p.Row.Name].engineVersion, ImageDigest: dryModelDigest},
 		AskedMaxModelLen: w.maxed}
 	if d.fault("not-ready") {
 		st.ReadyAt = time.Time{}
@@ -260,13 +267,13 @@ type dryReply struct {
 
 func str(s string) *string { return &s }
 
-func (r dryReply) reply() ModelReply {
+func (r dryReply) reply() modelcheck.Reply {
 	st := r.status
 	if st == 0 {
 		st = 200
 	}
 	if r.raw != "" {
-		return ModelReply{Status: st, Body: r.raw}
+		return modelcheck.Reply{Status: st, Body: r.raw}
 	}
 	msg := map[string]any{"role": "assistant", "content": r.content}
 	if r.reasoning != "" {
@@ -285,7 +292,7 @@ func (r dryReply) reply() ModelReply {
 		body["system_fingerprint"] = *r.fingerprint
 	}
 	b, _ := json.Marshal(body)
-	return ModelReply{Status: st, Body: string(b)}
+	return modelcheck.Reply{Status: st, Body: string(b)}
 }
 
 // dryCall is a tool call as vLLM writes one: arguments are a JSON string.
@@ -340,7 +347,7 @@ func (r dryRequest) imageColour() string {
 	return ""
 }
 
-func (w *dryModel) Chat(_ context.Context, body string) ModelReply {
+func (w *dryModel) Chat(_ context.Context, body string) modelcheck.Reply {
 	d := w.d
 	var req dryRequest
 	if err := json.Unmarshal([]byte(body), &req); err != nil {
@@ -380,14 +387,14 @@ func (w *dryModel) Chat(_ context.Context, body string) ModelReply {
 	case d.fault("text-503"):
 		return dryReply{status: 503, raw: `{"error":{"code":"no_ready_target"}}`}.reply()
 	case d.fault("text-no-answer"):
-		return ModelReply{NoAnswer: true}
+		return modelcheck.Reply{NoAnswer: true}
 	case d.fault("text-not-a-chat-completion"):
 		return dryReply{raw: "<html>an upstream's page</html>"}.reply()
 	}
 	return ok.reply()
 }
 
-func (w *dryModel) toolReply(req dryRequest, cut dryReply, fp *string) ModelReply {
+func (w *dryModel) toolReply(req dryRequest, cut dryReply, fp *string) modelcheck.Reply {
 	d := w.d
 	// The call comes only to a request that offers get_weather with tool_choice "auto"; a body that does not leaves the model to answer in words.
 	offered := len(req.Tools) == 1 && strings.Contains(string(req.Tools[0]), `"name":"get_weather"`) && req.ToolChoice == "auto"
@@ -440,7 +447,7 @@ func (w *dryModel) toolReply(req dryRequest, cut dryReply, fp *string) ModelRepl
 	return r.reply()
 }
 
-func (w *dryModel) imageReply(req dryRequest, colour string, cut dryReply, fp *string) ModelReply {
+func (w *dryModel) imageReply(req dryRequest, colour string, cut dryReply, fp *string) modelcheck.Reply {
 	d := w.d
 	if req.MaxTokens < 8192 {
 		return cut.reply()
@@ -464,7 +471,7 @@ func (w *dryModel) imageReply(req dryRequest, colour string, cut dryReply, fp *s
 	return dryReply{finish: "stop", content: str(say), reasoning: "the pixels are one colour", fingerprint: fp}.reply()
 }
 
-func (w *dryModel) Stream(_ context.Context, body string) Stream {
+func (w *dryModel) Stream(_ context.Context, body string) modelcheck.Stream {
 	d := w.d
 	var req struct {
 		MaxTokens int  `json:"max_tokens"`
@@ -486,7 +493,7 @@ func (w *dryModel) Stream(_ context.Context, body string) Stream {
 	}
 	opened := d.now()
 	d.tick(20 * time.Second)
-	s := Stream{ID: "stream", Opened: opened, Ended: d.now(), Complete: true, Tokens: tokens}
+	s := modelcheck.Stream{ID: "stream", Opened: opened, Ended: d.now(), Complete: true, Tokens: tokens}
 	switch {
 	case d.fault("stream-cut"):
 		s.Complete, s.CutBy, s.Tokens = false, "tunnel", 400
@@ -498,12 +505,12 @@ func (w *dryModel) Stream(_ context.Context, body string) Stream {
 	return s
 }
 
-func (w *dryModel) Record(context.Context) ModelRecordObs {
+func (w *dryModel) Record(context.Context) modelcheck.RecordObs {
 	d := w.d
-	rec := ModelRecordObs{Read: true, Fingerprint: "fp-dry-0001", EngineVersion: dryModelFacts[w.p.Row.Name].engineVersion, MaxModelLen: w.maxed}
+	rec := modelcheck.RecordObs{Read: true, Fingerprint: "fp-dry-0001", EngineVersion: dryModelFacts[w.p.Row.Name].engineVersion, MaxModelLen: w.maxed}
 	switch {
 	case d.fault("record-unread"):
-		return ModelRecordObs{}
+		return modelcheck.RecordObs{}
 	case d.fault("record-no-max-model-len"):
 		rec.MaxModelLen = 0
 	case d.fault("record-max-model-len-low"):
@@ -539,20 +546,25 @@ func (w *dryModel) LoggedKV(context.Context) (int64, bool) {
 	return w.maxed + 4096, true
 }
 
-func (w *dryModel) InstanceThroughput(context.Context) *ModelThroughputObs {
+func (w *dryModel) InstanceThroughput(context.Context) *modelcheck.ThroughputObs {
 	if w.d.fault("throughput-unreported") {
 		return nil
 	}
-	return &ModelThroughputObs{TimePerOutputToken: "21ms", TimeToFirstToken: "310ms", TargetSessions: 8}
+	return &modelcheck.ThroughputObs{TimePerOutputToken: "21ms", TimeToFirstToken: "310ms", TargetSessions: 8}
 }
 
-// Staging is the agent's log of the job, as the dry run of row A writes it (dryAgentLog), whose faults the "warm-" and "rehash-" names are.
-func (w *dryModel) Staging(context.Context) WarmObs { return w.d.warm() }
-
+// End reads the staging the agent logged first, as the dry run of row A writes it (dryAgentLog), whose faults the "warm-" and "rehash-" names are, then ends
+// the job.
 func (w *dryModel) End(context.Context) error {
+	w.staging = w.d.warm()
 	w.d.tick(time.Minute)
 	w.d.end(w.n, w.id)
 	return nil
+}
+
+// Row is what the dry world kept beside the checks' seam.
+func (w *dryModel) Row() ModelRowObs {
+	return ModelRowObs{Deployment: w.deployment, DrainStart: w.drainStart, Identity: w.identity, Staging: w.staging}
 }
 
 func (w *dryModel) Attribution() (int, int) {

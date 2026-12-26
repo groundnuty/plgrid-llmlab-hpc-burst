@@ -1,9 +1,9 @@
-package alpha
+package modelcheck
 
 // The guard of the attach-mode code, light by design (the owner: security is not the main issue). What makes a write to the service impossible is server-side: the
 // ServiceAccount of the kubeconfig can read and cannot write, and the front's key is a client key. This guard is a best-effort check of the CODE on top of that,
-// and closes the cheap holes only: the files of sanomodel_attach*.go (the world) and sanomodel_attach_live_test.go (the test that builds it) are PARSED
-// (go/parser, never grepped) and may not call a write method, hold a client wider than client.Reader, start a process, make a second HTTP client or a
+// and closes the cheap holes only: the files of this package's attach*.go (the world), internal/alpha's sanomodel_attach.go (the row's thin wrapper over it) and
+// sanomodel_attach_live_test.go (the test that builds the world) are PARSED (go/parser, never grepped) and may not call a write method, hold a client wider than client.Reader, start a process, make a second HTTP client or a
 // transport, post anywhere but /v1/chat/completions, or import anything outside their lists. It does not chase every way round: a call into another file of the
 // package, or code that builds what it needs from the standard library's other parts, is not seen.
 //
@@ -25,11 +25,12 @@ import (
 	"testing"
 )
 
-// The kinds of file the guard covers: the world (sanomodel_attach.go, whose shape the guard also holds), any other non-test sanomodel_attach*.go (the common rules
-// alone), and the live test's file.
+// The kinds of file the guard covers: the world (attach.go, whose shape the guard also holds), any other non-test attach*.go of this package (the common rules
+// alone), the row's wrapper in internal/alpha (the common rules, with its own import list), and the live test's file.
 const (
 	guardWorld = iota
 	guardHelper
+	guardWrapper
 	guardLive
 )
 
@@ -46,7 +47,11 @@ var attachAllowedImports = []string{
 }
 
 // attachLiveImports are the packages the live test's file may import: it reads the environment and two files, builds the world, runs it and writes the record.
-var attachLiveImports = []string{"context", "os", "strings", "testing"}
+// attachWrapperImports are the packages the row's wrapper in internal/alpha may import: this package, and context.
+var (
+	attachLiveImports    = []string{"context", "os", "strings", "testing", "github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"}
+	attachWrapperImports = []string{"context", "github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"}
+)
 
 // attachNamedImports are what no attach-mode file may import, named: the launcher, Slurm and the rehearsal stack, os/exec and ssh, syscall, the REST client of
 // client-go (which could send any verb), and the packages that reach round a type.
@@ -76,7 +81,7 @@ var attachWorldFields = []string{
 
 // attachWorldMethods are the methods the world must have: the seam of the sequencer and the one its attach-mode adds. A guard over a file that holds none of
 // them would pass on a file that was emptied.
-var attachWorldMethods = []string{"Start", "Chat", "Stream", "Record", "KVCacheTokens", "InstanceThroughput", "LoggedKV", "Staging", "End", "Attribution", "Attached"}
+var attachWorldMethods = []string{"Start", "Chat", "Stream", "Record", "KVCacheTokens", "InstanceThroughput", "LoggedKV", "End", "Attribution", "Attached", "Deployment"}
 
 func exprString(e ast.Expr) string {
 	switch x := e.(type) {
@@ -133,8 +138,11 @@ func guardAttachSource(name string, src []byte, kind int) []string {
 		return []string{name + ": does not parse: " + err.Error()}
 	}
 	allowed := attachAllowedImports
-	if kind == guardLive {
+	switch kind {
+	case guardLive:
 		allowed = attachLiveImports
+	case guardWrapper:
+		allowed = attachWrapperImports
 	}
 	// The imports: each in the allow-list, none a dot-import, and the named ones named.
 	local := map[string]string{} // the name an import is used under -> its path
@@ -385,28 +393,68 @@ func guardAttachSource(name string, src []byte, kind int) []string {
 	return slices.Compact(out)
 }
 
-// attachFiles are the files the guard covers: every non-test sanomodel_attach*.go of this directory, which must include the world's own file, and the live test's
-// file, which builds the world and reads nothing from the API itself.
-func attachFiles(t *testing.T) (world string, files []string, live string) {
-	t.Helper()
-	m, err := filepath.Glob("sanomodel_attach*.go")
+// The files the guard covers, by their place: this package's attach*.go, the row's wrapper and the live test's file in internal/alpha.
+const (
+	attachGlob    = "attach*.go"
+	attachWorldGo = "attach.go"
+	wrapperGo     = "../alpha/sanomodel_attach.go"
+	liveGo        = "../alpha/sanomodel_attach_live_test.go"
+)
+
+// globNonTest is the files that match pattern and are not tests, and an error for a pattern that matches none: a guard over no file passes on anything, so a
+// glob that finds nothing (a file moved or renamed) fails the guard instead of passing it.
+func globNonTest(pattern string) ([]string, error) {
+	m, err := filepath.Glob(pattern)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
+	var files []string
 	for _, f := range m {
 		if !strings.HasSuffix(f, "_test.go") {
 			files = append(files, f)
 		}
 	}
-	if !slices.Contains(files, "sanomodel_attach.go") {
-		t.Fatalf("the world's file sanomodel_attach.go is not among the files the guard covers: %v", files)
+	if len(files) == 0 {
+		return nil, fmt.Errorf("the glob %s matches no file, so the guard covers nothing", pattern)
 	}
-	return "sanomodel_attach.go", files, "sanomodel_attach_live_test.go"
+	return files, nil
+}
+
+// attachFiles are the files the guard covers: every non-test attach*.go of this package, which must include the world's own file, the row's wrapper and the live
+// test's file, which builds the world and reads nothing from the API itself. Each must exist: a missing file fails.
+func attachFiles(t *testing.T) (world string, files []string, wrapper, live string) {
+	t.Helper()
+	files, err := globNonTest(attachGlob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(files, attachWorldGo) {
+		t.Fatalf("the world's file %s is not among the files the guard covers: %v", attachWorldGo, files)
+	}
+	for _, f := range []string{wrapperGo, liveGo} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("the file %s the guard covers cannot be read: %v", f, err)
+		}
+	}
+	return attachWorldGo, files, wrapperGo, liveGo
+}
+
+// A glob that matches nothing fails, and one that matches only tests fails too: the guard never passes by covering no file.
+func TestTheGuardsGlobFailsWhenItMatchesNoFile(t *testing.T) {
+	if _, err := globNonTest("no-such-file-*.go"); err == nil {
+		t.Errorf("a glob that matches no file is not an error")
+	}
+	if _, err := globNonTest("guard_test.go"); err == nil {
+		t.Errorf("a glob that matches only a test file is not an error")
+	}
+	if files, err := globNonTest(attachGlob); err != nil || !slices.Contains(files, attachWorldGo) {
+		t.Errorf("the guard's own glob: %v, %v", files, err)
+	}
 }
 
 // The attach-mode files, as they are, report nothing; and the world's file is the one the guard knows.
 func TestAttachFilesCannotWrite(t *testing.T) {
-	world, files, live := attachFiles(t)
+	world, files, wrapper, live := attachFiles(t)
 	for _, f := range files {
 		src, err := os.ReadFile(f)
 		if err != nil {
@@ -420,7 +468,14 @@ func TestAttachFilesCannotWrite(t *testing.T) {
 			t.Error(p)
 		}
 	}
-	src, err := os.ReadFile(live)
+	src, err := os.ReadFile(wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range guardAttachSource(wrapper, src, guardWrapper) {
+		t.Error(p)
+	}
+	src, err = os.ReadFile(live)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,7 +551,7 @@ func replaceOnce(t *testing.T, src, old, new string) string {
 // Each mutant of the real source is reported, and the unmutated source is not: the baseline is run first, under the same guard, so a mutant that is reported is
 // reported for what it added.
 func TestTheAttachGuardSeesWhatItIsMeantToSee(t *testing.T) {
-	world, _, live := attachFiles(t)
+	world, _, _, live := attachFiles(t)
 	read := func(f string) string {
 		b, err := os.ReadFile(f)
 		if err != nil {
