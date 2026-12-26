@@ -881,3 +881,60 @@ func TestStatusFrontAbsent(t *testing.T) {
 		}
 	})
 }
+
+// HBEP-11's "No frps recorded" row through Status itself, on a host whose supervisor and controller run: with the controllers,
+// a front mode and no frps recorded, the host is unhealthy (status exits 1: cmdStatus maps every health but healthy and stopped
+// to exitFail) and the reason is the absent frps; with no front mode, or a recorded frps, it stays healthy with no such reason;
+// and a host with no controllers and a front mode stays healthy too. Removing the check from Status, or not making the host
+// unhealthy, fails here.
+func TestStatusOfAStackWithNoFrpsRecorded(t *testing.T) {
+	const reason = "supervised frps: absent (no frps was found at up: Instances cannot open their dial-home tunnels)"
+	direct := Front{Mode: "direct", Addr: "192.0.2.1:29000"}
+	check := func(t *testing.T, rep *StatusReport, wantAbsent bool) {
+		t.Helper()
+		has := slices.Contains(rep.Reasons, reason)
+		if wantAbsent {
+			if rep.Health != Unhealthy || !has || rep.FrpsAbsent == "" {
+				t.Errorf("%s %v (FrpsAbsent %q): want unhealthy with the absent frps", rep.Health, rep.Reasons, rep.FrpsAbsent)
+			}
+			return
+		}
+		if rep.Health != Healthy || has || rep.FrpsAbsent != "" {
+			t.Errorf("%s %v (FrpsAbsent %q): want healthy with no absent frps", rep.Health, rep.Reasons, rep.FrpsAbsent)
+		}
+	}
+	for _, c := range []struct {
+		name       string
+		front      Front
+		frps       *FrpsRunConfig
+		wantAbsent bool
+	}{
+		{"the controllers, a front mode, no frps", direct, nil, true},
+		{"the controllers, host-dialed, no frps", Front{Mode: frontModeHostDialed}, nil, true},
+		{"the controllers, no front mode, no frps", Front{}, nil, false},
+		{"the controllers, a front mode, a recorded frps", direct, &FrpsRunConfig{Binary: "/opt/frp/frps"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, noAPI := range []bool{true, false} {
+				s := newSupervisedFakeHost(t)
+				s.st.Front, s.st.Frps = c.front, c.frps
+				if err := s.l.saveState(s.st); err != nil {
+					t.Fatal(err)
+				}
+				check(t, s.status(noAPI), c.wantAbsent)
+			}
+		})
+	}
+	t.Run("no controllers, a front mode", func(t *testing.T) {
+		h := newFakeHost(t)
+		h.st.Front = direct
+		if err := h.l.saveState(h.st); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := Status(context.Background(), StatusOptions{StateDir: h.l.dir, NoAPI: true, NoGCProbe: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, rep, false)
+	})
+}

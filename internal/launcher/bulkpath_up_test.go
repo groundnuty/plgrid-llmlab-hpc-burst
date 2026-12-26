@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -362,5 +363,43 @@ func TestEachCertificateNamesExactlyItsOwnName(t *testing.T) {
 	}
 	if first.VerifyHostname(bulkName) == nil || bulk.VerifyHostname("dial-home.hpcburst.invalid") == nil {
 		t.Error("a certificate passes the other's name")
+	}
+}
+
+// A stack that needs a frps and records none is reported, and only that one (HBEP-11, the launcher's status, #834): the controllers
+// run, a front mode is set and no frps is recorded, the condition under which up refuses to start. The reason makes the host
+// unhealthy (status's bad, exit 1). With no front mode, a recorded frps, or no controllers, nothing is reported.
+func TestStatusReportsAMissingFrps(t *testing.T) {
+	controllers := &ControllerConfig{Binary: "/opt/hpcburst-controller"}
+	frps := &FrpsRunConfig{Binary: "/opt/frp/frps"}
+	cases := []struct {
+		name string
+		st   State
+		want bool
+	}{
+		{"controllers, direct mode, no frps", State{Controllers: controllers, Front: Front{Mode: "direct", Addr: "192.0.2.1:29000"}}, true},
+		{"controllers, host-dialed mode, no frps", State{Controllers: controllers, Front: Front{Mode: frontModeHostDialed}}, true},
+		{"controllers, no front mode, no frps", State{Controllers: controllers}, false},
+		{"controllers, direct mode, a recorded frps", State{Controllers: controllers, Front: Front{Mode: "direct", Addr: "192.0.2.1:29000"}, Frps: frps}, false},
+		{"no controllers, direct mode, no frps", State{Front: Front{Mode: "direct", Addr: "192.0.2.1:29000"}}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var probs []string
+			rep := &StatusReport{}
+			checkFrpsRecorded(&c.st, rep, func(f string, a ...any) { probs = append(probs, fmt.Sprintf(f, a...)) })
+			if !c.want {
+				if len(probs) != 0 || rep.FrpsAbsent != "" {
+					t.Errorf("reported %v (FrpsAbsent %q), want nothing", probs, rep.FrpsAbsent)
+				}
+				return
+			}
+			if len(probs) != 1 || probs[0] != "supervised frps: absent (no frps was found at up: Instances cannot open their dial-home tunnels)" {
+				t.Errorf("reported %v, want the one absent frps", probs)
+			}
+			if rep.FrpsAbsent != frpsAbsentWhy {
+				t.Errorf("FrpsAbsent %q, want %q", rep.FrpsAbsent, frpsAbsentWhy)
+			}
+		})
 	}
 }
