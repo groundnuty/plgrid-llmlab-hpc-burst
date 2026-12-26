@@ -13,6 +13,7 @@
 //	hpcburst confirm|approve OPERATION --plan ID   confirm a plan as its owner, or approve it as an approver
 //	hpcburst approvals|operation   list what the caller may approve, or show an Operation's plan and report
 //	hpcburst inventory [-n NS | -A] [--owner USER]   one read-only query: every ModelDeployment, Allocation and Instance the caller can read
+//	hpcburst check <md> --front URL --key-file FILE   run the model checks against a served deployment, read-only (exit 0 pass, 1 fail, 3 unknown)
 //	hpcburst version           print the binary's release from its build information
 //
 // "hpcburst version" prints one line, "hpcburst <tag> <commit> <time>[ dirty]" (internal/version
@@ -22,7 +23,7 @@
 // up also starts the controllers' supervisor, a hidden "hpcburst supervise" process that keeps
 // hpcburst-controller running and restarts it when it exits.
 //
-// Exit codes: 0 success, 1 failure (status: unhealthy), 2 usage error, 3 (status only) stopped,
+// Exit codes: 0 success, 1 failure (status: unhealthy; check: a check failed), 2 usage error, 3 (status) stopped or (check) unknown,
 // 4 (up only) the host is up and left running, but an agent build or frpc build that a
 // PlatformProfile partition needs is missing or does not match its pin (or the check could not
 // read the profiles): fix the builds (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds) and
