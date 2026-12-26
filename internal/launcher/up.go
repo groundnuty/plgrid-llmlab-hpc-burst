@@ -359,7 +359,8 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	var preWarnings []string
 	if o.Preflight {
 		pf := preflight{clientListen: o.ClientListen, front: front, external: o.FrontAddrExternal, minFree: int64(o.MinFree),
-			eventLog: eventLog != nil, ports: ports, free: o.preflightFree, localAddrs: o.preflightAddrs, lookup: o.preflightLookup}
+			eventLog: eventLog != nil,
+			ports:    ports, free: o.preflightFree, localAddrs: o.preflightAddrs, lookup: o.preflightLookup}
 		ws, err := pf.check(ctx, l.dir)
 		if err != nil {
 			return nil, fmt.Errorf("refusing to start: %w", err)
@@ -386,6 +387,14 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 		return nil, err
 	}
 	defer bin.Close()
+	// The command's frps check, once the k3s binary is found, before anything starts and before the
+	// store's version or the record is written: with the controllers and a front mode, a missing frps
+	// is a refusal (preflight.go, checkFrps).
+	if o.Preflight {
+		if err := checkFrps(front, ctrlBin != "" && frpsRun == nil); err != nil {
+			return nil, fmt.Errorf("refusing to start: %w", err)
+		}
+	}
 	fresh, err := l.storeExists()
 	if err != nil {
 		return nil, err

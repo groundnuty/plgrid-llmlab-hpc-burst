@@ -12,6 +12,12 @@ package launcher
 //     --front-addr-external says it is a NAT or floating address. Ssh mode is not checked, since
 //     its address may be a gateway the operator routes to this host's sshd (front.go); host-dialed
 //     mode has no front address;
+//   - with the controllers and a front mode, a missing frps is refused, naming the fix (checkFrps):
+//     frpc runs in every mode (cmd/hb-agent/transport.go) and reaches frps through the front's
+//     /~!frp passthrough in every mode (internal/front/dialhome.go), so a stack started without it
+//     serves nothing. Without a front mode no Allocation is submitted, and up keeps its warning. Up
+//     runs this one after it has found the k3s binary, so a binary directory with neither names k3s
+//     first, still before anything starts and before the store's version or the record is written;
 //   - the free space is a warning, not a refusal, since the running stack refuses nothing at a
 //     floor (the event log's start gate keeps only the log back; eventlog.go). A stack with the
 //     event log keeps up's existing gate warning; one without it is warned below the event log's
@@ -55,6 +61,14 @@ func (p preflight) check(ctx context.Context, stateDir string) ([]string, error)
 		return nil, err
 	}
 	return p.checkFree(stateDir)
+}
+
+// checkFrps refuses a start whose controllers run in a front mode with no frps found.
+func checkFrps(front Front, noFrps bool) error {
+	if !noFrps || !front.Set() {
+		return nil
+	}
+	return fmt.Errorf("no frps found (--frps-bin, or frp-%s/frps in --bin-dir), and front mode %s needs it: every mode's Instances serve through frpc to frps", DefaultFrpVersion, front.Mode)
 }
 
 // checkClient refuses a client address inside the stack's port block, or one that can't be bound.

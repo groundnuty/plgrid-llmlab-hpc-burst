@@ -174,3 +174,21 @@ func TestUpPreflightRefusesBeforeAnythingIsWritten(t *testing.T) {
 		t.Fatalf("without Preflight: got %v, want a later error", err)
 	}
 }
+
+// With the controllers and a front mode, a missing frps is refused, naming the fix, in every mode;
+// with no front mode, no Allocation is submitted, so it is not refused (up keeps its warning); with
+// frps found, nothing is refused.
+func TestCheckFrpsRefusesAMissingFrps(t *testing.T) {
+	for _, f := range []Front{{Mode: "host-dialed"}, {Mode: "ssh", Addr: "192.0.2.1:22"}, {Mode: "direct", Addr: "127.0.0.1:8443"}} {
+		err := checkFrps(f, true)
+		if err == nil || !strings.Contains(err.Error(), "--frps-bin, or frp-"+DefaultFrpVersion+"/frps in --bin-dir") {
+			t.Errorf("%s with no frps: got %v, want a refusal naming the fix", f.Mode, err)
+		}
+		if err := checkFrps(f, false); err != nil {
+			t.Errorf("%s with frps: %v", f.Mode, err)
+		}
+	}
+	if err := checkFrps(Front{}, true); err != nil {
+		t.Errorf("no front mode, no frps: %v, want no refusal", err)
+	}
+}
