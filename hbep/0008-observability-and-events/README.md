@@ -171,8 +171,8 @@ The API refuses a new event without `action` or `reason`, with either over 128 c
 | Type | Reasons | Regarding | Emitter |
 |---|---|---|---|
 | `started` | `AgentRegistered` | Instance | lifecycle controller |
-| `ready` | `Ready`; `ShapesFit` | Instance; ModelDeployment | lifecycle controller |
-| `degraded` | `ReplacementLate`, `RestartLoop`, `IdentityUnresolved`, `ReferenceSuspect` | ModelDeployment | lifecycle controller |
+| `ready` | `Ready`; `ShapesFit`, `CrashLoopHoldLifted` | Instance; ModelDeployment | lifecycle controller |
+| `degraded` | `ReplacementLate`, `RestartLoop`, `CrashLoopHeld`, `IdentityUnresolved`, `ReferenceSuspect` | ModelDeployment | lifecycle controller |
 | `degraded` | `VerificationFailed`, `CapacityDropped` | ModelDeployment, else the Instance once the ModelDeployment is gone | lifecycle controller |
 | `degraded` | `CapacityDropped`, `CountsDrift` | ModelDeployment | front |
 | `degraded` | `DrainWindowShort` | PlatformProfile | front |

@@ -200,6 +200,23 @@ A ModelDeployment with a managed source (an entry LLMLab serves) gets none of th
 
   Declare the value as the engine reports it (a model hook can rewrite one, HBEP-7's known limit), or fix the workload. The message says what lifts the stop: "until the serving spec changes" for a contradiction, and for a misfit whose record holds no context limit; "until the serving spec or the workload's resolved shapes change" for any other misfit, for which a `workload` edit that makes the shapes fit is enough.
 
+### `CrashLoopHeld`
+
+- **Means:** an Instance of the deployment ended `RestartLoop`, or ended `QualificationFailed` or `StartTimeout` without ever having been ready (a failed first start; a miss of the throughput gate excepted), while no Instance of its deployment ID was ready. The message names the trigger, the failed Instance, the held ID and the hold record, `crash-loop-hold-<failed Instance UID>`.
+- **The controller** creates no Allocation and no Instance on that ID while the hold stands. It cancels, drains and blocks nothing that exists: a pending Instance goes on, and a ready one serves until its drain. It lifts the hold by itself when an Instance of the held ID becomes ready, when the serving spec changes (a new ID), or, after a failed first start, when the workload changes; each lift fires one `ready` event `CrashLoopHoldLifted` and marks the record lifted ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Health and restarts, The crash-loop hold).
+- **You:** find why the Instance failed, from its end reason and conditions in `hbk describe instance <instance>`, and read the record:
+
+  ```
+  hbk get controllerrevisions -l hpcburst.groundnuty.github.io/record=crash-loop-hold
+  hbk get controllerrevision <record> -o yaml
+  ```
+
+  Fix the spec or the workload: a qualification-only change, such as a larger `outputTokens.typical` or a shorter `contextTokens.longest`, lifts a failed first start's hold. To try the same spec again, name the record in the annotation; a value that names no unlifted record lifts nothing:
+
+  ```
+  hbk annotate modeldeployment <name> hpcburst.groundnuty.github.io/lift-crash-loop-hold=<record> --overwrite
+  ```
+
 ### `IdentityUnresolved`
 
 - **Means:** the deployment ID of an accelerator class cannot be computed. Either the Hub failed permanently (401, 403, 404, a size or blob mismatch, a bad token file), or the identity record `id-<first 12 hex>` already holds another full ID: a collision. The message names the cause.
