@@ -1,7 +1,7 @@
 package alpha
 
-// The model rows' live world (sanomodel.go): the seam of RunModelServe over the stack liveRun started and the real cluster. Nothing here orders the steps or
-// judges: RunModelServe and VerifyModelServe do. Every request goes through the front.
+// The model rows' live world (sanomodel.go): the seam of modelcheck.Run over the stack liveRun started and the real cluster. Nothing here orders the steps or
+// judges: modelcheck.Run and VerifyModelServe do. Every request goes through the front.
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/rehearsal/stack"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
@@ -28,12 +29,17 @@ type liveModel struct {
 	files []agentapi.FileDigest
 	// key is the conversation key the front's ring maps to the Instance.
 	key string
+	// What the row keeps beside the checks' seam (Row).
+	deployment DeploymentSpec
+	drainStart time.Time
+	identity   IdentityObs
+	staging    WarmObs
 }
 
 // ModelServe is a model row: the flow of RunModelServe over the live stack.
 func (r *liveRun) ModelServe(ctx context.Context, p Plan) (ModelServeObs, error) {
 	w := &liveModel{r: r, p: p}
-	o, err := RunModelServe(ctx, w, ModelSettings{Images: p.Row.ImageCheck, Logf: p.Logf})
+	o, err := RunModelServe(ctx, w, modelcheck.Settings{Images: p.Row.ImageCheck, Logf: p.Logf})
 	if err != nil {
 		return ModelServeObs{}, err
 	}
@@ -43,15 +49,16 @@ func (r *liveRun) ModelServe(ctx context.Context, p Plan) (ModelServeObs, error)
 	return o, nil
 }
 
-func (b *liveModel) Start(ctx context.Context) (ModelStarted, error) {
+func (b *liveModel) Start(ctx context.Context) (modelcheck.Started, error) {
 	r := b.r
 	r.start(b.p)
 	in, err := r.firstReady(b.p)
 	if err != nil {
-		return ModelStarted{}, err
+		return modelcheck.Started{}, err
 	}
 	b.in = in
-	st := ModelStarted{Model: r.fc.Model, Deployment: r.observedDeployment()}
+	b.deployment = r.observedDeployment()
+	st := modelcheck.Started{Model: r.fc.Model}
 	if in.Status.ReadyTime != nil {
 		st.ReadyAt = in.Status.ReadyTime.Time
 	}
@@ -59,10 +66,11 @@ func (b *liveModel) Start(ctx context.Context) (ModelStarted, error) {
 	if !ok {
 		r.t.Fatal("the Instance has no lease end")
 	}
-	st.DrainStart = ds
-	st.Identity, b.files = r.identityOf(ctx, in)
+	b.drainStart = ds
+	b.identity, b.files = r.identityOf(ctx, in)
+	st.Identity = b.identity.core()
 	if served := r.w.md.Spec.Source.Served; served != nil {
-		st.Engine = ModelEngineObs{Name: served.Engine.Name, Version: served.Engine.Version, ImageDigest: served.Engine.ImageDigest}
+		st.Engine = modelcheck.EngineObs{Name: served.Engine.Name, Version: served.Engine.Version, ImageDigest: served.Engine.ImageDigest}
 	}
 	// The max-model-len the run's deployment asked the engine for, which a model row leaves as its example has it (Row.KeepMaxModelLen).
 	if n, err := r.maxModelLen(); err != nil {
@@ -75,40 +83,41 @@ func (b *liveModel) Start(ctx context.Context) (ModelStarted, error) {
 }
 
 // Chat sends one non-stream chat. Every reply is kept for the attribution count.
-func (b *liveModel) Chat(_ context.Context, body string) ModelReply {
+func (b *liveModel) Chat(_ context.Context, body string) modelcheck.Reply {
 	rp := b.r.fc.Send("/v1/chat/completions", body, b.key)
 	if rp.Header != nil {
 		b.r.keep(rp.Header)
 	}
 	if rp.Err != nil || rp.Status == 0 {
 		b.r.t.Logf("a request to the front got no answer")
-		return ModelReply{NoAnswer: true}
+		return modelcheck.Reply{NoAnswer: true}
 	}
-	return ModelReply{Status: rp.Status, Body: string(rp.Body)}
+	return modelcheck.Reply{Status: rp.Status, Body: string(rp.Body)}
 }
 
 // Stream sends the throughput stream and observes it as the other rows' streams are: the front's usage record and the end the client read.
-func (b *liveModel) Stream(_ context.Context, body string) Stream {
+func (b *liveModel) Stream(_ context.Context, body string) modelcheck.Stream {
 	first, done := b.r.fc.StartStream(body, b.key)
-	return b.r.finish(stream{first: first, done: done})
+	s := b.r.finish(stream{first: first, done: done})
+	return modelcheck.Stream{ID: s.ID, Opened: s.Opened, Ended: s.Ended, Complete: s.Complete, CutBy: s.CutBy, Error: s.Error, Tokens: s.Tokens}
 }
 
 // Record reads the Instance's latest verification record, by the name its status holds.
-func (b *liveModel) Record(context.Context) ModelRecordObs {
+func (b *liveModel) Record(context.Context) modelcheck.RecordObs {
 	r := b.r
 	x := r.current(b.in)
 	if x.Status.VerificationRecord == "" {
 		r.t.Logf("the Instance names no verification record")
-		return ModelRecordObs{}
+		return modelcheck.RecordObs{}
 	}
 	var rec appsv1.ControllerRevision
 	cctx, cancel := stack.CallCtx(r.t)
 	defer cancel()
 	if err := r.c.Get(cctx, client.ObjectKey{Name: x.Status.VerificationRecord, Namespace: x.Namespace}, &rec); err != nil {
 		r.t.Logf("the verification record could not be read: %v", err)
-		return ModelRecordObs{}
+		return modelcheck.RecordObs{}
 	}
-	return ModelRecordOf(rec.Data.Raw)
+	return modelcheck.RecordOf(rec.Data.Raw)
 }
 
 // KVCacheTokens is the Instance's status.kvCacheTokens, waited for up to modelKVWait: it is set once the agent has reported it with the worker's health.
@@ -128,21 +137,26 @@ func (b *liveModel) KVCacheTokens(context.Context) *int64 {
 
 func (b *liveModel) LoggedKV(ctx context.Context) (int64, bool) { return b.r.loggedKV(ctx, b.in) }
 
-func (b *liveModel) InstanceThroughput(context.Context) *ModelThroughputObs {
+func (b *liveModel) InstanceThroughput(context.Context) *modelcheck.ThroughputObs {
 	t := b.r.current(b.in).Status.Throughput
 	if t == nil {
 		return nil
 	}
-	return &ModelThroughputObs{TimePerOutputToken: string(t.TimePerOutputToken), TimeToFirstToken: string(t.TimeToFirstToken), TargetSessions: t.TargetSessions}
+	return &modelcheck.ThroughputObs{TimePerOutputToken: string(t.TimePerOutputToken), TimeToFirstToken: string(t.TimeToFirstToken), TargetSessions: t.TargetSessions}
 }
 
-// Staging is the agent's own log of the job (liveRun.warmOf), read whole up to agentLogMax bytes, with the checkpoint files the identity record lists.
-func (b *liveModel) Staging(ctx context.Context) WarmObs { return b.r.warmOf(ctx, b.in, b.files) }
-
-// End is the run's end: the deployment goes, and the cluster's record shows its job ended (liveRun.endDeployment).
+// End is the run's end: the staging the agent logged is read first (liveRun.warmOf: the agent's own log of the job, read whole up to agentLogMax bytes, with the
+// checkpoint files the identity record lists), since the release removes the Allocation's directory and the log with it; then the deployment goes, and the
+// cluster's record shows its job ended (liveRun.endDeployment).
 func (b *liveModel) End(ctx context.Context) error {
+	b.staging = b.r.warmOf(ctx, b.in, b.files)
 	b.r.endDeployment(ctx, b.p)
 	return nil
+}
+
+// Row is what the live world kept beside the checks' seam.
+func (b *liveModel) Row() ModelRowObs {
+	return ModelRowObs{Deployment: b.deployment, DrainStart: b.drainStart, Identity: b.identity, Staging: b.staging}
 }
 
 func (b *liveModel) Attribution() (int, int) { return b.r.attribution() }

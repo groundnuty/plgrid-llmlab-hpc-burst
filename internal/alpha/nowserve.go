@@ -31,7 +31,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelcheck"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
@@ -179,9 +179,6 @@ func HBEP3Tag(namespace, name, uid string) string {
 	return "hb-" + n + "-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// fullDeploymentID is HBEP-3's full deployment ID: 64 lowercase hex characters.
-var fullDeploymentID = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
 // IdentityObs is the Instance's deployment ID under its Allocation's tag, as the run read it (HBEP-3; the rehearsal's
 // part 3, checkIdentity): each field a read, never a judgement.
 type IdentityObs struct {
@@ -203,6 +200,18 @@ type IdentityObs struct {
 	RecordKind         string `json:"recordKind"`
 }
 
+// core is the ID legs of the identity, which internal/modelcheck's checks read: what the API holds of the Instance's deployment ID, with no job's name and no tag.
+func (o IdentityObs) core() modelcheck.Identity {
+	return modelcheck.Identity{Read: o.Read, DeploymentID: o.DeploymentID, DisplayLabel: o.DisplayLabel, IdentityRecord: o.IdentityRecord,
+		RecordDisplayLabel: o.RecordDisplayLabel, RecordKind: o.RecordKind}
+}
+
+// identityObsOf is the identity of an attach-mode run as a row's: the ID legs alone, since the cluster's side of the check is not read.
+func identityObsOf(c modelcheck.Identity) IdentityObs {
+	return IdentityObs{Read: c.Read, DeploymentID: c.DeploymentID, DisplayLabel: c.DisplayLabel, IdentityRecord: c.IdentityRecord,
+		RecordDisplayLabel: c.RecordDisplayLabel, RecordKind: c.RecordKind}
+}
+
 // identityChecks: "each Instance carries its deployment ID under its Allocation's tag" (HBEP-3, Test plan; the
 // rehearsal's part 3, item 3): the job runs under the tag HBEP-3 computes, which is also the Allocation's external name
 // and observed tag; the Instance carries a full deployment ID, its display form in its label, and the identity record it
@@ -218,26 +227,7 @@ func identityChecks(o IdentityObs) []string {
 	if o.ExternalName != o.Tag || o.ObservedTag != o.Tag {
 		f = append(f, "the Allocation's external name or observed tag is not the tag HBEP-3 computes")
 	}
-	return append(f, identityIDChecks(o)...)
-}
-
-// identityIDChecks is the part of identityChecks that reads the deployment ID alone: the Instance carries a full deployment ID, its display form in its label,
-// and the identity record it names exists for that ID. It needs nothing of the cluster, only the Instance and the record from the API, so an attach-mode run
-// (sanomodel_attach.go) makes it, and the rows make it as part of identityChecks, with the same words.
-func identityIDChecks(o IdentityObs) []string {
-	var f []string
-	if !fullDeploymentID.MatchString(o.DeploymentID) {
-		f = append(f, "the Instance carries no full deployment ID")
-	} else {
-		display := o.DeploymentID[:12]
-		if o.DisplayLabel != display || o.IdentityRecord != "id-"+display {
-			f = append(f, "the Instance's deployment-ID label or identity record is not its ID's display form")
-		}
-		if o.RecordDisplayLabel != display || o.RecordKind != v1alpha1.RecordIdentity {
-			f = append(f, "the identity record the Instance names is missing or not for its deployment ID")
-		}
-	}
-	return f
+	return append(f, modelcheck.IdentityIDChecks(o.core())...)
 }
 
 // ObsCheck is the result of one of HBEP-8's checks made through internal/rehearsal/obscheck by the live steps (which
