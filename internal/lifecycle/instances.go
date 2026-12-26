@@ -56,6 +56,9 @@ func (p *pass) instance(in *v1alpha1.Instance) error {
 	if !in.DeletionTimestamp.IsZero() || p.shutdown || p.stale[in.UID] {
 		return p.shutdownInstance(in, alloc)
 	}
+	if acted, err := p.resumeHoldEnd(in, alloc); acted || err != nil {
+		return err
+	}
 	switch in.Status.Phase {
 	case "", v1alpha1.InstancePending:
 		return p.pending(in, alloc)
@@ -188,6 +191,10 @@ func (p *pass) fail(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, m
 // (HBEP-8, Allocation events, No job ID, path or name in a note).
 func (p *pass) failNoted(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, note string) error {
 	p.r.Recorder.Event(in, nil, eventFailing, reason, note)
+	// A crash-loop hold's record is written before the end, so a crash between the two never loses it (hold.go).
+	if err := p.recordHold(in, reason); err != nil {
+		return err
+	}
 	return p.end(in, alloc, reason, msg, true)
 }
 

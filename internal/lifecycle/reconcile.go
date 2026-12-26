@@ -111,6 +111,12 @@ type pass struct {
 	plan      servedPlan
 	specErr   string
 	ids       map[v1alpha1.AcceleratorClass]*classID
+	// holds are the crash-loop holds that stand in this pass, each ID and class, the current IDs' and the others'
+	// (hold.go): a second record on a held ID raises no second event.
+	holds map[holdKey]bool
+	// holdEnds are the failed Instances of the unlifted crash-loop hold records, each with its trigger: one not ended
+	// yet had its end cut short, which resumeHoldEnd carries out.
+	holdEnds  map[types.UID]string
 	classList []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation
@@ -425,7 +431,9 @@ func (p *pass) prepareServed() error {
 	p.classList = classes(p.providers)
 	p.ids = map[v1alpha1.AcceleratorClass]*classID{}
 	if p.specErr != "" || len(p.classList) == 0 {
-		return nil
+		// The crash-loop holds are read even so: a hold that stands is known to a later failure, and the lifts that
+		// need no current ID (an Instance of the ID ready, the operator's annotation) still run (hold.go).
+		return p.applyHolds()
 	}
 	ids, err := p.r.currentIDs(p.ctx, p.md, p.classList)
 	if err != nil {
@@ -453,7 +461,8 @@ func (p *pass) prepareServed() error {
 			p.degrade(v1alpha1.ReasonVerificationFailed, "provisioning in class %s/%s is stopped until %s: %s", c.class.GPUModel, c.class.CPUArch, lifts, blocked)
 		}
 	}
-	return nil
+	// The crash-loop holds are read once the classes' current IDs are known (hold.go).
+	return p.applyHolds()
 }
 
 // pvOf returns the view of an object's Provider, by its provider label; nil

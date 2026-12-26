@@ -113,7 +113,7 @@ func (p *pass) targetOf(pv *providerView, o placeOpts, record bool) *placeTarget
 		return nil
 	}
 	cid := p.ids[pv.class]
-	if cid == nil || cid.id == "" || cid.blocked != "" {
+	if cid == nil || cid.id == "" || cid.blocked != "" || cid.held != "" {
 		return nil
 	}
 	if paused, until := p.loopPaused(pv.class, pv.settings); paused {

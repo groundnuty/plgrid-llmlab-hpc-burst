@@ -124,7 +124,7 @@ func (p *pass) noProvider() {
 	}
 	for _, d := range p.degraded {
 		switch d.reason {
-		case v1alpha1.ReasonProviderUnavailable, v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonRestartLoop, v1alpha1.ReasonIdentityUnresolved,
+		case v1alpha1.ReasonProviderUnavailable, v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonCrashLoopHeld, v1alpha1.ReasonRestartLoop, v1alpha1.ReasonIdentityUnresolved,
 			v1alpha1.ReasonPartitionTooShort, v1alpha1.ReasonSubmitLimitReached:
 			return // already explained
 		}

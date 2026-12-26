@@ -112,7 +112,7 @@ var (
 		case !ok:
 			return fmt.Errorf("want key=value")
 		case k == v1alpha1.LabelRecord:
-			return oneOf(v1alpha1.RecordAccounting, v1alpha1.RecordVerification, v1alpha1.RecordIdentity)(val)
+			return oneOf(v1alpha1.RecordAccounting, v1alpha1.RecordVerification, v1alpha1.RecordIdentity, v1alpha1.RecordCrashLoopHold)(val)
 		case k == v1alpha1.LabelProvider:
 			return nil
 		}
@@ -195,8 +195,10 @@ var kubectlVerbs = map[string]kubectlVerb{
 			if err := kindAnd(2, 2)(pos, crds, f); err != nil {
 				return err
 			}
-			if k, _, _ := strings.Cut(pos[2], "="); k != v1alpha1.AnnotationAbandonAttempt {
-				return fmt.Errorf("%s is not the annotation an operator sets (HBEP-11, The Allocation's record)", k)
+			// The operator sets two annotations: an Allocation's abandon (HBEP-11, The Allocation's record) and a
+			// ModelDeployment's crash-loop hold lift (HBEP-7, Health and restarts, The crash-loop hold).
+			if k, _, _ := strings.Cut(pos[2], "="); k != v1alpha1.AnnotationAbandonAttempt && k != v1alpha1.AnnotationLiftCrashLoopHold {
+				return fmt.Errorf("%s is not an annotation an operator sets", k)
 			}
 			return nil
 		},

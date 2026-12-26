@@ -117,10 +117,18 @@ func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 	if err != nil {
 		return overlapCheck{beside: true}, nil
 	}
+	// A primary whose own class is held by a crash-loop hold is not in no-overlap mode: what keeps its replacement
+	// from being made is the hold, not a limit, and a no-overlap gap would reserve the Provider's slot for a successor
+	// that cannot come while the hold stands (hold.go).
+	if cid := p.ids[pv.class]; cid != nil && cid.held != "" {
+		return overlapCheck{beside: true}, nil
+	}
 	// The existing replacement, if any, already holds its own slot: every member of its hedge.
 	var skip []string
+	withRepl := map[string]bool{}
 	for _, repl := range p.replacementMembers(in) {
 		skip = append(skip, in.Namespace+"/"+repl.Spec.AllocationRef.Name)
+		withRepl[repl.Labels[v1alpha1.LabelProvider]] = true
 	}
 	// The primary's own reserved slot is held for this very replacement, which takes it (slots_reserved.go).
 	takers := []string{in.Namespace + "/" + in.Spec.AllocationRef.Name}
@@ -148,7 +156,9 @@ func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 		if q == pv || !q.usable() || q.tooShort != "" {
 			continue
 		}
-		if cid := p.ids[q.class]; cid == nil || cid.id == "" || cid.blocked != "" {
+		// A class held by a crash-loop hold takes nothing new, as one verification stopped (targetOf), so it gives no
+		// room; a replacement made there before the hold began is left to finish, so a Provider that holds one does.
+		if cid := p.ids[q.class]; cid == nil || cid.id == "" || cid.blocked != "" || (cid.held != "" && !withRepl[q.name]) {
 			continue
 		}
 		qparams, err := partitionSizingFor(q, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit)

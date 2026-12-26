@@ -21,7 +21,7 @@ import (
 // review).
 var degradedOrder = []string{
 	v1alpha1.ReasonSpecUnsupported, v1alpha1.ReasonPartitionTooShort, v1alpha1.ReasonFrontNotConfigured,
-	v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonIdentityUnresolved, v1alpha1.ReasonRestartLoop,
+	v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonCrashLoopHeld, v1alpha1.ReasonIdentityUnresolved, v1alpha1.ReasonRestartLoop,
 	v1alpha1.ReasonSubmissionRejected, v1alpha1.ReasonNoOverlapSlot, v1alpha1.ReasonSubmitLimitReached,
 	v1alpha1.ReasonProviderUnavailable, v1alpha1.ReasonReplacementLate, v1alpha1.ReasonCapacityDropped,
 }
