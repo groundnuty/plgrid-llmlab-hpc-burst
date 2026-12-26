@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -92,9 +93,31 @@ func (p *pass) readyOfID(id v1alpha1.FullDeploymentID, skip types.UID) bool {
 	return false
 }
 
+// holdKey names one hold: a deployment ID in a class.
+type holdKey struct {
+	class v1alpha1.AcceleratorClass
+	id    v1alpha1.FullDeploymentID
+}
+
+// holdClassOf returns the class of a failed Instance: its Provider's, or, when that Provider is no longer allowed,
+// the class whose current deployment ID is the Instance's. ok is false when neither is known: a hold record would
+// then name no class, and could neither hold nor be lifted by a spec change, so none is written.
+func (p *pass) holdClassOf(in *v1alpha1.Instance) (v1alpha1.AcceleratorClass, bool) {
+	if pv := p.pvOf(in.Labels); pv != nil && pv.hasClass {
+		return pv.class, true
+	}
+	for c, cid := range p.ids {
+		if cid != nil && cid.id == in.Spec.DeploymentID {
+			return c, true
+		}
+	}
+	return v1alpha1.AcceleratorClass{}, false
+}
+
 // recordHold writes the crash-loop hold record of an Instance that is about to end with reason, when the reason
-// triggers a hold and no other Instance of its ID is ready, and raises the degraded event once, when the record is
-// created. A record of that name that already exists is the same record: a retried pass writes nothing new.
+// triggers a hold and no other Instance of its ID is ready. It raises the degraded event when the record makes a
+// new hold: a second record on an ID already held (a primary and its extra both failing) adds none. A record of
+// that name that already exists is the same record: a retried pass writes nothing new.
 func (p *pass) recordHold(in *v1alpha1.Instance, reason string) error {
 	if p.md == nil || in.Spec.DeploymentID == "" {
 		return nil
@@ -103,11 +126,12 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason string) error {
 	if !trigger || p.readyOfID(in.Spec.DeploymentID, in.UID) {
 		return nil
 	}
-	d := holdData{Trigger: reason, Instance: in.Name, InstanceUID: in.UID, EndTime: metav1.NewTime(p.now),
-		DeploymentID: in.Spec.DeploymentID, FirstStart: first}
-	if pv := p.pvOf(in.Labels); pv != nil && pv.hasClass {
-		d.Class = pv.class
+	class, ok := p.holdClassOf(in)
+	if !ok {
+		return nil
 	}
+	d := holdData{Trigger: reason, Instance: in.Name, InstanceUID: in.UID, EndTime: metav1.NewTime(p.now),
+		Class: class, DeploymentID: in.Spec.DeploymentID, FirstStart: first}
 	if first {
 		sh := holdShapesOf(resolveShapes(p.md))
 		d.Shapes = &sh
@@ -127,18 +151,31 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason string) error {
 		}
 		created = false
 	}
-	msg := fmt.Sprintf("Instance %s ended %s %s with no Instance of deployment ID %s ready (record %s)",
-		in.Name, reason, holdWhy(first), in.Spec.DeploymentID.Display(), rec.Name)
-	if created {
-		p.r.Recorder.Event(p.md, nil, eventDegraded, v1alpha1.ReasonCrashLoopHeld, msg+": provisioning on that ID is held")
+	k := holdKey{class, in.Spec.DeploymentID}
+	g := []heldRecord{{rec: *rec, data: d}}
+	if created && !p.holds[k] {
+		p.r.Recorder.Event(p.md, nil, eventDegraded, v1alpha1.ReasonCrashLoopHeld, holdMessage(g)+": provisioning on that ID is held")
 	}
+	if p.holds == nil {
+		p.holds = map[holdKey]bool{}
+	}
+	p.holds[k] = true
 	// The pass that ends the Instance creates nothing on the ID either: the holds were read at its start, before
 	// this record existed, and placement runs later in the same pass.
-	if cid := p.ids[d.Class]; cid != nil && cid.id == in.Spec.DeploymentID && cid.held == "" {
-		cid.held = msg
-		p.degrade(v1alpha1.ReasonCrashLoopHeld, "provisioning in class %s/%s is held: %s", d.Class.GPUModel, d.Class.CPUArch, msg)
+	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && cid.held == "" {
+		cid.held = holdMessage(g)
+		p.degrade(v1alpha1.ReasonCrashLoopHeld, "provisioning in class %s/%s is held: %s", class.GPUModel, class.CPUArch, cid.held)
 	}
 	return nil
+}
+
+// holdMessage is the condition's and the hold event's text for one hold's unlifted records: the trigger, the failed
+// Instance and its end, the held ID, the record, and what lifts the hold (HBEP-7, The crash-loop hold, What it shows).
+func holdMessage(g []heldRecord) string {
+	first := g[0].data
+	return fmt.Sprintf("Instance %s ended %s %s at %s with no Instance of deployment ID %s ready (record %s%s); it lifts when an Instance of the ID becomes ready, the serving spec %s, or the annotation %s names a record",
+		first.Instance, first.Trigger, holdWhy(first.FirstStart), first.EndTime.UTC().Format(time.RFC3339), first.DeploymentID.Display(),
+		g[0].rec.Name, holdMore(len(g)), holdLiftsBy(g), v1alpha1.AnnotationLiftCrashLoopHold)
 }
 
 func holdWhy(first bool) string {
@@ -167,12 +204,8 @@ func (p *pass) applyHolds() error {
 	}); err != nil {
 		return fmt.Errorf("list crash-loop hold records: %w", err)
 	}
-	type key struct {
-		class v1alpha1.AcceleratorClass
-		id    v1alpha1.FullDeploymentID
-	}
-	groups := map[key][]heldRecord{}
-	var keys []key
+	groups := map[holdKey][]heldRecord{}
+	var keys []holdKey
 	for _, rec := range list.Items {
 		if rec.Annotations[v1alpha1.AnnotationModelDeployment] != p.md.Name || rec.Annotations[v1alpha1.AnnotationCrashLoopHoldLifted] != "" {
 			continue
@@ -181,7 +214,7 @@ func (p *pass) applyHolds() error {
 		if json.Unmarshal(rec.Data.Raw, &d) != nil || d.DeploymentID == "" {
 			continue
 		}
-		k := key{d.Class, d.DeploymentID}
+		k := holdKey{d.Class, d.DeploymentID}
 		if _, ok := groups[k]; !ok {
 			keys = append(keys, k)
 		}
@@ -213,13 +246,14 @@ func (p *pass) applyHolds() error {
 				fmt.Sprintf("the crash-loop hold on deployment ID %s in class %s/%s lifted: %s", k.id.Display(), k.class.GPUModel, k.class.CPUArch, cause))
 			continue
 		}
+		if p.holds == nil {
+			p.holds = map[holdKey]bool{}
+		}
+		p.holds[k] = true
 		if cid == nil || cid.id != k.id {
 			continue // a held ID that is not the class's current one blocks nothing in this pass
 		}
-		first := g[0].data
-		msg := fmt.Sprintf("Instance %s ended %s %s with no Instance of deployment ID %s ready (record %s%s); it lifts when an Instance of the ID becomes ready, the serving spec %s, or %s names a record",
-			first.Instance, first.Trigger, holdWhy(first.FirstStart), k.id.Display(), g[0].rec.Name, holdMore(len(g)),
-			holdLiftsBy(g), v1alpha1.AnnotationLiftCrashLoopHold)
+		msg := holdMessage(g)
 		cid.held = msg
 		p.degrade(v1alpha1.ReasonCrashLoopHeld, "provisioning in class %s/%s is held: %s", k.class.GPUModel, k.class.CPUArch, msg)
 	}

@@ -110,6 +110,9 @@ type pass struct {
 	plan      servedPlan
 	specErr   string
 	ids       map[v1alpha1.AcceleratorClass]*classID
+	// holds are the crash-loop holds that stand in this pass, each ID and class, the current IDs' and the others'
+	// (hold.go): a second record on a held ID raises no second event.
+	holds     map[holdKey]bool
 	classList []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation
