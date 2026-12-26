@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -18,9 +19,11 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/agentcli"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/sshrun"
@@ -31,7 +34,8 @@ import (
 const canSubmitUsage = `usage: hpcburst can-submit [--state-dir DIR | --kubeconfig FILE] [--json]
 
 Says whether anything of this host's stack can still submit a job, or still holds one. It reads the API with
-the host's kubeconfig (<state-dir>/kubeconfig), or the one --kubeconfig names, in every namespace: the
+the host's kubeconfig (<state-dir>/kubeconfig), or the one --kubeconfig names (give one flag, never an empty
+one), in every namespace: the
 ModelDeployments, Instances, Allocations and Operations, and the Providers with their PlatformProfiles. For each
 cluster Provider it reads the queue listing of the calling user's jobs through the Provider's own credentials
 file (read as the controller reads it), so it runs on the control-plane host; a managed Provider has no queue. It
@@ -68,10 +72,13 @@ const (
 // canSubmitQueueTimeout bounds one Provider's whole queue read: the connection and the listing.
 const canSubmitQueueTimeout = 2 * time.Minute
 
-// queueLister is what the command needs of a Provider's batch connection: the queue listing of the calling
-// user's jobs. *slurm.Batch implements it.
+// queueLister is what the command needs of a Provider's batch connection: the queue listing of the calling user's
+// jobs, each with the scheduler's own state. *slurm.Batch implements it. It is QueueStates and not Queue: Queue gives
+// each job a phase and fails the whole listing for one job it can give none (an empty state, or a base state such as
+// SPECIAL_EXIT, RESIZING or STAGE_OUT), so a foreign job under the same login could turn a live job of the stack from
+// UNSAFE into UNKNOWN.
 type queueLister interface {
-	Queue(ctx context.Context) ([]provider.Job, error)
+	QueueStates(ctx context.Context) ([]slurm.QueueState, error)
 }
 
 // queueOpener makes the queue reader of one cluster Provider from its validated profile and credentials, which
@@ -140,14 +147,26 @@ func cmdCanSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if code, done := parse(fs, args); done {
 		return code
 	}
-	if sd != "" && kubeconfig != "" {
+	// A flag that was given and is empty ("$VAR" with VAR unset) is a usage error, and so is giving both: which of
+	// them was given is read from the flag set (Visit), not from the values, since an empty value looks like none and
+	// would silently make the command read the default API, a different one from the person's intent.
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	switch {
+	case given["state-dir"] && given["kubeconfig"]:
 		fmt.Fprintln(stderr, "hpcburst can-submit: --state-dir and --kubeconfig name two APIs; give one")
+		return exitUsage
+	case given["state-dir"] && sd == "":
+		fmt.Fprintln(stderr, "hpcburst can-submit: --state-dir is empty; give a directory, or leave the flag out for the default one")
+		return exitUsage
+	case given["kubeconfig"] && kubeconfig == "":
+		fmt.Fprintln(stderr, "hpcburst can-submit: --kubeconfig is empty; give a file, or leave the flag out to read <state-dir>/kubeconfig")
 		return exitUsage
 	}
 	in := canSubmitInput{Now: time.Now()}
 	// A kubeconfig or a state directory that cannot be used is the API not read: UNKNOWN, never a plain failure,
 	// whose exit code (1) here means UNSAFE.
-	if kubeconfig == "" {
+	if !given["kubeconfig"] {
 		if dir, err := stateDir(sd); err != nil {
 			in.ClientErr = err
 		} else {
@@ -155,12 +174,33 @@ func cmdCanSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 	}
 	if in.ClientErr == nil {
-		in.Client, in.ClientErr = accountingClient(kubeconfig)
+		in.Client, in.ClientErr = canSubmitClient(kubeconfig)
 	}
 	open, done := sshQueueOpener()
 	defer done()
 	in.Open = open
 	return runCanSubmit(ctx, in, asJSON, stdout)
+}
+
+// canSubmitClient is a client of the API the kubeconfig names, with the framework's types. The file is loaded by
+// agentcli's one loader: by itself (an empty file is an error and never the in-cluster configuration or another
+// kubeconfig), and a fault in it is a fixed message that names the file and never quotes it, since client-go's own
+// text can hold the file's credentials and this error reaches the report.
+func canSubmitClient(kubeconfig string) (client.Client, error) {
+	cfg, err := agentcli.RESTConfigFromKubeconfig(kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Timeout = 30 * time.Second
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, fmt.Errorf("connect to the API server: %w", err)
+	}
+	return c, nil
 }
 
 // runCanSubmit reads, classifies, prints the report and returns the exit code of its verdict.
@@ -308,17 +348,18 @@ var finalJobStates = map[string]bool{
 	"PREEMPTED": true, "OUT_OF_MEMORY": true, "BOOT_FAIL": true, "DEADLINE": true,
 }
 
-// jobIsLive says whether a job of the queue listing is live: held, pending, running, suspended, requeued,
-// configuring and completing jobs all are. A job with no state is live, since a state that cannot be read is not
-// a final one.
-func jobIsLive(j provider.Job) bool {
-	if j.Completing || provider.StateHasFlag(j.State, provider.FlagCompleting) {
+// jobIsLive says whether a job of the queue listing is live, from the scheduler's own state: it is unless its base
+// state is a final one and it has no COMPLETING flag. Held, pending, running, suspended, requeued, configuring and
+// completing jobs all are, and so is a job with no state or a base state this code does not know, since a state that
+// cannot be read is not a final one.
+func jobIsLive(state []string) bool {
+	if provider.StateHasFlag(state, provider.FlagCompleting) {
 		return true
 	}
-	if len(j.State) == 0 {
+	if len(state) == 0 {
 		return true
 	}
-	return !finalJobStates[strings.ToUpper(j.State[0])]
+	return !finalJobStates[strings.ToUpper(state[0])]
 }
 
 // tagShape is what v1alpha1.JobTag can make: hb-, 1 to 40 characters of an Allocation name (lowercase letters,
@@ -340,15 +381,19 @@ func allocationIsLive(a *v1alpha1.Allocation) bool {
 	return true
 }
 
-// operationIsOpen says whether an Operation is confirmed and not finished (HBEP-10): the owner confirmed a
-// plan, and the phase is not a final one: Done, PartlyFailed, Stale or Refused.
+// operationIsOpen says whether an Operation is confirmed and not finished (HBEP-10): the owner confirmed a plan, and
+// the phase is not Done, Stale or Refused, and the Operation is not a PartlyFailed one with status.finishedAt set. A
+// PartlyFailed Operation whose failures are still retried has no finishedAt, and still holds the one-at-a-time slot
+// and its Allocations; it is finished only once every failure is final (the lifecycle controller's isExecuting).
 func operationIsOpen(o *v1alpha1.Operation) bool {
 	if o.Spec.Confirm == nil {
 		return false
 	}
 	switch o.Status.Phase {
-	case v1alpha1.OperationPhaseDone, v1alpha1.OperationPhasePartlyFailed, v1alpha1.OperationPhaseStale, v1alpha1.OperationPhaseRefused:
+	case v1alpha1.OperationPhaseDone, v1alpha1.OperationPhaseStale, v1alpha1.OperationPhaseRefused:
 		return false
+	case v1alpha1.OperationPhasePartlyFailed:
+		return o.Status.FinishedAt == nil
 	}
 	return true
 }
@@ -514,7 +559,7 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 		}
 		cp.Queue, cp.Listed = queueRead, len(jobs)
 		for _, j := range jobs {
-			cj := canSubmitJob{ID: j.ID, Name: j.Name, State: append([]string{}, j.State...), Live: jobIsLive(j)}
+			cj := canSubmitJob{ID: j.ID, Name: j.Name, State: append([]string{}, j.State...), Live: jobIsLive(j.State)}
 			if a, ok := tags[j.Name]; ok {
 				cj.Allocation = a
 				cp.Jobs = append(cp.Jobs, cj)
@@ -563,7 +608,7 @@ func sortJobs(js []canSubmitJob) {
 
 // readQueue reads one cluster Provider's queue: its profile and credentials as the controller reads them, then
 // the listing through the opener's connection, closed on return.
-func readQueue(ctx context.Context, c client.Reader, open queueOpener, name string) ([]provider.Job, error) {
+func readQueue(ctx context.Context, c client.Reader, open queueOpener, name string) ([]slurm.QueueState, error) {
 	ctx, cancel := context.WithTimeout(ctx, canSubmitQueueTimeout)
 	defer cancel()
 	v, err := (&slurm.ProfileReader{Reader: c}).Read(ctx, name)
@@ -578,7 +623,7 @@ func readQueue(ctx context.Context, c client.Reader, open queueOpener, name stri
 		return nil, err
 	}
 	defer closer.Close()
-	jobs, err := q.Queue(ctx)
+	jobs, err := q.QueueStates(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("the queue listing: %w", err)
 	}

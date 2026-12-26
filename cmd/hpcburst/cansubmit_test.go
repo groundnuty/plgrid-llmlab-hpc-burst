@@ -446,21 +446,30 @@ func csBase(t *testing.T, how jobHow) (*csWorld, string) {
 	w.submit(csMain, "other-session", jobPending)
 	// A tag-shaped job of another stack that has ended: ignored, as only a live one makes UNKNOWN.
 	w.submit(csMain, v1alpha1.JobTag(csNs1, "elsewhere", "uid-elsewhere"), jobEnded)
-	// Operations: finished ones, an unconfirmed one, and one confirmed and executing, which is information.
-	op := func(name string, confirm bool, phase v1alpha1.OperationPhase) *v1alpha1.Operation {
-		o := &v1alpha1.Operation{ObjectMeta: metav1.ObjectMeta{Namespace: csNs1, Name: name},
-			Spec:   v1alpha1.OperationSpec{Action: v1alpha1.OperationActionScale, ModelDeploymentRef: v1alpha1.ObjectReference{Name: "md-held"}, Owner: "example-owner"},
-			Status: v1alpha1.OperationStatus{Phase: phase}}
-		if confirm {
-			o.Spec.Confirm = &v1alpha1.OperationConfirm{PlanID: "plan-1"}
-		}
-		return o
-	}
-	w.add(op("op-done", true, v1alpha1.OperationPhaseDone), op("op-stale", true, v1alpha1.OperationPhaseStale),
-		op("op-refused", true, v1alpha1.OperationPhaseRefused), op("op-partly-failed", true, v1alpha1.OperationPhasePartlyFailed),
-		op("op-planned", false, v1alpha1.OperationPhasePlanned),
-		op("op-executing", true, v1alpha1.OperationPhaseExecuting))
+	// Operations: finished ones (a PartlyFailed one is finished only with status.finishedAt set), an unconfirmed one,
+	// and two confirmed and not finished, an Executing one and a PartlyFailed one still retried: information only.
+	w.add(csOperation("op-done", true, v1alpha1.OperationPhaseDone, false), csOperation("op-stale", true, v1alpha1.OperationPhaseStale, false),
+		csOperation("op-refused", true, v1alpha1.OperationPhaseRefused, false),
+		csOperation("op-partly-failed-final", true, v1alpha1.OperationPhasePartlyFailed, true),
+		csOperation("op-planned", false, v1alpha1.OperationPhasePlanned, false),
+		csOperation("op-executing", true, v1alpha1.OperationPhaseExecuting, false),
+		csOperation("op-partly-failed-retried", true, v1alpha1.OperationPhasePartlyFailed, false))
 	return w, tagJ
+}
+
+// csOperation is an Operation of ns-one on md-held, confirmed or not, with status.finishedAt set or not.
+func csOperation(name string, confirm bool, phase v1alpha1.OperationPhase, finished bool) *v1alpha1.Operation {
+	o := &v1alpha1.Operation{ObjectMeta: metav1.ObjectMeta{Namespace: csNs1, Name: name},
+		Spec:   v1alpha1.OperationSpec{Action: v1alpha1.OperationActionScale, ModelDeploymentRef: v1alpha1.ObjectReference{Name: "md-held"}, Owner: "example-owner"},
+		Status: v1alpha1.OperationStatus{Phase: phase}}
+	if confirm {
+		o.Spec.Confirm = &v1alpha1.OperationConfirm{PlanID: "plan-1"}
+	}
+	if finished {
+		t := metav1.NewTime(csNow.Add(-time.Minute))
+		o.Status.FinishedAt = &t
+	}
+	return o
 }
 
 // The base is SAFE, and it is proven to read: exactly one queue listing, the stack's ended job listed and not
@@ -506,9 +515,43 @@ func TestCanSubmitBaseIsSafe(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("deployments not reported: %v", want)
 	}
-	// Only the confirmed Operation that is not finished is listed, and it changes nothing.
-	if len(r.rep.Operations) != 1 || r.rep.Operations[0].Name != "op-executing" || r.rep.Operations[0].Phase != "Executing" {
-		t.Errorf("operations %+v, want only op-executing", r.rep.Operations)
+	// Only the confirmed Operations that are not finished are listed, and they change nothing: the Executing one, and
+	// the PartlyFailed one whose failures are still retried (no finishedAt), which holds the slot as an Executing one
+	// does. The PartlyFailed one with finishedAt set is finished and not listed.
+	var ops []string
+	for _, o := range r.rep.Operations {
+		ops = append(ops, o.Name+" "+o.Phase)
+	}
+	if !reflect.DeepEqual(ops, []string{"op-executing Executing", "op-partly-failed-retried PartlyFailed"}) {
+		t.Errorf("operations %q, want op-executing and op-partly-failed-retried only", ops)
+	}
+}
+
+// An Operation is open when confirmed and not finished, the lifecycle controller's own reading (isExecuting for
+// Executing and PartlyFailed): Done, Stale and Refused are finished; PartlyFailed is finished only with finishedAt set.
+func TestCanSubmitOperationIsOpen(t *testing.T) {
+	for _, c := range []struct {
+		phase    v1alpha1.OperationPhase
+		confirm  bool
+		finished bool
+		want     bool
+	}{
+		{"", true, false, true}, // no phase yet: not finished
+		{v1alpha1.OperationPhasePlanning, true, false, true},
+		{v1alpha1.OperationPhasePlanned, true, false, true},
+		{v1alpha1.OperationPhaseAwaitingApproval, true, false, true},
+		{v1alpha1.OperationPhaseExecuting, true, false, true},
+		{v1alpha1.OperationPhasePartlyFailed, true, false, true},
+		{v1alpha1.OperationPhasePartlyFailed, true, true, false},
+		{v1alpha1.OperationPhaseDone, true, false, false},
+		{v1alpha1.OperationPhaseStale, true, false, false},
+		{v1alpha1.OperationPhaseRefused, true, false, false},
+		{v1alpha1.OperationPhaseExecuting, false, false, false}, // not confirmed
+		{v1alpha1.OperationPhasePartlyFailed, false, false, false},
+	} {
+		if got := operationIsOpen(csOperation("op", c.confirm, c.phase, c.finished)); got != c.want {
+			t.Errorf("phase %q, confirmed %t, finishedAt set %t: open %t, want %t", c.phase, c.confirm, c.finished, got, c.want)
+		}
 	}
 }
 
@@ -668,7 +711,8 @@ func TestCanSubmitCountsARequeuedJobByItsStateNotItsPhase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobs, err := q.Queue(context.Background())
+	// The provider's own view of the listing, which the command does not use: Queue, with a phase for each job.
+	jobs, err := q.(*slurm.Batch).Queue(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1196,5 +1240,153 @@ func TestCanSubmitProductionOpenerBuildsTheBatchAndCleansUp(t *testing.T) {
 	done()
 	if left, _ := filepath.Glob(filepath.Join(base, "hpcburst-cs-*")); len(left) != 0 {
 		t.Errorf("the control directory was left behind: %v", left)
+	}
+}
+
+// States the scheduler can list that the plugin has no phase for (or none at all): SlurmPhase refuses them, so Queue
+// fails the whole listing on any one job in them. can-submit reads the states themselves, so one job of another name
+// under the same login cannot hide the stack's jobs, and a job in such a state is read as live (a state that cannot be
+// read is not a final one).
+var csUnknownStates = [][]string{{"SPECIAL_EXIT"}, {"RESIZING"}, {"STAGE_OUT"}, {}}
+
+func csStateText(st []string) string { return strings.Join(st, ",") }
+
+func TestCanSubmitAJobInAnUnknownStateDoesNotHideTheListing(t *testing.T) {
+	for _, st := range csUnknownStates {
+		name := "state " + csStateText(st)
+		if len(st) == 0 {
+			name = "no state"
+		}
+		t.Run("a foreign job in "+name+" beside a live job of the stack is UNSAFE, not UNKNOWN", func(t *testing.T) {
+			flip(t, jobRunning, func(w *csWorld, _ string) {
+				w.submit(csMain, "somebody-elses", jobRunning)
+				w.rewrite(csMain, "somebody-elses", st...)
+			}, "of Allocation "+csNs1+"/alloc-job is live on Provider "+csMain+" (state RUNNING)")
+		})
+		t.Run("a job of the stack in "+name+" is live", func(t *testing.T) {
+			flip(t, jobRunning, func(w *csWorld, tagJ string) { w.rewrite(csMain, tagJ, st...) },
+				"of Allocation "+csNs1+"/alloc-job is live on Provider "+csMain+" (state "+csStateText(st)+")")
+		})
+		t.Run("a tag-shaped stranger in "+name+" is UNKNOWN", func(t *testing.T) {
+			w, _ := csBase(t, jobEnded)
+			stranger := v1alpha1.JobTag(csNs2, "not-ours", "uid-not-ours")
+			w.submit(csMain, stranger, jobRunning)
+			w.rewrite(csMain, stranger, st...)
+			r := w.run()
+			r.wantExit(t, 3, verdictUnknown)
+			if p := r.provider(csMain); p.Queue != queueRead || len(p.Unmatched) != 1 || p.Unmatched[0].Name != stranger {
+				t.Errorf("Provider %+v, want its queue read and the stranger unmatched", p)
+			}
+		})
+		t.Run("a foreign job in "+name+" alone leaves the base SAFE", func(t *testing.T) {
+			w, _ := csBase(t, jobEnded)
+			w.submit(csMain, "somebody-elses", jobRunning)
+			w.rewrite(csMain, "somebody-elses", st...)
+			r := w.run()
+			r.wantExit(t, 0, verdictSafe)
+			// The queue was read, with the foreign job among the ignored: three names of the base and this one.
+			if p := r.provider(csMain); p.Queue != queueRead || p.Listed != 4 || p.Ignored != 3 {
+				t.Errorf("Provider %+v, want its queue read, 4 jobs listed and 3 ignored", p)
+			}
+		})
+	}
+}
+
+// A kubeconfig whose parse error would quote a bearer token never shows the token, in the text or in the JSON, on stdout
+// or stderr, whether it is named by --kubeconfig or is the state directory's; the API is then not read, so UNKNOWN (3)
+// with a message that names the file and the kind of fault (agentcli's, which the commands that act as the caller use).
+func TestCanSubmitNeverPrintsACredentialOfAKubeconfig(t *testing.T) {
+	const tokOne, tokTwo = "tok-should-never-print-one", "tok-should-never-print-two"
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Two users of one name: client-go's own error prints the list of users, tokens included.
+	dup := write("dup", "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: \"http://127.0.0.1:1\"}}]\n"+
+		"users:\n- {name: u, user: {token: "+tokOne+"}}\n- {name: u, user: {token: "+tokTwo+"}}\n"+
+		"contexts: [{name: x, context: {cluster: c, user: u}}]\ncurrent-context: x\n")
+	garbled := write("garbled", "users: [{name: u, user: {token: "+tokOne+"}"+"\n\t not yaml: [")
+	dangling := write("dangling", "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: \"http://127.0.0.1:1\"}}]\n"+
+		"users: [{name: other, user: {token: "+tokTwo+"}}]\ncontexts: [{name: x, context: {cluster: c, user: other}}]\ncurrent-context: nope\n")
+	for name, path := range map[string]string{"two users of one name": dup, "unparsable": garbled, "a current context that does not exist": dangling} {
+		for _, asJSON := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, json %t", name, asJSON), func(t *testing.T) {
+				// Named by --kubeconfig, and as the kubeconfig of a state directory.
+				state := t.TempDir()
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(state, "kubeconfig"), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				for _, args := range [][]string{{"--kubeconfig", path}, {"--state-dir", state}} {
+					if asJSON {
+						args = append(args, "--json")
+					}
+					code, out, errs := runInProcess(t, append([]string{"can-submit"}, args...)...)
+					if code != exitUnknown {
+						t.Errorf("%v: exit %d, want %d (the API was not read)", args, code, exitUnknown)
+					}
+					for _, tok := range []string{tokOne, tokTwo} {
+						if strings.Contains(out+errs, tok) {
+							t.Errorf("%v: a bearer token was printed:\nstdout %q\nstderr %q", args, out, errs)
+						}
+					}
+					if !strings.Contains(out, "the API was not read") || !strings.Contains(out, "kubeconfig") {
+						t.Errorf("%v: stdout %q, want the API not read, naming the kubeconfig", args, out)
+					}
+					if asJSON && !strings.Contains(out, `"verdict": "unknown"`) {
+						t.Errorf("%v: stdout %q, want the unknown verdict", args, out)
+					}
+				}
+			})
+		}
+	}
+	// The message for two users of one name is the fixed one.
+	code, out, _ := runInProcess(t, "can-submit", "--kubeconfig", dup)
+	if code != exitUnknown || !strings.Contains(out, "is not a valid kubeconfig") {
+		t.Errorf("two users of one name: exit %d, stdout %q, want agentcli's fixed message", code, out)
+	}
+}
+
+// A flag that is given and empty is a usage error, whatever the way it is given; so is giving both. An empty
+// kubeconfig file is not the default API or the in-cluster one: the API is not read (3), and the message says the file
+// holds no configuration.
+func TestCanSubmitRefusesAnEmptyFlagAndAnEmptyKubeconfig(t *testing.T) {
+	// The default state directory is an empty one of the test's, so a command that fell back to it would find no
+	// kubeconfig and exit 3, not 2; and the in-cluster variables are set, so a fallback to them would show.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+	for _, args := range [][]string{
+		{"--kubeconfig", ""}, {"--kubeconfig="}, {"--state-dir", ""}, {"--state-dir="},
+		{"--state-dir", "", "--kubeconfig", ""}, {"--state-dir", "x", "--kubeconfig", "y"}, {"--json", "--kubeconfig", ""},
+	} {
+		code, out, errs := runInProcess(t, append([]string{"can-submit"}, args...)...)
+		if code != exitUsage || out != "" || errs == "" {
+			t.Errorf("%q: exit %d, stdout %q, stderr %q; want a usage error (2) before any read", args, code, out, errs)
+		}
+	}
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "kubeconfig"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--kubeconfig", empty}, {"--state-dir", state}} {
+		code, out, errs := runInProcess(t, append([]string{"can-submit"}, args...)...)
+		if code != exitUnknown || !strings.Contains(out, "holds no configuration") || strings.Contains(out+errs, "in-cluster") {
+			t.Errorf("%v: exit %d, stdout %q, stderr %q; want UNKNOWN (3), the file holding no configuration, and no in-cluster try", args, code, out, errs)
+		}
 	}
 }
