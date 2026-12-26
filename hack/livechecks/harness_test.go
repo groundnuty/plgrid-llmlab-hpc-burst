@@ -220,6 +220,9 @@ func (w *world) writeSettings(mutate func(m map[string]string)) {
 	m["LIVE_ATTACH_DEPLOYMENT"], m["LIVE_ATTACH_IMAGE_CHECK"], m["LIVE_ATTACH_SERVICE_COMMIT"] = "seedns/seeddep", "1", attachServiceCommit
 	write(w.t, attachKey, "SEEDKEY\n", 0o600)
 	write(w.t, attachKube, "token: SEEDTOKEN\n", 0o600)
+	// The optional Hub token of a gated checkpoint, for the recompute of the deployment ID.
+	m["LIVE_ATTACH_HUB_TOKEN_FILE"] = filepath.Join(w.dir, "attach.hubtoken")
+	write(w.t, m["LIVE_ATTACH_HUB_TOKEN_FILE"], "SEEDHUBTOKEN\n", 0o600)
 	for _, p := range []string{llmlab, m["LIVE_CONF_CREDENTIALS_HELIOS"], m["LIVE_CONF_CREDENTIALS_ATHENA"], m["LIVE_CONF_CREDENTIALS_SANO"]} {
 		write(w.t, p, "key SEEDKEY\n", 0o600)
 	}

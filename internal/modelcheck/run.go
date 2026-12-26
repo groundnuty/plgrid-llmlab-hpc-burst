@@ -16,6 +16,11 @@ type Started struct {
 	Identity         Identity
 	Engine           EngineObs
 	AskedMaxModelLen int64
+	// ToolNotApplicable says the deployment's flags do not turn on auto tool choice: no tool request is sent, and the tool check is notApplicable. A live row's
+	// world leaves it false, whatever it is: the rows' examples all turn it on, and their verdicts do not change.
+	ToolNotApplicable bool
+	// NoMaxModelLenFlag says the deployment has no max-model-len flag at all.
+	NoMaxModelLenFlag bool
 }
 
 // World is the seam of the sequencer: what a run asks of the stack and the cluster. Every request goes through the front.
@@ -65,11 +70,14 @@ func Run(ctx context.Context, w World, s Settings) (Obs, error) {
 	if err != nil {
 		return Obs{}, err
 	}
-	o := Obs{ReadyAt: st.ReadyAt, Identity: st.Identity, Engine: st.Engine, AskedMaxModelLen: st.AskedMaxModelLen}
+	o := Obs{ReadyAt: st.ReadyAt, Identity: st.Identity, Engine: st.Engine, AskedMaxModelLen: st.AskedMaxModelLen, ToolNotApplicable: st.ToolNotApplicable,
+		NoMaxModelLenFlag: st.NoMaxModelLenFlag}
 	s.logf("the Instance is ready; sending the text request")
 	o.Text = w.Chat(ctx, TextBody(st.Model))
-	s.logf("sending the tool-call request")
-	o.Tool = w.Chat(ctx, ToolBody(st.Model))
+	if !st.ToolNotApplicable {
+		s.logf("sending the tool-call request")
+		o.Tool = w.Chat(ctx, ToolBody(st.Model))
+	}
 	if s.Images {
 		for _, c := range Colours {
 			s.logf("sending the %s image", c.Word)

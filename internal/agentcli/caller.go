@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -38,6 +39,9 @@ const requestTimeout = 30 * time.Second
 // errNoKubeconfig is the usage error of a command with no credential to act with.
 var errNoKubeconfig = errors.New("no kubeconfig: give --kubeconfig <file> or set KUBECONFIG; hpcburst acts as the caller and never falls back to another kubeconfig")
 
+// errKubeconfigProgram is the refusal, by hpcburst check, of a kubeconfig that runs a program for its credentials.
+var errKubeconfigProgram = errors.New("the kubeconfig runs a program for its credentials (an exec plugin or an auth provider), which hpcburst check refuses: it starts no process")
+
 // errController is the refusal of a controller's credential.
 var errController = errors.New("a controller's credential is outside the capacity guard; use your own identity")
 
@@ -45,6 +49,12 @@ var errController = errors.New("a controller's credential is outside the capacit
 type usageError struct{ error }
 
 func (u usageError) Unwrap() error { return u.error }
+
+// apiReadError marks a failure to learn who the caller is: the SelfSubjectReview did not answer, or answered with no user. It is an API read that failed. Every command
+// reports it as it always did (open: exit 1); hpcburst check, whose exit 1 means a check failed, reports it as UNKNOWN (exit 3).
+type apiReadError struct{ error }
+
+func (a apiReadError) Unwrap() error { return a.error }
 
 // caller is who runs a command: the client that acts as them, and the user name and groups the API server
 // reports for them. Every write of the commands goes through c.
@@ -63,6 +73,18 @@ type caller struct {
 // who the caller is. A controller's ServiceAccount is refused there, not by path; any identity outside
 // the agents' group is allowed with a note on stderr, since the person acts with the admin kubeconfig.
 func loadCaller(ctx context.Context, flagPath string, env Env, stderr io.Writer) (*caller, error) {
+	return loadCallerWith(ctx, flagPath, env, stderr, callerOptions{})
+}
+
+// callerOptions are what one command asks of loadCaller beyond the rules every command has.
+type callerOptions struct {
+	// noProgram refuses, before any request, a kubeconfig whose credentials come from a program (a users[].user.exec plugin or an auth provider): hpcburst check starts
+	// no process, and client-go would run the plugin on the SelfSubjectReview. The other commands may use one.
+	noProgram bool
+}
+
+// loadCallerWith is loadCaller with options.
+func loadCallerWith(ctx context.Context, flagPath string, env Env, stderr io.Writer, opt callerOptions) (*caller, error) {
 	path := flagPath
 	if path == "" {
 		path = env.Kubeconfig
@@ -77,14 +99,17 @@ func loadCaller(ctx context.Context, flagPath string, env Env, stderr io.Writer)
 	if err != nil {
 		return nil, err
 	}
+	if opt.noProgram && (rc.ExecProvider != nil || rc.AuthProvider != nil) {
+		return nil, usageError{errKubeconfigProgram}
+	}
 	rc.Timeout, rc.UserAgent = requestTimeout, "hpcburst"
 	wrapTransport(rc, env.WrapTransport)
 	user, groups, err := whoAmI(ctx, rc)
 	if err != nil {
-		return nil, err
+		return nil, apiReadError{err}
 	}
 	if user == "" {
-		return nil, errors.New("the API server reported no user name for this kubeconfig (SelfSubjectReview)")
+		return nil, apiReadError{errors.New("the API server reported no user name for this kubeconfig (SelfSubjectReview)")}
 	}
 	if isController(user, groups) {
 		return nil, errController
@@ -191,6 +216,10 @@ func isController(user string, groups []string) bool {
 func scheme() (*runtime.Scheme, error) {
 	s := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(s); err != nil {
+		return nil, err
+	}
+	// apps/v1: the identity and verification records are ControllerRevisions (HBEP-11, Ownership, records and deletion), which hpcburst check reads.
+	if err := appsv1.AddToScheme(s); err != nil {
 		return nil, err
 	}
 	return s, nil

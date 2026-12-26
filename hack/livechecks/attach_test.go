@@ -90,7 +90,7 @@ func TestTheAttachRowIsALocalRowThatTouchesNoCluster(t *testing.T) {
 		read[k] = v
 	}
 	for name, key := range map[string]string{"HPCBURST_ATTACH_FRONT": "LIVE_ATTACH_FRONT", "HPCBURST_ATTACH_KEY_FILE": "LIVE_ATTACH_KEY_FILE", "HPCBURST_ATTACH_KUBECONFIG": "LIVE_ATTACH_KUBECONFIG",
-		"HPCBURST_ATTACH_DEPLOYMENT": "LIVE_ATTACH_DEPLOYMENT", "HPCBURST_ATTACH_IMAGE_CHECK": "LIVE_ATTACH_IMAGE_CHECK", "HPCBURST_ATTACH_SERVICE_COMMIT": "LIVE_ATTACH_SERVICE_COMMIT"} {
+		"HPCBURST_ATTACH_DEPLOYMENT": "LIVE_ATTACH_DEPLOYMENT", "HPCBURST_ATTACH_IMAGE_CHECK": "LIVE_ATTACH_IMAGE_CHECK", "HPCBURST_ATTACH_SERVICE_COMMIT": "LIVE_ATTACH_SERVICE_COMMIT", "HPCBURST_ATTACH_HUB_TOKEN_FILE": "LIVE_ATTACH_HUB_TOKEN_FILE"} {
 		if got := env[name]; got == "" || got != read[key] {
 			t.Errorf("%s is %q, want the setting %s (%q)", name, got, key, read[key])
 		}
@@ -401,6 +401,13 @@ func TestTheAttachRowsSettingsAreCheckedAllAtOnceByKey(t *testing.T) {
 			_ = os.Symlink(filepath.Join(w.dir, "attach.key"), p)
 		}, []string{"LIVE_ATTACH_KUBECONFIG does not name a regular file"}},
 		{"a key file with a relative path", func(_ *world, m map[string]string) { m["LIVE_ATTACH_KEY_FILE"] = "attach.key" }, []string{"LIVE_ATTACH_KEY_FILE must be an absolute path"}},
+		// The Hub token file is optional, and a private file when it is given.
+		{"a Hub token file others can read", func(w *world, _ map[string]string) { _ = os.Chmod(filepath.Join(w.dir, "attach.hubtoken"), 0o644) },
+			[]string{"LIVE_ATTACH_HUB_TOKEN_FILE names a file that is not mode 600 and owned by you"}},
+		{"a Hub token file that is not there", func(w *world, _ map[string]string) { _ = os.Remove(filepath.Join(w.dir, "attach.hubtoken")) },
+			[]string{"LIVE_ATTACH_HUB_TOKEN_FILE does not name a regular file"}},
+		{"a Hub token file with a relative path", func(_ *world, m map[string]string) { m["LIVE_ATTACH_HUB_TOKEN_FILE"] = "attach.hubtoken" },
+			[]string{"LIVE_ATTACH_HUB_TOKEN_FILE must be an absolute path"}},
 		{"a front with a path", func(_ *world, m map[string]string) { m["LIVE_ATTACH_FRONT"] = "https://seedfront.seed.example:8443/v1" },
 			[]string{"LIVE_ATTACH_FRONT is not an http or https URL of a host and a port alone"}},
 		{"a front that is ftp", func(_ *world, m map[string]string) { m["LIVE_ATTACH_FRONT"] = "ftp://seedfront.seed.example:21" },

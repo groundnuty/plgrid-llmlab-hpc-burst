@@ -79,6 +79,9 @@ type Stream struct {
 	CutBy    string    `json:"cutBy,omitempty"`
 	Error    string    `json:"error,omitempty"`
 	Tokens   int       `json:"tokens,omitempty"`
+	// NoAnswer says the request got no HTTP response at all, or was answered 401 or 403 (the key refused): the stream is not judged, and the check is unknown.
+	// Only the attach-mode world sets it; a live row's world has the front's own record of its stream.
+	NoAnswer bool `json:"noAnswer,omitempty"`
 }
 
 // TokensPerSecond is the rate the stream delivered tokens at; zero for a stream with no length.
@@ -100,6 +103,9 @@ type Identity struct {
 	IdentityRecord     string `json:"identityRecord"`
 	RecordDisplayLabel string `json:"recordDisplayLabel"`
 	RecordKind         string `json:"recordKind"`
+	// Unread says the identity record could not be read for a reason that says nothing of the record (an API error that is no "not found"): the legs that
+	// need it are unknown, not failed. A record that is not there is read as one that is missing, which fails.
+	Unread bool `json:"unread,omitempty"`
 }
 
 // Obs is what a run saw, which Checks judge: the Instance became ready, its deployment ID, the engine the deployment pins and the max-model-len it asked the
@@ -129,6 +135,12 @@ type Obs struct {
 	// Responses counts the responses the run kept; Attributed those that carried HBEP-5's attribution headers.
 	Responses  int `json:"responses"`
 	Attributed int `json:"attributed"`
+	// ToolNotApplicable says the deployment's flags do not turn on auto tool choice (enable-auto-tool-choice with a tool-call-parser): the tool request is not
+	// sent and the tool check is notApplicable. A live row's deployment always has them, and its world never sets it.
+	ToolNotApplicable bool `json:"toolNotApplicable,omitempty"`
+	// NoMaxModelLenFlag says the deployment has no max-model-len flag at all (a flag that is not a positive number is another matter: AskedMaxModelLen 0
+	// with this false fails the KV check, as it always did): the KV check then holds status.kvCacheTokens to the verification record's maxModelLen.
+	NoMaxModelLenFlag bool `json:"noMaxModelLenFlag,omitempty"`
 	// Attach is set on an attach-mode run alone (RunAttach): what it attached to. The rows that start their own job leave it nil.
 	Attach *AttachObs `json:"attach,omitempty"`
 }
@@ -144,15 +156,123 @@ type AttachObs struct {
 	ServiceCommit string `json:"serviceCommit"`
 	CheckCommit   string `json:"checkCommit"`
 	CheckDirty    bool   `json:"checkDirty,omitempty"`
-	// ReplyIDs are the Hpcburst-Deployment-Id headers of the replies the run kept, in order, "" for a reply with none: the deployment ID each reply names.
+	// ReplyIDs are the Hpcburst-Deployment-Id headers of the replies the run judged, in order, "" for a reply with none: the deployment ID each reply names.
 	ReplyIDs []string `json:"replyIDs,omitempty"`
+	// Unjudged counts the replies that are not judged: a request with no HTTP response at all, or one answered 401 or 403. The checks that need them are
+	// unknown, never failed.
+	Unjudged int `json:"unjudged,omitempty"`
+	// Instance is the Instance attached to, <namespace>/<name>, with its UID and its Provider: what every reply must name.
+	Instance     string `json:"instance,omitempty"`
+	InstanceUID  string `json:"instanceUID,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	DeploymentID string `json:"deploymentID,omitempty"`
+	// IDRecomputed says the deployment ID was recomputed from the deployment's current serving spec and equals the Instance's.
+	IDRecomputed bool `json:"idRecomputed,omitempty"`
+	// UnreadKV, UnreadRecord and UnreadThroughput say that the observation's OWN read failed, for a reason that says nothing of the object (not "not found"): the
+	// Instance's status as the KV read saw it, the verification record, and the Instance's status as the throughput read saw it. Each is that observation's alone, so a
+	// later read that fails cannot hide what an earlier one showed. The KV check is unknown on an unread KV status or record, never on an unread throughput.
+	UnreadKV         bool `json:"unreadKV,omitempty"`
+	UnreadRecord     bool `json:"unreadRecord,omitempty"`
+	UnreadThroughput bool `json:"unreadThroughput,omitempty"`
 }
 
-// Check is one check of the flow: its name in the text to post, its failures, and the values it measured. NotRead, when set, says what part of the check was not
-// read, which is posted as "not read (attach mode)" beside the rest and is no failure (an attach-mode run alone has it, for the identity check).
+// Result is a check's result, the same five words in a post, in the command's text and in its JSON (HBEP-10, Operator checks).
+type Result string
+
+const (
+	// ResultOK: the check was made and holds.
+	ResultOK Result = "ok"
+	// ResultFail: the check was judged on a real reply, or on what the API holds, and does not hold.
+	ResultFail Result = "fail"
+	// ResultUnknown: no failure was found, and the check cannot be judged: a request with no HTTP response at all, or answered 401 or 403, or an API read that
+	// failed. Never a pass.
+	ResultUnknown Result = "unknown"
+	// ResultNotApplicable: the deployment is not one the check is for (no tool flags, no --images).
+	ResultNotApplicable Result = "notApplicable"
+	// ResultNotRead: what the check would read is not readable in this mode; it is never a pass.
+	ResultNotRead Result = "notRead"
+)
+
+// Finding is one thing a check found: a failure judged on a real reply or on what the API holds, or, with Unknown set, the reason the check cannot be judged.
+// The words are the check's own: a live row, which made the deployment itself, counts an unknown as the failure it always was, with the same words.
+type Finding struct {
+	Text    string
+	Unknown bool
+}
+
+// Check is one check of the flow: its name in the text to post, its result, what it found in the order it found it, and the values it measured. NotRead, when
+// set, says what part of the check was not read, which is posted as "not read (attach mode)" beside the rest and is no failure (an attach-mode run alone has it,
+// for the identity check).
 type Check struct {
 	Name     string
-	Failures []string
+	Result   Result
+	Findings []Finding
 	Facts    string
 	NotRead  string
+}
+
+// Failures are the findings that are failures.
+func (c Check) Failures() []string {
+	var out []string
+	for _, f := range c.Findings {
+		if !f.Unknown {
+			out = append(out, f.Text)
+		}
+	}
+	return out
+}
+
+// Unknowns are the reasons the check cannot be judged.
+func (c Check) Unknowns() []string {
+	var out []string
+	for _, f := range c.Findings {
+		if f.Unknown {
+			out = append(out, f.Text)
+		}
+	}
+	return out
+}
+
+// Problems are every finding, failures and reasons of unknown alike, in the order they were found: what a live row counts as failed, since it made the
+// deployment itself and an answer it did not get is a failure there (its verdicts do not change).
+func (c Check) Problems() []string {
+	var out []string
+	for _, f := range c.Findings {
+		out = append(out, f.Text)
+	}
+	return out
+}
+
+// resultOf is the result of a check that was made, from what it found: a failure wins over every unknown.
+func resultOf(fs []Finding) Result {
+	r := ResultOK
+	for _, f := range fs {
+		if !f.Unknown {
+			return ResultFail
+		}
+		r = ResultUnknown
+	}
+	return r
+}
+
+// NewCheck is a check that was made, from its findings and measured values.
+func NewCheck(name string, fs []Finding, facts string) Check {
+	return Check{Name: name, Result: resultOf(fs), Findings: fs, Facts: facts}
+}
+
+// NewFailureCheck is a check made from a list of failures alone, as a live row's identity check is.
+func NewFailureCheck(name string, failures []string, facts string) Check {
+	var fs []Finding
+	for _, f := range failures {
+		fs = append(fs, Finding{Text: f})
+	}
+	return NewCheck(name, fs, facts)
+}
+
+func failing(texts ...string) []Finding {
+	var fs []Finding
+	for _, t := range texts {
+		fs = append(fs, Finding{Text: t})
+	}
+	return fs
 }

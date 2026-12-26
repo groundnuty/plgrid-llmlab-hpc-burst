@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -21,6 +22,12 @@ var forbiddenCalls = map[string][]string{
 		"NewInteractiveDeferredLoadingClientConfig", "BuildConfigFromFlags", "BuildConfigFromKubeconfigGetter", "NewClientConfigFromBytes"},
 	"rest":    {"InClusterConfig"},
 	"homedir": {"HomeDir"},
+}
+
+// allowedIn is the narrow exception: hpcburst check reads the two files its flags name, the front's key and the Hub's token, and no other (check_files.go; its own guard,
+// check_guard_test.go, holds that file to os.OpenFile and the file's mode and owner). It is by file: the same call anywhere else in the package is still refused.
+var allowedIn = map[string]map[string][]string{
+	"check_files.go": {"os": {"OpenFile"}},
 }
 
 var forbiddenImports = []string{
@@ -56,7 +63,7 @@ func forbiddenUses(filename string, src any) ([]string, error) {
 			return true
 		}
 		for _, name := range forbiddenCalls[x.Name] {
-			if sel.Sel.Name == name {
+			if sel.Sel.Name == name && !slices.Contains(allowedIn[filepath.Base(filename)][x.Name], name) {
 				out = append(out, fset.Position(sel.Pos()).String()+": "+x.Name+"."+name)
 			}
 		}
@@ -120,6 +127,16 @@ func f() {
 		}
 		if !found {
 			t.Errorf("the guard did not see %q in %v", want, got)
+		}
+	}
+	// The exception is the one file's and the one call's: os.OpenFile in check_files.go is allowed, and in any other file, or another os call in that one, it is refused.
+	if ok, _ := forbiddenUses("check_files.go", "package y\nimport \"os\"\nfunc f() { _, _ = os.OpenFile(\"x\", 0, 0) }\n"); len(ok) != 0 {
+		t.Errorf("the guard refused os.OpenFile in check_files.go: %v", ok)
+	}
+	for file, call := range map[string]string{"other.go": "os.OpenFile", "check_files.go": "os.ReadFile", "check.go": "os.OpenFile"} {
+		got, _ := forbiddenUses(file, "package y\nimport \"os\"\nfunc f() { _, _ = "+call+"(\"x\", 0, 0) }\n")
+		if len(got) == 0 {
+			t.Errorf("the guard let %s through in %s", call, file)
 		}
 	}
 	// A constant of os that reads nothing is allowed.

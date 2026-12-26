@@ -32,6 +32,14 @@ func (token) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, redacted) }
 
 func (t token) reveal() string { return string(t) }
 
+// CheckTokenFile says whether the file at path is a token file as a Client reads one: readToken's rules, the same code (a regular file of mode 0600 or 0400, not
+// empty, not larger than the limit, one line of characters a token can have). It reads the file, keeps nothing of it, and returns an error that wraps ErrTokenFile and
+// holds no content, so a command can refuse a file a Client would refuse before it reads anything.
+func CheckTokenFile(path string) error {
+	_, err := readToken(path)
+	return err
+}
+
 // readToken reads the token from path. The mode is checked on the open file
 // (fstat), so a file swapped between a check and the read cannot slip past.
 // A file whose mode is not 0600 or 0400 is refused (so is one that group or
