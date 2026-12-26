@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
@@ -54,13 +53,9 @@ func (c *Client) Qualify(ctx context.Context, req agentapi.QualifyRequest, s age
 		res.Checks = append(res.Checks, failedOutcome(name, reason, message))
 	}
 	add(agentapi.CheckHealth, "", c.Probe(ctx))
-	var maxModelLen int64 // 0 when the engine reports none
 	if cards, err := c.models(ctx); err == nil {
 		for _, m := range cards {
 			res.ServedModelNames = append(res.ServedModelNames, cut(m.ID))
-		}
-		if len(cards) > 0 {
-			maxModelLen = cards[0].MaxModelLen
 		}
 	}
 	if m, err := c.metrics(ctx); err == nil {
@@ -70,7 +65,7 @@ func (c *Client) Qualify(ctx context.Context, req agentapi.QualifyRequest, s age
 	res.Fingerprint = cut(fp)
 	add(agentapi.CheckChat, "", err)
 	if req.ToolCalls {
-		add(agentapi.CheckToolCall, "", c.toolCallCheck(ctx, s, req.Shapes.OutputTypical, maxModelLen))
+		add(agentapi.CheckToolCall, "", c.toolCallCheck(ctx, s, req.Shapes.OutputTypical))
 	}
 	add(agentapi.CheckCorruption, "", c.corruptionCheck(ctx, s))
 	run, err := c.behaviourCheck(ctx, s, req)
@@ -116,19 +111,14 @@ const toolCallTokens = 128
 // larger of toolCallTokens and outputTypical, plus reasoningTokens (HBEP-7,
 // Instance start, Reasoning models; amended 2026-12-26, #834). The floor keeps
 // a workload whose typical output is toolCallTokens or less at the budget it
-// had before. The budget is capped at maxModelLen, the max_model_len the
-// engine reports (0 for none): vLLM refuses a max_tokens above it outright
-// (TokenizeParams, renderers/params.py:279-291 in v0.35.0), and clamps one at
-// or below it to what the prompt leaves (get_max_tokens).
-func (c *Client) toolCallCheck(ctx context.Context, s agentapi.Sampling, outputTypical int32, maxModelLen int64) error {
+// had before. The budget is capped at the engine's max_model_len
+// (capToWindow), which vLLM would otherwise refuse.
+func (c *Client) toolCallCheck(ctx context.Context, s agentapi.Sampling, outputTypical int32) error {
 	limit := int64(toolCallTokens)
 	if c.reasoning {
 		limit = max(limit, int64(outputTypical)) + reasoningTokens
 	}
-	if maxModelLen > 0 {
-		limit = min(limit, maxModelLen)
-	}
-	budget := int32(min(limit, math.MaxInt32))
+	budget := c.capToWindow(ctx, limit)
 	r, err := c.chat(ctx, s, string(agentapi.CheckToolCall), chatRequest{
 		Messages:   []message{{Role: "user", Content: toolPrompt}},
 		MaxTokens:  budget,
@@ -224,10 +214,10 @@ func (c *Client) behaviourCheck(ctx context.Context, s agentapi.Sampling, req ag
 	if req.ToolCalls {
 		tail, tools, choice = behaviourToolTail, []tool{weatherTool}, "auto"
 	}
-	budget := req.Shapes.OutputTypical
+	limit := int64(req.Shapes.OutputTypical)
 	run.contextTokens = int64(req.Shapes.ContextLongest)
 	if c.reasoning {
-		budget += reasoningTokens
+		limit += reasoningTokens
 		maxLen, overhead, err := c.contextLimit(ctx)
 		if err != nil {
 			return run, err
@@ -235,6 +225,9 @@ func (c *Client) behaviourCheck(ctx context.Context, s agentapi.Sampling, req ag
 		run.contextTokens = agentapi.BehaviourContextTokens(req.Shapes, maxLen, overhead, true)
 		run.note = reasoningNote(req.Shapes, run.contextTokens, maxLen)
 	}
+	// Capped at the engine's max_model_len, which vLLM would otherwise refuse
+	// (capToWindow): the typical output plus reasoningTokens can exceed it.
+	budget := c.capToWindow(ctx, limit)
 	content, err := c.prompt(ctx, int32(run.contextTokens), tail, tools, true)
 	if err != nil {
 		return run, err

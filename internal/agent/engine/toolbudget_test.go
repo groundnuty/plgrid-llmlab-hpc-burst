@@ -106,3 +106,54 @@ func TestToolCallReasoningRoomFollowsTypicalOutput(t *testing.T) {
 		})
 	}
 }
+
+// The behaviour check's budget never exceeds the max_model_len the engine
+// reports either. On a reasoning model it asks for the typical output plus
+// 4,096: at a typical output of 3,000 on a 6,000-token engine that is 7,096,
+// which vLLM (and the engine double, its overWindow) refuses outright, so the
+// check would fail as a refused request. Capped, the engine receives 6,000,
+// written out by hand, and the check passes. With tool calls on, the
+// behaviour check is the second request that offers tools.
+func TestBehaviourBudgetStaysWithinMaxModelLen(t *testing.T) {
+	sh := shapes
+	sh.OutputTypical = 3000
+	sh.OutputLongest = 3000
+	c, rec := doubleWith(t, "", func(cfg *enginedouble.Config) { cfg.MaxModelLen = 6000 }, nil, WithReasoning(true))
+	res := c.Qualify(context.Background(), agentapi.QualifyRequest{Shapes: sh, ToolCalls: true}, testGreedy)
+	if o := outcomeOf(t, res, agentapi.CheckBehaviour); !o.Passed {
+		t.Errorf("behaviour check: %s %q, want passed", o.Reason, o.Message)
+	}
+	got := rec.maxTokensOf(true)
+	if len(got) != 2 || got[1] != 6000 {
+		t.Errorf("max_tokens of the requests with tools = %v, want the behaviour check's (the second) at 6000", got)
+	}
+}
+
+// Warm-up's tool-call shape, which asks for the typical output plus 4,096 on a
+// reasoning model, is capped at the engine's max_model_len too: 3,000 + 4,096 =
+// 7,096 on a 6,000-token engine would be refused, and a failed request fails
+// the warm-up round. Capped, the engine receives 6,000, written out by hand.
+// The fixed-length shapes are not capped: the shape fit keeps them inside the
+// window, and their min_tokens must equal their max_tokens.
+func TestWarmUpToolShapeStaysWithinMaxModelLen(t *testing.T) {
+	sh := shapes
+	sh.OutputTypical = 3000
+	sh.OutputLongest = 3000
+	c, rec := doubleWith(t, "", func(cfg *enginedouble.Config) { cfg.MaxModelLen = 6000 }, nil, WithReasoning(true))
+	round := c.WarmUpRound(context.Background(), 1, agentapi.WarmUpRequest{Shapes: sh, ToolCalls: true, TargetSessions: 1}, testGreedy)
+	var found bool
+	for _, q := range round.Requests {
+		if q.Shape == agentapi.ShapeToolCall {
+			found = true
+			if q.Error != "" {
+				t.Errorf("tool-call shape: error %q, want none", q.Error)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no tool-call request in the round")
+	}
+	if got := rec.maxTokensOf(true); len(got) != 1 || got[0] != 6000 {
+		t.Errorf("max_tokens of the tool-call shape = %v, want [6000]", got)
+	}
+}
