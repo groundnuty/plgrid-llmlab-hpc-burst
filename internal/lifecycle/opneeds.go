@@ -17,12 +17,13 @@ const (
 	ruleDrainLastReady = "Drain a deployment's last ready Instance before its end time"
 	ruleReleaseStarted = "Release a started Allocation before its hard end, outside the spec"
 	ruleReleaseKept    = "Release an Allocation that its retention policy keeps"
-	ruleDrainReleased  = "Drain an Instance whose Allocation its retention then releases before its hard end: under ReleaseWhenIdle, a keep date before the hard end, or the profile's maxIdle"
+	ruleDrainReleased  = "Drain an Instance whose Allocation its retention then releases before its hard end: under ReleaseWhenIdle, a keep date before the hard end, the profile's maxIdle, or releaseWhenUnusable"
 	ruleDrainKept      = "Drain an Instance while another stays ready, its Allocation kept until its hard end"
-	ruleEndReleased    = "End an Instance still starting, as a drain: its Allocation's retention then releases it before its hard end (ReleaseWhenIdle, a keep date before the hard end, or the profile's maxIdle)"
+	ruleEndReleased    = "End an Instance still starting, as a drain: its Allocation's retention then releases it before its hard end (ReleaseWhenIdle, a keep date before the hard end, the profile's maxIdle, or releaseWhenUnusable)"
 	ruleEndKept        = "End an Instance still starting, as a drain: its Allocation is kept until its hard end"
 	ruleKeep           = "Keep an Allocation under its retention policy"
-	ruleKeepReleased   = "Release a started Allocation before its hard end: the shutdown keeps it for now, and its retention then releases it early (ReleaseWhenIdle, a keep date before the hard end, or the profile's maxIdle)"
+	ruleKeepUnusable   = "Keep an Allocation until no Instance of its deployment can use it, then release it before its hard end (releaseWhenUnusable)"
+	ruleKeepReleased   = "Release a started Allocation before its hard end: the shutdown keeps it for now, and its retention then releases it early (ReleaseWhenIdle, a keep date before the hard end, the profile's maxIdle, or releaseWhenUnusable)"
 	ruleSetEndTime     = "Set the end time to now: the consequences are separate targets"
 	ruleDeleteMD       = "Delete the ModelDeployment: the consequences are separate targets"
 	ruleOverAllocation = "over-allocation's own trim under the agreed spec"
@@ -47,6 +48,7 @@ const noCapacityHeld = "no HPC capacity held"
 // often than the clock-based reading would, never less (the science agent, 15 Nov 2026, Q11):
 //   - the deployment is deleted, or the Allocation is unknown;
 //   - the policy is ReleaseWhenIdle, or the profile sets a maxIdle;
+//   - the deployment's retention sets releaseWhenUnusable (under Keep);
 //   - the hard end is not observed yet;
 //   - the keep date, the policy's until, else the deployment's end time, is before the hard end. An End
 //     that is not a delete sets the end time to now, which is before the hard end whenever the policy
@@ -57,6 +59,11 @@ func releasesBeforeHardEnd(a *v1alpha1.Allocation, v fateView, endsNow bool) boo
 	}
 	pol := a.Spec.RetentionPolicy
 	if pol.EffectiveMode() == v1alpha1.RetentionReleaseWhenIdle || v.maxIdle != nil {
+		return true
+	}
+	// Under Keep with releaseWhenUnusable, an empty Allocation is released before its hard end, at the latest when its
+	// lease falls to warm placement's need, whatever its lease is now (HBEP-7, Retention, In an Operation's plan).
+	if v.releaseWhenUnusable {
 		return true
 	}
 	he := a.Status.AtProvider.HardEnd

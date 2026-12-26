@@ -116,6 +116,27 @@ type fateView struct {
 	// maxIdle is the profile's idle limit that releases even a kept Allocation; nil when the Provider's
 	// profile sets none (or is not read).
 	maxIdle *time.Duration
+	// releaseWhenUnusable: the deployment's CURRENT retention policy sets releaseWhenUnusable (HBEP-7, Retention,
+	// Release when nothing can use it; open question 18). It is read from the ModelDeployment, not the Allocation's
+	// copy, so an operator who removes it before a drain ends keeps that Allocation (open question 18 (b)). A plan
+	// reads it structurally (releasesBeforeHardEnd); only the pass's own view also sets unusableNeed.
+	releaseWhenUnusable bool
+	// unusableNeed is warm placement's lease need on the Allocation's Provider (warmLeaseNeed), set by the pass's own
+	// view when releaseWhenUnusable applies: the clock rule. It is nil when the Provider, its profile or its class
+	// is unknown, and then the Allocation is kept, as one with no known hard end is.
+	unusableNeed *time.Duration
+	// opTargeted: an unfinished Operation (Executing, or PartlyFailed while retried) has the Allocation, or an
+	// Instance on it, among its committed targets: the releaseWhenUnusable rule leaves it alone until it finishes.
+	opTargeted bool
+}
+
+// unusableCause is the release cause of an Allocation released under releaseWhenUnusable (HBEP-7, Retention,
+// Release when nothing can use it).
+const unusableCause = "no Instance of its deployment can use it before its hard end"
+
+// releaseWhenUnusableOf reports whether the deployment's current retention policy sets releaseWhenUnusable.
+func releaseWhenUnusableOf(md *v1alpha1.ModelDeployment) bool {
+	return md != nil && md.Spec.RetentionPolicy != nil && md.Spec.RetentionPolicy.ReleaseWhenUnusable
 }
 
 // retentionView is the pass's view for an Allocation.
@@ -128,10 +149,43 @@ func (p *pass) retentionView(a *v1alpha1.Allocation) fateView {
 		t := p.md.Spec.EndTime.Time
 		v.endTime = &t
 	}
-	if pv := p.pvOf(a.Labels); pv != nil && pv.profile != nil {
+	pv := p.pvOf(a.Labels)
+	if pv != nil && pv.profile != nil {
 		v.maxIdle = pv.settings.maxIdle
 	}
+	if v.releaseWhenUnusable = releaseWhenUnusableOf(p.md); v.releaseWhenUnusable {
+		if pv != nil && pv.profile != nil && pv.hasClass {
+			need := warmLeaseNeed(pv, p.md)
+			v.unusableNeed = &need
+		}
+		v.opTargeted = p.opTargets(a)
+	}
 	return v
+}
+
+// opTargets reports whether an unfinished Operation has the Allocation, or an Instance on it, among its committed
+// targets (HBEP-7, Retention, Release when nothing can use it: what it leaves alone).
+func (p *pass) opTargets(a *v1alpha1.Allocation) bool {
+	for _, op := range p.ops {
+		if !isExecuting(op) {
+			continue
+		}
+		for _, t := range op.Status.Committed {
+			switch t.Kind {
+			case v1alpha1.TargetKindAllocation:
+				if t.UID == a.UID {
+					return true
+				}
+			case v1alpha1.TargetKindInstance:
+				for _, in := range p.insts {
+					if in.UID == t.UID && in.Spec.AllocationRef.Name == a.Name {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // keptWarm reports whether the Allocation carries the kept-warm mark: an Operation committed to cancel it as queued and marked it
@@ -348,6 +402,16 @@ func retentionFate(a *v1alpha1.Allocation, v fateView, now time.Time, emptiedAt 
 		}
 		return false, at, "", false
 	default:
+		// Under Keep with releaseWhenUnusable: released once its lease left is not above warm placement's need,
+		// since no Instance of its deployment can go on it before its hard end; otherwise looked at again when the
+		// lease falls to that need. One with no known hard end, or no known need, is kept (HBEP-7, Retention,
+		// Release when nothing can use it).
+		if v.releaseWhenUnusable && v.unusableNeed != nil && !v.opTargeted && obs.HardEnd != nil {
+			if leaseTooShort(obs.HardEnd.Time, now, *v.unusableNeed) {
+				return true, at, unusableCause, false
+			}
+			later(obs.HardEnd.Add(-*v.unusableNeed))
+		}
 		until := keepUntilOf(pol, v.endTime)
 		if until == nil {
 			return false, at, "", false

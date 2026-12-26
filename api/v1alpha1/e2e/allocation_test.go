@@ -337,6 +337,9 @@ func TestAllocationRetentionUntilGoesWithKeep(t *testing.T) {
 		{"until with Keep", v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, Until: until}, ""},
 		{"until with no mode, which is Keep", v1alpha1.RetentionPolicy{Until: until}, ""},
 		{"ReleaseWhenIdle without until", v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: ptr.To(v1alpha1.Duration("15m"))}, ""},
+		// releaseWhenUnusable shares the type (HBEP-7, open question 18): it goes with Keep, never with ReleaseWhenIdle.
+		{"releaseWhenUnusable with ReleaseWhenIdle", v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: ptr.To(v1alpha1.Duration("15m")), ReleaseWhenUnusable: true}, "releaseWhenUnusable goes with mode Keep"},
+		{"releaseWhenUnusable with Keep", v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, ReleaseWhenUnusable: true}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newAllocation(ns, uniq("alloc"))

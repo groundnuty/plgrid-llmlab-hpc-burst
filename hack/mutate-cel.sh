@@ -49,6 +49,7 @@ allocations:$.spec.managementPolicies#0|^TestAllocationManagementPolicies$
 allocations:$.spec.managementPolicies#1|^TestAllocationManagementPolicies$
 allocations:$.spec.retentionPolicy#0|^TestAllocationRetentionPolicyRule$
 allocations:$.spec.retentionPolicy#1|^TestAllocationRetentionUntilGoesWithKeep$
+allocations:$.spec.retentionPolicy#2|^TestAllocationRetentionUntilGoesWithKeep$
 allocations:$.spec.retentionPolicy.idleLimit#0|^TestDurationsArePositiveAndFit$
 allocations:$.status.atProvider.submission#0|^TestAllocationPhasesAndSubmissionStates$
 approvalpolicies:$#0|^TestApprovalPolicyNameDerivesFromItsScope$
@@ -68,6 +69,7 @@ modeldeployments:$.spec.providers#0|^TestModelDeploymentProvidersAndInstances$
 modeldeployments:$.spec.providers.names#0|^TestModelDeploymentProviderNamesAreOrderedAndUnique$
 modeldeployments:$.spec.retentionPolicy#0|^TestRetentionPolicy$
 modeldeployments:$.spec.retentionPolicy#1|^TestRetentionPolicy$
+modeldeployments:$.spec.retentionPolicy#2|^TestRetentionPolicy$
 modeldeployments:$.spec.retentionPolicy.idleLimit#0|^TestDurationsArePositiveAndFit$
 modeldeployments:$.spec.routing.loadBound#0|^TestRoutingLoadBoundIsAtLeastOne$
 modeldeployments:$.spec.routing.loadBound.loose#0|^TestRoutingLoadBoundIsAtLeastOne$

@@ -23,9 +23,9 @@ const (
 	tMD    = v1alpha1.TargetKindModelDeployment
 
 	litDrainKept      = "Drain an Instance while another stays ready, its Allocation kept until its hard end"
-	litDrainReleased  = "Drain an Instance whose Allocation its retention then releases before its hard end: under ReleaseWhenIdle, a keep date before the hard end, or the profile's maxIdle"
+	litDrainReleased  = "Drain an Instance whose Allocation its retention then releases before its hard end: under ReleaseWhenIdle, a keep date before the hard end, the profile's maxIdle, or releaseWhenUnusable"
 	litEndKept        = "End an Instance still starting, as a drain: its Allocation is kept until its hard end"
-	litEndReleased    = "End an Instance still starting, as a drain: its Allocation's retention then releases it before its hard end (ReleaseWhenIdle, a keep date before the hard end, or the profile's maxIdle)"
+	litEndReleased    = "End an Instance still starting, as a drain: its Allocation's retention then releases it before its hard end (ReleaseWhenIdle, a keep date before the hard end, the profile's maxIdle, or releaseWhenUnusable)"
 	litLastReady      = "Drain a deployment's last ready Instance before its end time"
 	litCancelPending  = "Cancel a pending Allocation, other than a hedge loser"
 	litReleaseStarted = "Release a started Allocation before its hard end, outside the spec"
@@ -33,7 +33,7 @@ const (
 	litSetEndTime     = "Set the end time to now: the consequences are separate targets"
 	litDeleteMD       = "Delete the ModelDeployment: the consequences are separate targets"
 	litKeep           = "Keep an Allocation under its retention policy"
-	litKeepReleased   = "Release a started Allocation before its hard end: the shutdown keeps it for now, and its retention then releases it early (ReleaseWhenIdle, a keep date before the hard end, or the profile's maxIdle)"
+	litKeepReleased   = "Release a started Allocation before its hard end: the shutdown keeps it for now, and its retention then releases it early (ReleaseWhenIdle, a keep date before the hard end, the profile's maxIdle, or releaseWhenUnusable)"
 )
 
 // checkPlan compares a plan's targets, in kind-then-name order, with the hand-written ones.
