@@ -437,7 +437,9 @@ func (p *pass) prepareServed() error {
 	p.classList = classes(p.providers)
 	p.ids = map[v1alpha1.AcceleratorClass]*classID{}
 	if p.specErr != "" || len(p.classList) == 0 {
-		return nil
+		// The crash-loop holds are read even so: a hold that stands is known to a later failure, and the lifts that
+		// need no current ID (an Instance of the ID ready, the operator's annotation) still run (hold.go).
+		return p.applyHolds()
 	}
 	ids, err := p.r.currentIDs(p.ctx, p.md, p.classList)
 	if err != nil {

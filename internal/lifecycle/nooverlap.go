@@ -148,7 +148,8 @@ func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 		if q == pv || !q.usable() || q.tooShort != "" {
 			continue
 		}
-		if cid := p.ids[q.class]; cid == nil || cid.id == "" || cid.blocked != "" {
+		// A class held by a crash-loop hold takes nothing, as one verification stopped (targetOf), so it gives no room.
+		if cid := p.ids[q.class]; cid == nil || cid.id == "" || cid.blocked != "" || cid.held != "" {
 			continue
 		}
 		qparams, err := partitionSizingFor(q, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit)

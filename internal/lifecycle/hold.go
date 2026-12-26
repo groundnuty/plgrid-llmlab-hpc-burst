@@ -83,10 +83,11 @@ func holdTrigger(in *v1alpha1.Instance, reason string) (trigger, firstStart bool
 	return false, false
 }
 
-// readyOfID reports whether an Instance of the deployment ID other than skip is ready.
+// readyOfID reports whether an Instance of the deployment ID other than skip is ready. A stale Instance, of an
+// earlier deployment of the same name, never counts, nor does one being deleted: it is on its way out.
 func (p *pass) readyOfID(id v1alpha1.FullDeploymentID, skip types.UID) bool {
 	for _, o := range p.insts {
-		if o.UID != skip && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
+		if o.UID != skip && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
 			return true
 		}
 	}
@@ -130,6 +131,9 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason string) error {
 	if !ok {
 		return nil
 	}
+	if first && p.md.Spec.Workload == nil {
+		return nil // a spec with no workload is refused (SpecUnsupported) and places nothing: there is nothing to hold
+	}
 	d := holdData{Trigger: reason, Instance: in.Name, InstanceUID: in.UID, EndTime: metav1.NewTime(p.now),
 		Class: class, DeploymentID: in.Spec.DeploymentID, FirstStart: first}
 	if first {
@@ -150,6 +154,15 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason string) error {
 			return fmt.Errorf("create crash-loop hold record %s: %w", rec.Name, err)
 		}
 		created = false
+		// A pass that wrote the record and was cut short before the end is retried here. If the hold was lifted in
+		// between, the record is lifted, and the same failure holds nothing again.
+		var stored appsv1.ControllerRevision
+		if err := p.r.Reader.Get(p.ctx, client.ObjectKeyFromObject(rec), &stored); err != nil {
+			return fmt.Errorf("read crash-loop hold record %s: %w", rec.Name, err)
+		}
+		if stored.Annotations[v1alpha1.AnnotationCrashLoopHoldLifted] != "" {
+			return nil
+		}
 	}
 	k := holdKey{class, in.Spec.DeploymentID}
 	g := []heldRecord{{rec: *rec, data: d}}
@@ -221,7 +234,11 @@ func (p *pass) applyHolds() error {
 		groups[k] = append(groups[k], heldRecord{rec: rec, data: d})
 	}
 	sort.Slice(keys, func(i, j int) bool { return string(keys[i].id) < string(keys[j].id) })
-	current := holdShapesOf(resolveShapes(p.md))
+	var current *holdShapes
+	if p.specErr == "" && p.md.Spec.Workload != nil {
+		sh := holdShapesOf(resolveShapes(p.md))
+		current = &sh
+	}
 	lift := p.md.Annotations[v1alpha1.AnnotationLiftCrashLoopHold]
 	for _, k := range keys {
 		g := groups[k]
@@ -233,13 +250,13 @@ func (p *pass) applyHolds() error {
 			cause = "an Instance of the held ID is ready"
 		case cid != nil && cid.problem == "" && cid.id != "" && cid.id != k.id:
 			cause = "the serving spec changed"
-		case holdShapesChanged(g, current):
+		case current != nil && holdShapesChanged(g, *current):
 			cause = "the workload changed"
 		case lift != "" && holdNamed(g, lift):
 			cause = "the operator lifted it (annotation " + v1alpha1.AnnotationLiftCrashLoopHold + ")"
 		}
 		if cause != "" {
-			if err := p.liftHold(g, cause); err != nil {
+			if err := p.liftHold(g, cause, strings.TrimSpace(lift)); err != nil {
 				return err
 			}
 			p.r.Recorder.Event(p.md, nil, eventReady, v1alpha1.EventReasonCrashLoopHoldLifted,
@@ -297,9 +314,12 @@ func holdNamed(g []heldRecord, name string) bool {
 	return false
 }
 
-// liftHold marks every record of a group lifted, with the cause and the time.
-func (p *pass) liftHold(g []heldRecord, cause string) error {
+// liftHold marks every record of a group lifted, with the cause and the time. The record the operator's annotation
+// names (named) is marked last: a pass cut short between two marks leaves it unlifted, so the next pass still finds
+// the annotation naming an unlifted record, marks the rest, and raises the one event.
+func (p *pass) liftHold(g []heldRecord, cause, named string) error {
 	mark := cause + " at " + p.now.UTC().Format("2006-01-02T15:04:05Z")
+	sort.SliceStable(g, func(i, j int) bool { return g[i].rec.Name != named && g[j].rec.Name == named })
 	for i := range g {
 		rec := g[i].rec.DeepCopy()
 		orig := rec.DeepCopy()
