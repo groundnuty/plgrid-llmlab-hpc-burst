@@ -20,6 +20,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -284,5 +287,72 @@ func TestAccountingCommandLine(t *testing.T) {
 	}
 	if code, out, _ := runInProcess(t, "-h"); code != exitOK || !strings.Contains(out, "accounting") {
 		t.Errorf("hpcburst -h: exit %d, stdout %q, want the summary to list accounting", code, out)
+	}
+}
+
+// A kubeconfig whose parse error would quote a bearer token never shows the token, in the text or in the JSON, on stdout
+// or stderr, whether it is named by --kubeconfig or is the state directory's. The command fails (1) with a message that
+// still says what is wrong: it names the file it read and the kind of fault (agentcli's RESTConfigFromKubeconfig).
+func TestAccountingNeverPrintsACredentialOfAKubeconfig(t *testing.T) {
+	const tokOne, tokTwo = "tok-acct-should-never-print-one", "tok-acct-should-never-print-two"
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Two users of one name: client-go's own error prints the list of users, tokens included.
+	dup := write("dup", "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: \"http://127.0.0.1:1\"}}]\n"+
+		"users:\n- {name: u, user: {token: "+tokOne+"}}\n- {name: u, user: {token: "+tokTwo+"}}\n"+
+		"contexts: [{name: x, context: {cluster: c, user: u}}]\ncurrent-context: x\n")
+	garbled := write("garbled", "users: [{name: u, user: {token: "+tokOne+"}"+"\n\t not yaml: [")
+	dangling := write("dangling", "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: \"http://127.0.0.1:1\"}}]\n"+
+		"users: [{name: other, user: {token: "+tokTwo+"}}]\ncontexts: [{name: x, context: {cluster: c, user: other}}]\ncurrent-context: nope\n")
+	empty := write("empty", "")
+	cases := []struct {
+		name, path, says string
+	}{
+		{"two users of one name", dup, "is not a valid kubeconfig"},
+		{"unparsable", garbled, "is not a valid kubeconfig"},
+		{"a current context that does not exist", dangling, "is not usable"},
+		{"empty", empty, "holds no configuration"},
+	}
+	for _, c := range cases {
+		for _, asJSON := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, json %t", c.name, asJSON), func(t *testing.T) {
+				state := t.TempDir()
+				data, err := os.ReadFile(c.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(state, "kubeconfig"), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				for _, run := range []struct {
+					args []string
+					file string // the file the error must name
+				}{{[]string{"--kubeconfig", c.path}, c.path}, {[]string{"--state-dir", state}, filepath.Join(state, "kubeconfig")}} {
+					args := run.args
+					if asJSON {
+						args = append(args, "--json")
+					}
+					code, out, errs := runInProcess(t, append([]string{"accounting"}, args...)...)
+					if code != exitFail {
+						t.Errorf("%v: exit %d, want %d", args, code, exitFail)
+					}
+					for _, tok := range []string{tokOne, tokTwo} {
+						if strings.Contains(out+errs, tok) {
+							t.Errorf("%v: a bearer token was printed:\nstdout %q\nstderr %q", args, out, errs)
+						}
+					}
+					// The message still says what is wrong: it names the very file it read and the kind of fault.
+					if !strings.Contains(errs, "the kubeconfig "+run.file+" ") || !strings.Contains(errs, c.says) {
+						t.Errorf("%v: stderr %q, want it to name %s and say %q", args, errs, run.file, c.says)
+					}
+				}
+			})
+		}
 	}
 }
