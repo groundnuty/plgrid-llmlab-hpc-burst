@@ -180,15 +180,21 @@ func TestUpPreflightRefusesBeforeAnythingIsWritten(t *testing.T) {
 // frps found, nothing is refused.
 func TestCheckFrpsRefusesAMissingFrps(t *testing.T) {
 	for _, f := range []Front{{Mode: "host-dialed"}, {Mode: "ssh", Addr: "192.0.2.1:22"}, {Mode: "direct", Addr: "127.0.0.1:8443"}} {
-		err := checkFrps(f, true)
+		err := checkFrps(f, true, false)
 		if err == nil || !strings.Contains(err.Error(), "--frps-bin, or frp-"+DefaultFrpVersion+"/frps in --bin-dir") {
 			t.Errorf("%s with no frps: got %v, want a refusal naming the fix", f.Mode, err)
 		}
-		if err := checkFrps(f, false); err != nil {
+		if err := checkFrps(f, false, false); err != nil {
 			t.Errorf("%s with frps: %v", f.Mode, err)
 		}
 	}
-	if err := checkFrps(Front{}, true); err != nil {
+	if err := checkFrps(Front{}, true, false); err != nil {
 		t.Errorf("no front mode, no frps: %v, want no refusal", err)
+	}
+	// A resume whose last start ran no frps says to run up with all its options: --resume takes no
+	// --frps-bin and doesn't look under the binary directory.
+	err := checkFrps(Front{Mode: "host-dialed"}, true, true)
+	if err == nil || !strings.Contains(err.Error(), "the last start ran no frps") || !strings.Contains(err.Error(), "run up with all its options") {
+		t.Errorf("a resume with no frps: got %v, want the refusal that says to run up with all its options", err)
 	}
 }

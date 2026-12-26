@@ -188,8 +188,10 @@ func TestResumeAfterUpgradeStartsTheStoresRelease(t *testing.T) {
 	if _, err := Restore(RestoreOptions{StateDir: sd, Backup: urep.Backup, Log: testLog{t}}); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
-	if lu, err = ReadLastUp(sd); err != nil || lu.WrittenBy != "upgrade" {
-		t.Fatalf("after the restore: %+v, %v; want the upgrade's file, untouched", lu, err)
+	// The resume after the upgrade wrote the file last; the restore leaves it, and it names no
+	// release.
+	if lu, err = ReadLastUp(sd); err != nil || lu.WrittenBy != "up" {
+		t.Fatalf("after the restore: %+v, %v; want the post-upgrade resume's file, untouched", lu, err)
 	}
 	o = lu.Options(sd)
 	o.ReadyTimeout, o.Log = 3*time.Minute, testLog{t}
@@ -198,47 +200,5 @@ func TestResumeAfterUpgradeStartsTheStoresRelease(t *testing.T) {
 	}
 	if !strings.Contains(rep.Version, "1.35.9") {
 		t.Errorf("the resume after the restore started %s; want the restored store's release, 1.35.9", rep.Version)
-	}
-}
-
-// With the controllers in host-dialed mode and no frps found, the command's up refuses once it has
-// found k3s, before anything is written; with no front mode the same up starts, warning as today
-// (HBEP-11, Test plan, Resuming a stopped stack: "No frps"). It runs in CI's launcher-k3s job.
-func TestUpRefusesAMissingFrpsInAFrontMode(t *testing.T) {
-	t.Parallel()
-	bins := k3sBinDir(t)
-	guardRoot(t)
-	ctx := context.Background()
-	noFrpsBins := t.TempDir() // the pinned k3s, and no frp-<version>/ beside it
-	if err := os.Symlink(filepath.Join(bins, "k3s-1.36.5"), filepath.Join(noFrpsBins, "k3s-1.36.5")); err != nil {
-		t.Fatal(err)
-	}
-	sd := filepath.Join(shortDir(t), "st")
-	_, err := Up(ctx, UpOptions{StateDir: sd, BinDir: noFrpsBins, PortBase: unfinishedTestBase, ReadyTimeout: 3 * time.Minute, Log: testLog{t},
-		Preflight: true, preflightFree: plentyFree, Front: Front{Mode: "host-dialed"}, ControllerBin: fakeControllerBin(t)})
-	if err == nil || !strings.Contains(err.Error(), "refusing to start: no frps found") {
-		_, _ = Down(ctx, DownOptions{StateDir: sd, Grace: 20 * time.Second, Log: testLog{t}})
-		t.Fatalf("host-dialed with no frps: got %v, want the refusal", err)
-	}
-	l, _ := newLayout(sd)
-	for _, f := range []string{l.stateFile(), l.lastUpFile(), l.storeVersionFile()} {
-		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Errorf("%s exists after a refused up: %v", f, err)
-		}
-	}
-	// With no front mode no Allocation is submitted, so the same up starts, and warns as today.
-	var log strings.Builder
-	rep, err := Up(ctx, UpOptions{StateDir: sd, BinDir: noFrpsBins, PortBase: unfinishedTestBase, ReadyTimeout: 3 * time.Minute, Log: &log,
-		Preflight: true, preflightFree: plentyFree, ControllerBin: fakeControllerBin(t), ManifestsDir: filepath.Join("..", "..", "config", "crd")})
-	if err != nil {
-		t.Fatalf("no front mode, no frps: %v\n%s", err, log.String())
-	}
-	downOnCleanup(t, sd)
-	warned := false
-	for _, w := range rep.Warnings {
-		warned = warned || w == noFrpsWarning
-	}
-	if !warned {
-		t.Errorf("no front mode, no frps: warnings %q, want today's no-frps warning", rep.Warnings)
 	}
 }

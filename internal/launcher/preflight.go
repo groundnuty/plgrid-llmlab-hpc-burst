@@ -64,9 +64,15 @@ func (p preflight) check(ctx context.Context, stateDir string) ([]string, error)
 }
 
 // checkFrps refuses a start whose controllers run in a front mode with no frps found.
-func checkFrps(front Front, noFrps bool) error {
+// On a resume whose last start ran no frps (resumeWithoutFrps), the fixes a plain up takes don't
+// apply, since --resume takes no --frps-bin and doesn't look under the binary directory: the refusal
+// says to run up with all its options instead.
+func checkFrps(front Front, noFrps, resumeWithoutFrps bool) error {
 	if !noFrps || !front.Set() {
 		return nil
+	}
+	if resumeWithoutFrps {
+		return fmt.Errorf("the last start ran no frps, and front mode %s needs it: up --resume starts only what the last start ran, so run up with all its options and --frps-bin (or frp-%s/frps in --bin-dir)", front.Mode, DefaultFrpVersion)
 	}
 	return fmt.Errorf("no frps found (--frps-bin, or frp-%s/frps in --bin-dir), and front mode %s needs it: every mode's Instances serve through frpc to frps", DefaultFrpVersion, front.Mode)
 }

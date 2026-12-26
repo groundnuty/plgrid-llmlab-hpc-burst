@@ -396,7 +396,7 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	// store's version or the record is written: with the controllers and a front mode, a missing frps
 	// is a refusal (preflight.go, checkFrps).
 	if o.Preflight {
-		if err := checkFrps(front, ctrlBin != "" && frpsRun == nil); err != nil {
+		if err := checkFrps(front, ctrlBin != "" && frpsRun == nil, !wantsFrps(o)); err != nil {
 			return nil, fmt.Errorf("refusing to start: %w", err)
 		}
 	}

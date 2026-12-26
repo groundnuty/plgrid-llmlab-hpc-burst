@@ -207,13 +207,27 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 }
 
 // keepUpgradeLastUp keeps a successful upgrade's options. The record holds all of them but
-// --front-addr-external, which the previous last-up.json carries, if there is one.
+// --front-addr-external, which the previous last-up.json carries, if there is one. The record keeps
+// --front-key as the first up was given it, which may be relative to that up's working directory:
+// the previous file holds it made absolute there, so a relative key is taken from it, never resolved
+// against the upgrade's own working directory. With no previous file, a relative key can't be
+// resolved, and the options are not kept, with a warning.
 func (l layout) keepUpgradeLastUp(nst *State, binDir string, log io.Writer) string {
 	external := false
-	if prev, err := l.readLastUp(); err == nil {
+	st := *nst
+	prev, err := l.readLastUp()
+	if err == nil {
 		external = prev.FrontAddrExternal
 	}
-	return l.keepLastUp(nst, binDir, external, "upgrade", log)
+	if st.Front.KeyPath != "" && !filepath.IsAbs(st.Front.KeyPath) {
+		if err != nil {
+			w := fmt.Sprintf("warning: the options of this upgrade were not kept for up --resume: the front's key %q is relative to the first up's working directory, which no last-up.json records; run up with an absolute --front-key once", st.Front.KeyPath)
+			logf(log, "%s", w)
+			return w
+		}
+		st.Front.KeyPath = prev.Front.KeyPath
+	}
+	return l.keepLastUp(&st, binDir, external, "upgrade", log)
 }
 
 // hostOps stops and starts a host. Tests replace it to check the order of an upgrade's steps.

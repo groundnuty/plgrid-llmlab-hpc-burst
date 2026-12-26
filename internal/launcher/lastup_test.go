@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -291,5 +292,99 @@ func TestUpgradeKeepsItsOptionsAndTheExternalAddress(t *testing.T) {
 	}
 	if got, err := l2.readLastUp(); err != nil || got.FrontAddrExternal {
 		t.Errorf("an upgrade with no earlier file: %+v, %v; want a file without the flag", got, err)
+	}
+}
+
+// An upgrade takes a relative front key from the previous file, made absolute in the first up's
+// working directory, never from its own; with no previous file it keeps nothing, with a warning.
+func TestUpgradeCarriesARelativeFrontKeyFromThePreviousFile(t *testing.T) {
+	l, err := newLayout(shortDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := t.TempDir()
+	t.Chdir(first)
+	st := keptState(t)
+	st.Front.KeyPath = "dial-home-key" // as up records it, relative to its working directory
+	prev, err := lastUpFrom(st, "/opt/hb/bins", false, "up", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.saveLastUp(prev); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir()) // the upgrade runs elsewhere
+	if w := l.keepUpgradeLastUp(st, "/opt/hb/bins", nil); w != "" {
+		t.Fatal(w)
+	}
+	got, err := l.readLastUp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(first, "dial-home-key"); got.Front.KeyPath != want || got.WrittenBy != "upgrade" {
+		t.Errorf("after the upgrade: key %q by %q; want %q by upgrade", got.Front.KeyPath, got.WrittenBy, want)
+	}
+	l2, err := newLayout(shortDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	if w := l2.keepUpgradeLastUp(st, "/opt/hb/bins", &log); !strings.Contains(w, "relative to the first up's working directory") {
+		t.Errorf("no previous file, a relative key: warning %q", w)
+	}
+	if _, err := os.Stat(l2.lastUpFile()); !os.IsNotExist(err) {
+		t.Errorf("a file was kept with a key resolved against the upgrade's directory: %v", err)
+	}
+}
+
+// Up itself honours ExactBinaries: with a default controller beside the executable, a resume of a
+// start that ran none finds none, so a front configuration is refused for want of controllers; and
+// with a default frps under the binary directory (here an impostor the pin refuses), a resume of a
+// start that ran no frps never looks at it.
+func TestUpHonoursExactBinaries(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beside := filepath.Join(filepath.Dir(exe), ControllerBinName)
+	if _, err := os.Stat(beside); err == nil {
+		t.Skipf("%s already exists beside the test binary", beside)
+	}
+	if err := os.WriteFile(beside, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(beside) })
+	cfg := filepath.Join(t.TempDir(), "front.json")
+	if err := os.WriteFile(cfg, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frontBin := fakeControllerBin(t) // any regular file
+	base := UpOptions{BinDir: t.TempDir(), PortBase: 29840, FrontConfig: cfg, FrontBin: frontBin}
+	resume, fresh := base, base
+	resume.StateDir, resume.ExactBinaries = shortDir(t), true
+	fresh.StateDir = shortDir(t)
+	if _, err := Up(context.Background(), resume); err == nil || !strings.Contains(err.Error(), "no controller binary was found") {
+		t.Errorf("a resume of a start with no controllers: got %v, want the refusal for want of controllers", err)
+	}
+	if _, err := Up(context.Background(), fresh); err != nil && strings.Contains(err.Error(), "no controller binary was found") {
+		t.Errorf("a fresh up did not find the default controller beside hpcburst: %v", err)
+	}
+
+	bins := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(bins, FrpDirName(DefaultFrpVersion)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bins, FrpDirName(DefaultFrpVersion), "frps"), []byte("not the pinned frps"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	withCtl := UpOptions{BinDir: bins, PortBase: 29840, ControllerBin: fakeControllerBin(t)}
+	resume, fresh = withCtl, withCtl
+	resume.StateDir, resume.ExactBinaries = shortDir(t), true
+	fresh.StateDir = shortDir(t)
+	if _, err := Up(context.Background(), resume); err != nil && strings.Contains(err.Error(), "frps") {
+		t.Errorf("a resume of a start with no frps looked at the default frps: %v", err)
+	}
+	if _, err := Up(context.Background(), fresh); err == nil || !strings.Contains(err.Error(), "frps") {
+		t.Errorf("a fresh up did not look at the default frps (the impostor should fail the pin): %v", err)
 	}
 }

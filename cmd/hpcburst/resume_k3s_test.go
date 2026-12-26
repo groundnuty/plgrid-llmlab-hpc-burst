@@ -150,3 +150,34 @@ func TestUpResumeCarriesTheFrontInSSHAndDirectModes(t *testing.T) {
 		})
 	}
 }
+
+// With the controllers in a front mode and no frps found, the command's up refuses, naming the fix,
+// once it has found k3s and before anything is written; with no front mode the same up starts and
+// warns as today (HBEP-11, Test plan, Resuming a stopped stack: "No frps"). The binary directory
+// holds the pinned k3s alone. It runs in CI's launcher-k3s job.
+func TestUpRefusesAMissingFrpsInAFrontMode(t *testing.T) {
+	const base = 29940
+	h := newHost(t)
+	ctl, _ := fakeController(t)
+	crds, err := filepath.Abs(filepath.Join("..", "..", "config", "crd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noFrps := shortTmp(t, false)
+	if err := os.Symlink(filepath.Join(h.binDir, "k3s-1.36.5"), filepath.Join(noFrps, "k3s-1.36.5")); err != nil { // the default release's directory
+		t.Fatal(err)
+	}
+	r := cli(t, h.upArgs(base, "--json", "--controller-bin", ctl, "--manifests", crds, "--front-mode", "host-dialed", "--bin-dir", noFrps)...)
+	if r.code == exitOK || !strings.Contains(r.err, "refusing to start: no frps found (--frps-bin, or frp-"+launcher.DefaultFrpVersion+"/frps in --bin-dir)") {
+		t.Fatalf("host-dialed with no frps: exit %d, %q; want the refusal naming the fix", r.code, r.err)
+	}
+	for _, f := range []string{"state.json", launcher.LastUpFileName, "store-version.json"} {
+		if _, err := os.Stat(filepath.Join(h.dir, f)); !os.IsNotExist(err) {
+			t.Errorf("%s exists after a refused up: %v", f, err)
+		}
+	}
+	r = cli(t, h.upArgs(base, "--json", "--controller-bin", ctl, "--manifests", crds, "--bin-dir", noFrps)...)
+	if r.code != exitOK || !strings.Contains(r.err, "warning: no frps found") {
+		t.Errorf("no front mode, no frps: exit %d, %q; want a start with today's warning", r.code, r.err)
+	}
+}
