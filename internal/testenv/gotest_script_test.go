@@ -43,7 +43,7 @@ var (
 	lifecycleControlPlane = []string{"TestManagerOnControlPlane", "TestVerificationRecordRoundTripsThroughTheAPIServer",
 		"TestLifecycleLeaseReleaseUnderLatency", "TestStartLifecycleLeaderOfAManagerThatLeadsBeforeTheLeaseIsRead"}
 	lifecycleAPIServer = []string{"TestOperationsOnAControlPlaneWithTwoAgents", "TestMetricsKeeperModeThroughNewManager",
-		"TestRecordedOutcomesPassTheAPIServersRules"}
+		"TestRecordedOutcomesPassTheAPIServersRules", "TestCrashLoopHoldRecordIsWrittenAndLiftedUnderTheLifecycleIdentity"}
 	lifecycleSlow = []string{"TestScaleDownWithASurplus", "TestARankedOutAllocationIsKeptUnderItsPolicy",
 		"TestHandoverLateReplacementDegradesThenTakesOver", "TestHandoverReplacementCreatedAtItsPlannedTime",
 		"TestAWaitingCandidateIsNotFailedByStartTimeout", "TestACandidateWithNoTunnelFailsAtItsDeadline",

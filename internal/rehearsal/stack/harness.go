@@ -399,6 +399,10 @@ type DialHome struct {
 	Mode    string // "direct", "ssh" or "host-dialed"
 	Addr    string // --front-addr: the listener as the nodes see it (direct) or the gateway (ssh); empty for host-dialed, which has none because the host dials the jobs
 	KeyPath string // --front-key, ssh only: recorded, never read
+	// External is --front-addr-external, direct only: Addr is a NAT or forwarded address this host
+	// can't see on its interfaces, which up's preflight would otherwise refuse (HBEP-11, the
+	// launcher).
+	External bool
 }
 
 // upFlags are hpcburst up's flags for this dial-home mode: --front-mode always, --front-addr only when
@@ -411,6 +415,9 @@ func (dh DialHome) upFlags() []string {
 	}
 	if dh.KeyPath != "" {
 		flags = append(flags, "--front-key", dh.KeyPath)
+	}
+	if dh.External {
+		flags = append(flags, "--front-addr-external")
 	}
 	return flags
 }

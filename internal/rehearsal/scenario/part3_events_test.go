@@ -71,6 +71,7 @@ var unreachableEvents = []string{
 	"failing/WorkerRestart, InstanceRestart, RestartLoop (Instance and ModelDeployment): no part of an Instance is killed here; #146's step (d) raises WorkerRestart",
 	"failing/RegistrationTimeout, StartTimeout, TunnelNotConnected: every agent registers, and every Instance is ready well inside health.startTimeout",
 	"failing/QualificationFailed, VerificationFailed and degraded/VerificationFailed: the engine double passes its checks",
+	"degraded/CrashLoopHeld and ready/CrashLoopHoldLifted (ModelDeployment): no start fails, so no crash-loop hold begins or lifts",
 	"failing/AllocationFailed, AllocationLost, AllocationRefused, SubmittedAsOther, AllocationEndedEarly: no job fails, vanishes, is refused, renamed or ends early",
 	"degraded/IdentityUnresolved: one deployment ID per deployment, with no display-form clash",
 	"ready/ShapesFit (ModelDeployment): raised when a deployment whose shapes failed verification is changed to fit (internal/lifecycle/verify.go, shape-lift); every shape fits here from the start",

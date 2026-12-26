@@ -146,7 +146,8 @@ func TestHealthPlainLoadAndShortPrefillRestartNothing(t *testing.T) {
 
 // TestHealthRepeatedFailuresClimbLadder covers "repeated failures climb the
 // ladder in order: worker, worker, instance, instance, then the Instance fails
-// and a new Allocation is created". Each crash comes as soon as the new process
+// and a new Allocation is created", as amended by the crash-loop hold: with no
+// other Instance of its ID ready, the RestartLoop holds the ID and none is made. Each crash comes as soon as the new process
 // is live, so the controller must wait out restart.backoff (30 s): consecutive
 // restarts are 30 s apart, never closer (a ladder that ignored the backoff
 // would restart 10 s apart).
@@ -178,10 +179,16 @@ func TestHealthRepeatedFailuresClimbLadder(t *testing.T) {
 		got.Annotations[v1alpha1.RestartGenerationAnnotation(healthWorker)] != "2" || got.Annotations[v1alpha1.RestartGenerationAnnotation(v1alpha1.PartInstance)] != "2" {
 		t.Errorf("Instance %s (%s), annotations %v; want ended/RestartLoop with worker-0 2 and instance 2", got.Status.Phase, got.Status.EndReason, got.Annotations)
 	}
-	startUntil(rg, "md", 3*time.Minute, "the failed Allocation released and a new one provisioned", func() bool {
+	// The crash-loop hold (HBEP-7, Health and restarts, The crash-loop hold; #837): with no other Instance of its
+	// deployment ID ready, the RestartLoop holds the ID, so the failed Allocation is released and none replaces it.
+	startUntil(rg, "md", 3*time.Minute, "the failed Allocation released, and none made while the hold stands", func() bool {
 		_, alive := rg.allocation(alloc)
-		return !alive && len(rg.allocations("md")) == 1 && rg.submissions() == 2
+		return !alive && len(rg.allocations("md")) == 0 && rg.submissions() == 1
 	})
+	rg.run(5*time.Minute, startTick)
+	if c := rg.condition("md", v1alpha1.ConditionDegraded); len(rg.allocations("md")) != 0 || rg.submissions() != 1 || c.Reason != v1alpha1.ReasonCrashLoopHeld {
+		t.Errorf("%d Allocations, %d submissions, Degraded %s/%s; want none made, one submission, CrashLoopHeld", len(rg.allocations("md")), rg.submissions(), c.Status, c.Reason)
+	}
 }
 
 // TestHealthIgnoredTermIsKilledAfterStopGrace covers "A process that ignores TERM

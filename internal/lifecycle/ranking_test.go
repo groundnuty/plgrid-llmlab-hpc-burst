@@ -9,16 +9,16 @@ import (
 // (science-agent decision, 1 Nov 2026): when several reasons apply, the
 // condition carries the first in HBEP-7's order and its message lists every
 // one. The order is written out here by hand from the HBEP's text, never read
-// from degradedOrder. Every pair of the 12 reasons is presented, the lower one
+// from degradedOrder. Every pair of the 13 reasons is presented, the lower one
 // recorded first so that recording order cannot decide.
 func TestDegradedRankingPairs(t *testing.T) {
 	hbep7 := []string{
-		"SpecUnsupported", "PartitionTooShort", "FrontNotConfigured", "VerificationFailed",
+		"SpecUnsupported", "PartitionTooShort", "FrontNotConfigured", "VerificationFailed", "CrashLoopHeld",
 		"IdentityUnresolved", "RestartLoop", "SubmissionRejected", "NoOverlapSlot",
 		"SubmitLimitReached", "ProviderUnavailable", "ReplacementLate", "CapacityDropped",
 	}
-	if len(hbep7) != 12 {
-		t.Fatalf("%d reasons written out, HBEP-7 ranks 12", len(hbep7))
+	if len(hbep7) != 13 {
+		t.Fatalf("%d reasons written out, HBEP-7 ranks 13", len(hbep7))
 	}
 	for i, hi := range hbep7 {
 		for _, lo := range hbep7[i+1:] {
@@ -42,7 +42,7 @@ func TestDegradedRankingPairs(t *testing.T) {
 		p.degrade(r, "m")
 	}
 	_, msg := p.degradedSummary()
-	if got := strings.Count(msg, ": m"); got != 12 {
-		t.Errorf("the message lists %d reasons of 12: %q", got, msg)
+	if got := strings.Count(msg, ": m"); got != 13 {
+		t.Errorf("the message lists %d reasons of 13: %q", got, msg)
 	}
 }

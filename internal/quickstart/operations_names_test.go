@@ -47,6 +47,7 @@ var guideNames = map[string]string{
 	"PartitionTooShort":     v1alpha1.ReasonPartitionTooShort,
 	"FrontNotConfigured":    v1alpha1.ReasonFrontNotConfigured,
 	"VerificationFailed":    v1alpha1.ReasonVerificationFailed,
+	"CrashLoopHeld":         v1alpha1.ReasonCrashLoopHeld,
 	"IdentityUnresolved":    v1alpha1.ReasonIdentityUnresolved,
 	"RestartLoop":           v1alpha1.ReasonRestartLoop,
 	"SubmissionRejected":    v1alpha1.ReasonSubmissionRejected,
@@ -56,6 +57,7 @@ var guideNames = map[string]string{
 	"ReplacementLate":       v1alpha1.ReasonReplacementLate,
 	"CapacityDropped":       v1alpha1.ReasonCapacityDropped,
 	"ShapesFit":             v1alpha1.EventReasonShapesFit,
+	"CrashLoopHoldLifted":   v1alpha1.EventReasonCrashLoopHoldLifted,
 	"OwnFirst":              string(v1alpha1.RouteOwnFirst),        // a Workload's route orders, which the guide names
 	"ManagedFirst":          string(v1alpha1.RouteManagedFirst),    // (HBEP-5, Workloads, Route order)
 	"Route":                 string(v1alpha1.SessionAffinityRoute), // and its session affinity (HBEP-5, Workloads, Sticky routes)
@@ -216,7 +218,7 @@ var notCodeNames = map[string]string{
 // TestDegradedRankingPairs holds the code to the same order.
 var degradedRanking = []string{
 	v1alpha1.ReasonSpecUnsupported, v1alpha1.ReasonPartitionTooShort, v1alpha1.ReasonFrontNotConfigured,
-	v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonIdentityUnresolved, v1alpha1.ReasonRestartLoop,
+	v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonCrashLoopHeld, v1alpha1.ReasonIdentityUnresolved, v1alpha1.ReasonRestartLoop,
 	v1alpha1.ReasonSubmissionRejected, v1alpha1.ReasonNoOverlapSlot, v1alpha1.ReasonSubmitLimitReached,
 	v1alpha1.ReasonProviderUnavailable, v1alpha1.ReasonReplacementLate, v1alpha1.ReasonCapacityDropped,
 }

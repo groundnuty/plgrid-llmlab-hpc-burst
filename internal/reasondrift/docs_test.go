@@ -89,7 +89,7 @@ func TestParsesTheRealHBEPs(t *testing.T) {
 		t.Errorf("the Observers table's reasons are %v, want %v", d.ObserverReasons, want)
 	}
 	wantRanking := []string{
-		"SpecUnsupported", "PartitionTooShort", "FrontNotConfigured", "VerificationFailed",
+		"SpecUnsupported", "PartitionTooShort", "FrontNotConfigured", "VerificationFailed", "CrashLoopHeld",
 		"IdentityUnresolved", "RestartLoop", "SubmissionRejected", "NoOverlapSlot",
 		"SubmitLimitReached", "ProviderUnavailable", "ReplacementLate", "CapacityDropped",
 	}

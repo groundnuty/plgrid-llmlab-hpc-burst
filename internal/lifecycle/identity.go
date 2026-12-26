@@ -272,6 +272,9 @@ type classID struct {
 	// verification of its current ID failed on a settings contradiction or a
 	// shape that does not fit (HBEP-7, Instance start).
 	blocked string
+	// held, when set, says why provisioning in the class is held: a crash-loop hold names its current ID
+	// (HBEP-7, Health and restarts, The crash-loop hold; hold.go).
+	held string
 }
 
 // templateSHA resolves the chat template that scheme v1 hashes (HBEP-3).
