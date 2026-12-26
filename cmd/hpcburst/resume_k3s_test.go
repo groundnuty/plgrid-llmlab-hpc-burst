@@ -96,3 +96,57 @@ func TestUpResumeCarriesEveryKeptOption(t *testing.T) {
 		t.Errorf("a resume of a running stack: exit %d, %q; want the refusal of a running host", r.code, r.err)
 	}
 }
+
+// The front's mode, address and key come back in ssh and direct modes too (HBEP-11, Test plan,
+// Resuming a stopped stack: "Every option carried, ssh and direct"). The ssh run names its key by a
+// path relative to the first up's working directory and resumes from another one: the resumed
+// record holds the key's absolute path. The direct run names a local address, which the preflight
+// accepts without --front-addr-external. It runs in CI's launcher-k3s job.
+func TestUpResumeCarriesTheFrontInSSHAndDirectModes(t *testing.T) {
+	crds, err := filepath.Abs(filepath.Join("..", "..", "config", "crd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		base int
+		mode []string // the front's flags, as the first up gives them
+		want launcher.Front
+		in   func(work string) string // the first up's working directory
+	}{
+		{"ssh", 29960, []string{"--front-mode", "ssh", "--front-addr", "front.example.test", "--front-key", "dial-home-key"},
+			launcher.Front{Mode: "ssh", Addr: "front.example.test:22"}, func(work string) string { return work }},
+		{"direct", 29980, []string{"--front-mode", "direct", "--front-addr", "127.0.0.1:29995"},
+			launcher.Front{Mode: "direct", Addr: "127.0.0.1:29995"}, func(string) string { return "" }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHost(t)
+			ctl, _ := fakeController(t)
+			work := shortTmp(t, false)
+			if err := os.WriteFile(filepath.Join(work, "dial-home-key"), []byte("a stand-in for the restricted key; never read"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := h.upArgs(c.base, append(frpsArgs(t), append([]string{"--json", "--controller-bin", ctl, "--manifests", crds}, c.mode...)...)...)
+			if r := cliIn(t, c.in(work), args...); r.code != exitOK {
+				t.Fatalf("the first up exited %d: %s", r.code, r.err)
+			}
+			if r := cli(t, h.args("down")...); r.code != exitOK {
+				t.Fatalf("down exited %d: %s", r.code, r.err)
+			}
+			if r := cli(t, "up", "--resume", "--state-dir", h.dir, "--json"); r.code != exitOK {
+				t.Fatalf("up --resume exited %d: %s", r.code, r.err)
+			}
+			var st launcher.State
+			if err := json.Unmarshal([]byte(fileOf(filepath.Join(h.dir, "state.json"))), &st); err != nil {
+				t.Fatal(err)
+			}
+			want := c.want
+			if c.name == "ssh" {
+				want.KeyPath = filepath.Join(work, "dial-home-key")
+			}
+			if st.Front != want || st.Ports.Base() != c.base {
+				t.Errorf("after up --resume: front %+v, port base %d; want %+v, %d", st.Front, st.Ports.Base(), want, c.base)
+			}
+		})
+	}
+}

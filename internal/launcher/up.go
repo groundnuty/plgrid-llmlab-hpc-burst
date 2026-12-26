@@ -83,6 +83,10 @@ type UpOptions struct {
 	// MinFree is up --min-free: below it, the free space on the state directory's file system is a
 	// refusal instead of a warning. 0 means no refusal.
 	MinFree ByteSize
+	// ExactBinaries, set by up --resume (LastUp.Options), makes an empty ControllerBin or FrpsBin
+	// mean that none ran, so none is started, instead of the default found beside hpcburst or under
+	// the binary directory: a resume starts what the last start ran, and nothing more.
+	ExactBinaries bool
 
 	// supervisorArgv, set by tests only, replaces the supervisor's command line.
 	supervisorArgv []string
@@ -270,6 +274,7 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctrlBin = exactControllerBin(o, ctrlBin)
 	frontRun, err := resolveFrontRun(o.FrontConfig, o.FrontBin)
 	if err != nil {
 		return nil, err
@@ -320,7 +325,7 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 		return nil, errors.New("a front was asked for (--front-config), but no controller binary was found: the front runs under the controllers' supervisor")
 	}
 	var frpsRun *FrpsRunConfig
-	if ctrlBin != "" {
+	if ctrlBin != "" && wantsFrps(o) {
 		if frpsRun, err = resolveFrpsRun(o.BinDir, o.FrpsBin, DefaultFrpVersion); err != nil {
 			return nil, err
 		}

@@ -76,6 +76,7 @@ func TestLastUpCarriesEveryOptionBack(t *testing.T) {
 		{"Version", o.Version, ""},
 		{"ManifestsDir", o.ManifestsDir, ""},
 		{"Preflight", o.Preflight, false}, // the caller sets it
+		{"ExactBinaries", o.ExactBinaries, true},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -102,12 +103,38 @@ func TestLastUpCarriesEveryOptionBack(t *testing.T) {
 func TestLastUpMakesTheBinDirAbsolute(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	lu, err := lastUpFrom(keptState(t), "bins", false, "up", time.Now())
+	st := keptState(t)
+	st.Front.KeyPath = "keys/front" // up keeps --front-key as given
+	lu, err := lastUpFrom(st, "bins", false, "up", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := filepath.Join(dir, "bins"); lu.BinDir != want {
 		t.Errorf("bin_dir %q, want %q", lu.BinDir, want)
+	}
+	if want := filepath.Join(dir, "keys", "front"); lu.Front.KeyPath != want {
+		t.Errorf("front.key_path %q, want %q", lu.Front.KeyPath, want)
+	}
+}
+
+// A resume starts what the last start ran and nothing more: an empty controller or frps binary in
+// the file means none ran, so none is started, not the default found beside hpcburst or under the
+// binary directory. A fresh up keeps the defaults.
+func TestAResumeStartsNoBinaryTheLastStartDidNotRun(t *testing.T) {
+	resume := LastUp{Schema: lastUpSchema, BinDir: "/b", PortBase: 29800}.Options("/s")
+	if got := exactControllerBin(resume, "/found/beside/hpcburst-controller"); got != "" {
+		t.Errorf("a resume of a start with no controllers runs %q", got)
+	}
+	if wantsFrps(resume) {
+		t.Error("a resume of a start with no frps looks for frps")
+	}
+	ran := LastUp{Schema: lastUpSchema, BinDir: "/b", PortBase: 29800, ControllerBin: "/c/hpcburst-controller", FrpsBin: "/f/frps"}.Options("/s")
+	if got := exactControllerBin(ran, "/c/hpcburst-controller"); got != "/c/hpcburst-controller" || !wantsFrps(ran) {
+		t.Errorf("a resume of a start with controllers and frps: %q, frps %v", got, wantsFrps(ran))
+	}
+	fresh := UpOptions{}
+	if got := exactControllerBin(fresh, "/found/beside/hpcburst-controller"); got != "/found/beside/hpcburst-controller" || !wantsFrps(fresh) {
+		t.Errorf("a fresh up: %q, frps %v; want the defaults", got, wantsFrps(fresh))
 	}
 }
 
@@ -133,6 +160,8 @@ func TestReadLastUpRefusesWhatUpCannotRunFrom(t *testing.T) {
 	}
 	relative := good
 	relative.FrontConfig = "front.json"
+	relativeKey := good
+	relativeKey.Front.KeyPath = "keys/front"
 	otherSchema := good
 	otherSchema.Schema = 2
 	noBinDir := good
@@ -143,6 +172,7 @@ func TestReadLastUpRefusesWhatUpCannotRunFrom(t *testing.T) {
 		want string
 	}{
 		{"a relative path", relative, `front_config "front.json" is not an absolute path`},
+		{"a relative key", relativeKey, `front.key_path "keys/front" is not an absolute path`},
 		{"another schema", otherSchema, "schema 2"},
 		{"no bin dir", noBinDir, "no bin_dir"},
 		{"an unknown member", map[string]any{"schema": 1, "bin_dir": "/b", "port_base": 29800, "front": map[string]any{}, "portbase": 1}, "unknown field"},

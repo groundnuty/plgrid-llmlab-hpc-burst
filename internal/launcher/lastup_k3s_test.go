@@ -34,6 +34,7 @@ func TestResumeAfterDownStartsWithTheKeptOptions(t *testing.T) {
 		Log: testLog{t}, Preflight: true, preflightFree: plentyFree}); err != nil {
 		t.Fatal(err)
 	}
+	downOnCleanup(t, sd) // whatever runs at the end; the downs below leave nothing for it when they fail
 	lu, err := ReadLastUp(sd)
 	if err != nil {
 		t.Fatalf("a successful up kept no options: %v", err)
@@ -56,7 +57,6 @@ func TestResumeAfterDownStartsWithTheKeptOptions(t *testing.T) {
 	if _, err := Up(ctx, o); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	downOnCleanup(t, sd)
 	l, err := newLayout(sd)
 	if err != nil {
 		t.Fatal(err)
@@ -80,6 +80,17 @@ func TestResumeAfterDownStartsWithTheKeptOptions(t *testing.T) {
 			t.Fatalf("k3s pid %d did not exit after SIGKILL", pid)
 		}
 	}
+	// The kept options are read again from the file, as a resume after a crash reads them, beside the
+	// stale record.
+	if _, err := os.Stat(l.stateFile()); err != nil {
+		t.Fatalf("the crash left no stale record to replace: %v", err)
+	}
+	lu, err = ReadLastUp(sd)
+	if err != nil {
+		t.Fatalf("after a crash: %v", err)
+	}
+	o = lu.Options(sd)
+	o.ReadyTimeout, o.Log, o.Preflight, o.preflightFree = 3*time.Minute, testLog{t}, true, plentyFree
 	if _, err := Up(ctx, o); err != nil {
 		t.Fatalf("resume after a crash: %v", err)
 	}
@@ -129,7 +140,9 @@ func TestAStartThatNeverFinishedKeepsNoOptions(t *testing.T) {
 }
 
 // The kept options hold no k3s release: after an upgrade to the next minor and a down, a resume
-// starts the release the store was last written by, not the one the first up named.
+// starts the release the store was last written by, not the one the first up named; after a
+// restore of the upgrade's backup, it starts the earlier release, though the upgrade wrote the
+// file last.
 func TestResumeAfterUpgradeStartsTheStoresRelease(t *testing.T) {
 	t.Parallel()
 	bins := k3sBinDir(t)
@@ -143,7 +156,8 @@ func TestResumeAfterUpgradeStartsTheStoresRelease(t *testing.T) {
 		ReadyTimeout: 3 * time.Minute, Log: testLog{t}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Upgrade(ctx, UpgradeOptions{StateDir: sd, BinDir: bins, To: "1.36.5", ReadyTimeout: 3 * time.Minute, Grace: 20 * time.Second, Log: testLog{t}}); err != nil {
+	urep, err := Upgrade(ctx, UpgradeOptions{StateDir: sd, BinDir: bins, To: "1.36.5", ReadyTimeout: 3 * time.Minute, Grace: 20 * time.Second, Log: testLog{t}})
+	if err != nil {
 		_, _ = Down(ctx, DownOptions{StateDir: sd, Grace: 20 * time.Second, Log: testLog{t}})
 		t.Fatal(err)
 	}
@@ -164,6 +178,26 @@ func TestResumeAfterUpgradeStartsTheStoresRelease(t *testing.T) {
 	downOnCleanup(t, sd)
 	if !strings.Contains(rep.Version, "1.36.5") {
 		t.Errorf("the resume started %s; want the store's release, 1.36.5", rep.Version)
+	}
+
+	// A restore of the upgrade's backup takes the store back to 1.35.9; the file, written by the
+	// upgrade, names no release, so the next resume starts 1.35.9.
+	if _, err := Down(ctx, DownOptions{StateDir: sd, Grace: 20 * time.Second, Log: testLog{t}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(RestoreOptions{StateDir: sd, Backup: urep.Backup, Log: testLog{t}}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if lu, err = ReadLastUp(sd); err != nil || lu.WrittenBy != "upgrade" {
+		t.Fatalf("after the restore: %+v, %v; want the upgrade's file, untouched", lu, err)
+	}
+	o = lu.Options(sd)
+	o.ReadyTimeout, o.Log = 3*time.Minute, testLog{t}
+	if rep, err = Up(ctx, o); err != nil {
+		t.Fatalf("resume after the restore: %v", err)
+	}
+	if !strings.Contains(rep.Version, "1.35.9") {
+		t.Errorf("the resume after the restore started %s; want the restored store's release, 1.35.9", rep.Version)
 	}
 }
 

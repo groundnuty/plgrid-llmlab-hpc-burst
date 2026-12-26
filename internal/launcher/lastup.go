@@ -50,6 +50,8 @@ type LastUp struct {
 	// see on its interfaces (a NAT or floating address), accepted by the preflight.
 	FrontAddrExternal bool `json:"front_addr_external,omitempty"`
 
+	// ControllerBin and FrpsBin are empty when none ran: a resume then starts none (ExactBinaries),
+	// never the default found beside hpcburst or under the binary directory.
 	ControllerBin  string          `json:"controller_bin,omitempty"`
 	FrontConfig    string          `json:"front_config,omitempty"`
 	FrontBin       string          `json:"front_bin,omitempty"`
@@ -69,9 +71,15 @@ func lastUpFrom(st *State, binDir string, external bool, by string, now time.Tim
 	if err != nil {
 		return LastUp{}, fmt.Errorf("the binary directory %q: %w", binDir, err)
 	}
+	front := st.Front
+	if front.KeyPath != "" {
+		if front.KeyPath, err = filepath.Abs(front.KeyPath); err != nil {
+			return LastUp{}, fmt.Errorf("the front's key %q: %w", st.Front.KeyPath, err)
+		}
+	}
 	lu := LastUp{
 		Schema: lastUpSchema, WrittenBy: by, WrittenAt: now.UTC(),
-		BinDir: abs, PortBase: st.Ports.Base(), Nice: st.Nice, Front: st.Front, FrontAddrExternal: external,
+		BinDir: abs, PortBase: st.Ports.Base(), Nice: st.Nice, Front: front, FrontAddrExternal: external,
 		RelayKeeper: st.RelayKeeper, BulkPath: st.BulkPath, InstanceRouter: st.InstanceRouter,
 	}
 	if st.Controllers != nil {
@@ -99,7 +107,7 @@ func (lu LastUp) check() error {
 	if lu.PortBase <= 0 {
 		return fmt.Errorf("port base %d", lu.PortBase)
 	}
-	for name, p := range map[string]string{"bin_dir": lu.BinDir, "controller_bin": lu.ControllerBin, "front_config": lu.FrontConfig, "front_bin": lu.FrontBin, "frps_bin": lu.FrpsBin} {
+	for name, p := range map[string]string{"bin_dir": lu.BinDir, "controller_bin": lu.ControllerBin, "front_config": lu.FrontConfig, "front_bin": lu.FrontBin, "frps_bin": lu.FrpsBin, "front.key_path": lu.Front.KeyPath} {
 		if name == "bin_dir" && p == "" {
 			return errors.New("no bin_dir")
 		}
@@ -166,6 +174,7 @@ func (lu LastUp) Options(stateDir string) UpOptions {
 		FrontAddrExternal: lu.FrontAddrExternal,
 		ControllerBin:     lu.ControllerBin, FrontConfig: lu.FrontConfig, FrontBin: lu.FrontBin, FrpsBin: lu.FrpsBin,
 		RelayKeeper: lu.RelayKeeper, BulkPath: lu.BulkPath, InstanceRouter: lu.InstanceRouter,
+		ExactBinaries: true,
 	}
 	if lu.EventLog != nil {
 		o.EventLog = true
@@ -190,3 +199,16 @@ func (l layout) keepLastUp(st *State, binDir string, external bool, by string, l
 	}
 	return ""
 }
+
+// exactControllerBin is the controller binary a start runs: the resolved one, except on a resume
+// (ExactBinaries) whose last start ran none, where it is none, whatever is found beside hpcburst.
+func exactControllerBin(o UpOptions, resolved string) string {
+	if o.ExactBinaries && o.ControllerBin == "" {
+		return ""
+	}
+	return resolved
+}
+
+// wantsFrps is whether a start with controllers looks for frps: always, except on a resume whose
+// last start ran none.
+func wantsFrps(o UpOptions) bool { return !(o.ExactBinaries && o.FrpsBin == "") }

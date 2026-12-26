@@ -62,6 +62,11 @@ func TestUpResumeAcceptsItsFlags(t *testing.T) {
 	if !strings.Contains(r.err, "k3s") {
 		t.Errorf("the resume failed, but not on the k3s binary: %q", r.err)
 	}
+	// --min-free reaches the resume's preflight: a figure no disk has refuses there, before k3s.
+	r = cli(t, "up", "--resume", "--state-dir", dir, "--min-free", "1000000TB")
+	if r.code == 0 || !strings.Contains(r.err, "below --min-free") {
+		t.Errorf("up --resume --min-free 1000000TB: exit %d, %q; want the refusal of the free space", r.code, r.err)
+	}
 }
 
 // The front's client address for up's preflight comes from the front's own loader, so a
