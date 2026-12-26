@@ -510,3 +510,45 @@ func TestWrapTransportIsNilInProductionAndSeesEveryRequestInATest(t *testing.T) 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// RESTConfigFromKubeconfig is the one copy of the load steps, which hpcburst can-submit calls too: a valid file gives
+// its server and its credential, a file with nothing in it is an error that says so and never another API (no
+// in-cluster configuration, no default kubeconfig), and a fault is a fixed message that names the file and never holds
+// a credential of it.
+func TestRESTConfigFromKubeconfig(t *testing.T) {
+	dir := t.TempDir()
+	ok := filepath.Join(dir, "ok")
+	// https, since client-go reads the credentials of a user only for a TLS server.
+	if err := os.WriteFile(ok, []byte("apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: \"https://127.0.0.1:1\", insecure-skip-tls-verify: true}}]\n"+
+		"users: [{name: u, user: {token: "+leakTokenOne+"}}]\ncontexts: [{name: x, context: {cluster: c, user: u}}]\ncurrent-context: x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := RESTConfigFromKubeconfig(ok)
+	if err != nil {
+		t.Fatalf("a valid kubeconfig: %v", err)
+	}
+	if rc.Host != "https://127.0.0.1:1" || rc.BearerToken != leakTokenOne {
+		t.Errorf("a valid kubeconfig: server %q, token as expected %t; want its server and its token", rc.Host, rc.BearerToken == leakTokenOne)
+	}
+	empty := filepath.Join(dir, "empty")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// With KUBERNETES_SERVICE_HOST set, client-go's deferred loader would answer an empty file with the in-cluster
+	// configuration of a pod; this loader must not.
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "443")
+	_, err = RESTConfigFromKubeconfig(empty)
+	if err == nil || !strings.Contains(err.Error(), "holds no configuration") || !strings.Contains(err.Error(), empty) {
+		t.Errorf("an empty file: %v, want it to hold no configuration, naming the file", err)
+	}
+	dup := duplicateUserKubeconfig(t, dir)
+	_, err = RESTConfigFromKubeconfig(dup)
+	if err == nil || !strings.Contains(err.Error(), "is not a valid kubeconfig") {
+		t.Fatalf("two users of one name: %v", err)
+	}
+	lacks(t, "the error", err.Error(), leakTokenOne, leakTokenTwo)
+	if _, err := RESTConfigFromKubeconfig(filepath.Join(dir, "absent")); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("a missing file: %v", err)
+	}
+}

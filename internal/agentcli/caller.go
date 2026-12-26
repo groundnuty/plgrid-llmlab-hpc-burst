@@ -73,21 +73,9 @@ func loadCaller(ctx context.Context, flagPath string, env Env, stderr io.Writer)
 	if strings.ContainsRune(path, os.PathListSeparator) {
 		return nil, usageError{errors.New("KUBECONFIG names more than one file: give --kubeconfig <file> with the one to use")}
 	}
-	cfg, err := clientcmd.LoadFromFile(path)
+	rc, ns, err := loadKubeconfig(path)
 	if err != nil {
-		return nil, kubeconfigFault(path, err)
-	}
-	if err := resolveCredentialPaths(cfg, path); err != nil {
-		return nil, kubeconfigUnusable(path)
-	}
-	cc := clientcmd.NewDefaultClientConfig(*cfg, &clientcmd.ConfigOverrides{})
-	rc, err := cc.ClientConfig()
-	if err != nil {
-		return nil, kubeconfigUnusable(path)
-	}
-	ns, _, err := cc.Namespace()
-	if err != nil {
-		return nil, kubeconfigUnusable(path)
+		return nil, err
 	}
 	rc.Timeout, rc.UserAgent = requestTimeout, "hpcburst"
 	wrapTransport(rc, env.WrapTransport)
@@ -113,6 +101,43 @@ func loadCaller(ctx context.Context, flagPath string, env Env, stderr io.Writer)
 		return nil, fmt.Errorf("make the API client: %w", err)
 	}
 	return &caller{c: c, user: user, groups: groups, namespace: ns}, nil
+}
+
+// RESTConfigFromKubeconfig turns the one kubeconfig file at path into a client configuration, as loadCaller does
+// for a command's caller: the file is loaded by itself, not through client-go's default loading rules, which fall
+// back to ~/.kube/config and to the in-cluster configuration, so a file that is empty is an error and never
+// another API; the credential files it names are resolved against its own directory; and a fault is reported by
+// the fixed messages of kubeconfigFault and kubeconfigUnusable, never by the text of client-go's error, which can
+// quote the file and so the caller's credentials. It sets no timeout and no user agent. It is the one copy of these
+// steps: loadCaller and hpcburst can-submit both call it.
+func RESTConfigFromKubeconfig(path string) (*rest.Config, error) {
+	rc, _, err := loadKubeconfig(path)
+	return rc, err
+}
+
+// loadKubeconfig is RESTConfigFromKubeconfig and the namespace of the kubeconfig's current context, which
+// loadCaller needs too.
+func loadKubeconfig(path string) (*rest.Config, string, error) {
+	cfg, err := clientcmd.LoadFromFile(path)
+	if err != nil {
+		return nil, "", kubeconfigFault(path, err)
+	}
+	if err := resolveCredentialPaths(cfg, path); err != nil {
+		return nil, "", kubeconfigUnusable(path)
+	}
+	cc := clientcmd.NewDefaultClientConfig(*cfg, &clientcmd.ConfigOverrides{})
+	rc, err := cc.ClientConfig()
+	if err != nil {
+		if clientcmd.IsEmptyConfig(err) {
+			return nil, "", kubeconfigFault(path, err)
+		}
+		return nil, "", kubeconfigUnusable(path)
+	}
+	ns, _, err := cc.Namespace()
+	if err != nil {
+		return nil, "", kubeconfigUnusable(path)
+	}
+	return rc, ns, nil
 }
 
 // kubeconfigFault is the message for a kubeconfig that cannot be read or parsed. It names the file and the kind

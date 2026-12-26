@@ -9,6 +9,7 @@
 //	hpcburst down    [flags]   stop the recorded processes and confirm nothing listens
 //	hpcburst identity add|renew NAME [flags]   make an agent's identity, or give it a new token
 //	hpcburst accounting [flags] total the billed units of the accounting records and the live Allocations per grant
+//	hpcburst can-submit [flags] say whether anything of the stack can still submit a job or still holds one (exit 0 safe, 1 unsafe, 3 unknown)
 //	hpcburst scale|end|release   create an Operation that lowers capacity, show its plan, and ask to confirm it
 //	hpcburst confirm|approve OPERATION --plan ID   confirm a plan as its owner, or approve it as an approver
 //	hpcburst approvals|operation   list what the caller may approve, or show an Operation's plan and report
@@ -22,7 +23,7 @@
 // up also starts the controllers' supervisor, a hidden "hpcburst supervise" process that keeps
 // hpcburst-controller running and restarts it when it exits.
 //
-// Exit codes: 0 success, 1 failure (status: unhealthy), 2 usage error, 3 (status only) stopped,
+// Exit codes: 0 success, 1 failure (status: unhealthy; can-submit: unsafe), 2 usage error, 3 (status) stopped or (can-submit) unknown,
 // 4 (up only) the host is up and left running, but an agent build or frpc build that a
 // PlatformProfile partition needs is missing or does not match its pin (or the check could not
 // read the profiles): fix the builds (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds) and
@@ -53,7 +54,7 @@ const (
 	exitStopped   = 3
 	exitBuilds    = 4
 	envBinDir     = "HPCBURST_BIN_DIR"
-	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|accounting|scale|end|release|confirm|approvals|approve|operation|inventory|version> [flags]  (hpcburst <command> -h lists a command's flags)"
+	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|accounting|can-submit|scale|end|release|confirm|approvals|approve|operation|inventory|version> [flags]  (hpcburst <command> -h lists a command's flags)"
 	stateDirUsage = "state directory (default $XDG_STATE_HOME/hpcburst, or ~/.local/state/hpcburst)"
 	binDirUsage   = "directory with the pinned k3s binaries, as hack/fetch-k3s.sh lays them out (default $" + envBinDir + ", or $XDG_CACHE_HOME/hpcburst/k3s, or ~/.cache/hpcburst/k3s)"
 )
@@ -88,6 +89,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdIdentity(ctx, args[1:], stdout, stderr)
 	case "accounting":
 		return cmdAccounting(ctx, args[1:], stdout, stderr)
+	case "can-submit":
+		return cmdCanSubmit(ctx, args[1:], stdout, stderr)
 	case "scale":
 		return cmdAgent(ctx, args, stdout, stderr)
 	case "end":
