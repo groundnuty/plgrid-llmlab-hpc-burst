@@ -278,7 +278,8 @@ Every field of the CRDs is camelCase, as the Kubernetes API conventions ask (own
 `hpcburst` (`cmd/hpcburst`, code in `internal/launcher`) starts and supervises the single-user control-plane host of HBEP-11: the pinned k3s as the invoking user, with `server --rootless --disable-agent` and SQLite. It supports Linux only, because every health and stop decision is tied to `/proc`.
 
 ```
-hpcburst up      --state-dir D --port-base 29220 [--version V] [--manifests DIR] [--front-mode direct|ssh --front-addr HOST[:PORT] [--front-key FILE] | --front-mode host-dialed] [--controller-bin PATH] [--front-config FILE [--front-bin PATH]]
+hpcburst up      --state-dir D --port-base 29220 [--version V] [--manifests DIR] [--front-mode direct|ssh --front-addr HOST[:PORT] [--front-key FILE] | --front-mode host-dialed] [--controller-bin PATH] [--front-config FILE [--front-bin PATH]] [--front-addr-external] [--min-free SIZE]
+hpcburst up      --resume --state-dir D [--ready-timeout T] [--json] [--min-free SIZE]
 hpcburst status  --state-dir D [--json] [--no-api]
 hpcburst upgrade --state-dir D --to V
 hpcburst restore --state-dir D --backup D/backups/<backup>

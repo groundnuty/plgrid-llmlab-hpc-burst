@@ -29,8 +29,10 @@ import (
 )
 
 // portsRouter: #454's block is 28360-28379; hpcburst up takes base to base+12, and with --event-log (#710)
-// base+16 and base+17, 28376 and 28377: the front's client and dial-home listeners are 28373 and 28374.
-var portsRouter = stack.Ports{Base: 28360, ClientAddr: "127.0.0.1:28373", DialHomeListen: "127.0.0.1:28374"}
+// base+16 and base+17, 28376 and 28377, keeping base+13 to base+15 for the bulk path whether or not it runs
+// (HBEP-11), which up's preflight refuses as a client address: the front's client and dial-home listeners
+// are 28378 and 28379.
+var portsRouter = stack.Ports{Base: 28360, ClientAddr: "127.0.0.1:28378", DialHomeListen: "127.0.0.1:28379"}
 
 // pinnedEnvoy is Envoy 1.40.2's published release sum for this machine's architecture, written out as
 // envoy-pins.txt carries it.

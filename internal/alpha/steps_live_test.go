@@ -228,7 +228,9 @@ func liveWorld(cfg Config) (world, error) {
 			Front:  filepath.Join(cfg.BuildDir, "bin", "hpcburst-front"),
 			K3sDir: cfg.BinDir, Frps: filepath.Join(cfg.BinDir, "frps"), Frpc: filepath.Join(cfg.BinDir, "frpc"), Repo: repo},
 		place: place,
-		dh:    stack.DialHome{Mode: cfg.DialHomeMode, Addr: cfg.DialHomeAddr, KeyPath: cfg.DialHomeKey},
+		// In direct mode the address the jobs dial is the operator's, often a gateway's forwarded port that this host can't see on
+		// its interfaces, so up's preflight is told so (HBEP-11, the launcher: --front-addr-external).
+		dh:    stack.DialHome{Mode: cfg.DialHomeMode, Addr: cfg.DialHomeAddr, KeyPath: cfg.DialHomeKey, External: cfg.DialHomeMode == "direct"},
 		ports: portsFor(cfg.Row.Name, livePorts(cfg.DialHomeListen)), env: stack.CleanEnv(),
 		objects: objects, managed: managed, provider: r.Cluster, cluster: r.Cluster, qos: r.QOS, md: &md, profile: pp.Spec,
 		controlDir: cfg.ControlDir, hostLock: cfg.HostLock, matchEngine: matchEngine, gpuModel: gpuModel, notReported: notReported,

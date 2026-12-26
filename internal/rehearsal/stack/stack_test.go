@@ -449,6 +449,8 @@ func TestDialHomeFlagsPerMode(t *testing.T) {
 	}{
 		{"direct", DialHome{Mode: "direct", Addr: "front.example.test:8443"},
 			[]string{"--front-mode", "direct", "--front-addr", "front.example.test:8443"}, `"dialHomeListen":"127.0.0.1:29714",`},
+		{"direct, external", DialHome{Mode: "direct", Addr: "front.example.test:8443", External: true},
+			[]string{"--front-mode", "direct", "--front-addr", "front.example.test:8443", "--front-addr-external"}, `"dialHomeListen":"127.0.0.1:29714",`},
 		{"ssh", DialHome{Mode: "ssh", Addr: "gateway.example.test:22", KeyPath: "/example/key"},
 			[]string{"--front-mode", "ssh", "--front-addr", "gateway.example.test:22", "--front-key", "/example/key"}, ""},
 		{"host-dialed", DialHome{Mode: "host-dialed"}, []string{"--front-mode", "host-dialed"}, ""},
