@@ -282,6 +282,36 @@ A small k3s cluster. Controllers and the front may run as pods there; models nev
 - The controller refuses a file that others can read or that its user does not own. It then sets the condition `CredentialsInvalid` on the Provider and makes no provider call.
 - No credential is copied into an object, an event, a log or a command line (HBEP-1, Content rules; HBEP-4).
 
+### Can anything still submit: `hpcburst can-submit` (beta)
+
+Added 2026-12-26 (#834). One launcher command says whether anything of this host's stack can still submit a job, and lists what can. It is the check an operator makes before leaving a stack unattended or giving a Provider back, which the Sano service of December 2026 made by hand. It runs on the control-plane host, because it reads each Provider's queue with the Provider's own credentials, which only that host holds (Credentials).
+
+    hpcburst can-submit [--state-dir DIR | --kubeconfig FILE] [-n NS | -A] [--json]
+
+**What it reads, and nothing else.**
+- From the API (the state directory's kubeconfig, else `--kubeconfig`): every ModelDeployment, Instance, Allocation and Provider in the namespaces (`-n`, or every namespace with `-A`), and the Operations not finished.
+- From each cluster Provider: its queue listing of the calling user's jobs (HBEP-4, Core operations), through the Provider's own batch connection and credentials file. Only held, pending and running jobs count; the listing also returns recently ended ones, which are not counted. A managed Provider (HBEP-5) has no queue: it is not read, and not counted as not read. The file is read as the controller reads it: refused if another user owns it or others can read it, and never copied, printed or put on a command line. A Provider whose queue cannot be read is reported as not read.
+
+**What it writes: nothing.** It creates, changes, deletes and cancels nothing, on the API or on any cluster.
+
+**What can submit.** Each ModelDeployment is classified by the lifecycle controller's own test of whether it may provision at all, not by a rule of the command's: the controller creates no Allocation (no primary, extra, hedge member or successor) for a deployment that is gone, managed, being deleted, at `spec.instances` 0, or past its `endTime` (`internal/lifecycle/reconcile.go`, `shutsDown`, on which `canProvision` gates). That test becomes one exported function, which the controller and the command both call. So a deployment is one of:
+- **shut down**, with its reason: held (`spec.instances` 0), ended (past its `endTime`), being deleted, or managed (HBEP-5; it submits no job);
+- **windowed**: not shut down, with an `endTime` ahead; it can submit until then, and the command prints the time;
+- **able to submit**: not shut down, with no `endTime`. A spec the controller refuses for now counts here, since fixing it lets it submit.
+A stopped controller submits nothing while stopped, and submits again once restarted, so the classification reads the specs, not the controller's state. The command also lists what holds a GPU without submitting: Allocations not ended (with their tags), kept Allocations with no Instance (HBEP-7, Retention), and confirmed Operations not finished (HBEP-10).
+
+**Jobs, by exact tag.** Each Provider's queue is matched against each of the stack's Allocations' tags exactly (HBEP-3, Allocation and job identity; `ListByTag` matches the whole name), never by a prefix: two stacks with a Provider of the same name share the prefix `hb-<provider>-`, and only the tag's hash tells their jobs apart. A held, pending or running job with one of the stack's tags is a live job of the stack. A held, pending or running job whose name has the tag's shape (`hb-<name>-<12 hex>`) but matches none of the stack's Allocations is listed and makes the verdict UNKNOWN, never SAFE: it may be this stack's job whose Allocation is gone (an orphan, which HBEP-10's inventory reports only at stable) or another stack's. Any other name is not the framework's and is not counted.
+
+**Verdict and exit codes.**
+- `0` SAFE: every deployment shut down, no live Instance, no Allocation not ended, no live job of the stack, no tag-shaped job unmatched, and every part read.
+- `1` UNSAFE: something can still submit, or a job of the stack is held, pending or running. Each is listed: the deployment and when its window ends, the Instance, the Allocation, or the job by its tag.
+- `2` a usage error.
+- `3` UNKNOWN: a part not read (the API, a Provider's credentials, a Provider's queue) or a tag-shaped job unmatched. UNKNOWN is never SAFE. (`hpcburst status`'s 3, "stopped", is another command's.)
+
+**Output.** Text by default: a line per deployment with its class, the live Instances, the Allocations not ended, each Provider's queue (read or not, and the jobs it matched), and the verdict with its reasons. `--json` gives `{"schemaVersion": 1, "canSubmit": ...}` with the same parts and `"verdict": "safe" | "unsafe" | "unknown"`.
+
+**Test plan.** Dry tests through the command on a population that includes a deployment that can still submit (`instances: 1`, a far `endTime`), a windowed one, a held one, an ended one, a live job of the stack, a job of another name under the same login (ignored), a tag-shaped job of another stack (UNKNOWN), and a Provider whose queue cannot be read (UNKNOWN). A population that cannot produce an UNSAFE verdict proves nothing and does not count. A guard test checks that the command calls no API write and no cluster call but the queue listing.
+
 ### Durable event log
 
 Not in alpha. Status conditions are the level truth, and Kubernetes Events are a best-effort mirror. In beta, with `up --event-log`, it is NATS JetStream, embedded in a process of its own outside the API store, which the launcher supervises (Single-user host; amended 2026-11-16). It is HBEP-8's (HBEP-8, The durable log): typed events, kept for the grant, and a rolling copy of the latest usage records, while the usage files stay the record. HBEP-10's subscriptions over it come at stable.
@@ -478,6 +508,7 @@ The control plane replaces the files and scripts that held www-2027's state: per
 - 2026-11-17: erratum (the science agent's rulings on #661): the estimates' field manager is one per Provider, `hpcburst-provider-<provider>`.
 - 2026-11-18: amendment from HBEP-764: the Workload kind.
 - 2026-11-19: amendment from HBEP-764: a Workload's `sessionAffinity` and `pinTTL`.
+- 2026-12-26: amendment (#834): `hpcburst can-submit`, a read-only launcher command that says whether anything can still submit a job.
 
 ## Amendments
 
@@ -558,3 +589,4 @@ The control plane replaces the files and scripts that held www-2027's state: per
 - **2026-11-16: HBEP-8's durable log** (Open questions 4; Single-user host; Durable event log; Test plan; Operational readiness 5 and 6; Prior art). An amendment with HBEP-8's of the same day, merged before the code. With `up --event-log` (proposed; opt-in in beta, its default decided at stable), the launcher starts and supervises `hpcburst-controller eventlog`, NATS JetStream embedded, before the controllers and the front. It caps each stream at 2 GiB by default, and starts the log only when the caps and the upgrade's one copy fit above a 15 GB floor; otherwise it starts the control plane without the log, loudly, and starts the log once the space allows (the science agent's decisions, 16 Nov 2026, as sizing, and on the Fable review of PR #615). It writes a mode-600 configuration with `sync_interval: always` and a token, keeps the store under `<state>/eventlog/`, binds loopback ports at base+16 and base+17, judges health by a pidfd and `/healthz`, restarts the log when it exits, and stops it after everything else. The upgrade's backup replaces its previous copy of the log's store beside the SQLite file, under the same floor, and `restore` puts both back. Before, the log was a candidate, the launcher ran none, and the block ended at base+12, or base+15 with the bulk path.
 - **2026-11-18: the Workload kind** (API; the capacity guard; the agent role; the front's watches). An amendment from HBEP-764 and the owner's decision of 18 Nov 2026 to declare workloads as a new resource kind, revised by its review round (PR #769). A namespaced Workload holds one class of a study's requests, which ModelDeployments name in `spec.workloads`. The front watches Workloads, agents create and update them, and the capacity guard accepts an agent's edit of `spec.workloads`, which routes only. Before, the API had no kind for a study's workloads.
 - **2026-11-19: a Workload's sticky routes** (API). An amendment from HBEP-764's R9: a Workload gains `sessionAffinity` (`Route` or absent), `pinTTL` (1 h to 7 days, 12 h by default) and `maxPins` (100,000 by default), for HBEP-5's sticky routes. Before, a Workload had no session affinity field.
+- **2026-12-26: `hpcburst can-submit`** (Can anything still submit, new). An amendment for #834, by the science agent's rulings of 26 Dec 2026. A read-only launcher command classifies every ModelDeployment by the lifecycle controller's own shutdown test, exported for both (shut down: held, ended, being deleted or managed; windowed; able to submit), lists the live Instances and the Allocations not ended, and reads each cluster Provider's queue with its own credentials, counting held, pending and running jobs matched by each Allocation's exact tag. SAFE needs every part read and nothing able to submit; a tag-shaped job that matches no Allocation is UNKNOWN (exit 3), never SAFE. Before, no command said whether a stack could still submit.
