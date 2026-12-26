@@ -174,7 +174,7 @@ func TestReasoningTextIsNeverJudged(t *testing.T) {
 		})
 	}
 	c, _ := doubleWith(t, "", nil, reply, WithReasoning(true))
-	if err := c.toolCallCheck(context.Background(), testGreedy); err == nil || reasonOf(err) == agentapi.ReasonReasoningBudgetExhausted {
+	if err := c.toolCallCheck(context.Background(), testGreedy, shapes.OutputTypical); err == nil || reasonOf(err) == agentapi.ReasonReasoningBudgetExhausted {
 		t.Errorf("toolCallCheck = %v, want a failure for the missing call that is not ReasoningBudgetExhausted (the reply stopped)", err)
 	}
 	if _, err := c.behaviourCheck(context.Background(), testGreedy, agentapi.QualifyRequest{Shapes: shapes}); err == nil || !strings.Contains(err.Error(), "empty") {
@@ -319,9 +319,14 @@ func TestBehaviourCheckContextFloor(t *testing.T) {
 
 // When the engine truly has no room at the typical context, the request is
 // refused by the engine and the check fails with its error, not an error of its
-// own about room.
+// own about room. The window here (50 tokens) is smaller than the typical
+// context's prompt (60 tokens and the template's overhead), so the engine
+// refuses the prompt itself. A window that only the budget exceeded (4,000
+// against 64 + 4,096) gave a refusal too until the budget was capped at
+// max_model_len (#834); it is now served, the engine limiting the output to
+// what the prompt leaves.
 func TestBehaviourCheckAtTheFloorFailsWithTheEnginesError(t *testing.T) {
-	c, _ := doubleWith(t, "", func(c *enginedouble.Config) { c.MaxModelLen = 4000 }, nil, WithReasoning(true))
+	c, _ := doubleWith(t, "", func(c *enginedouble.Config) { c.MaxModelLen = 50 }, nil, WithReasoning(true))
 	run, err := c.behaviourCheck(context.Background(), testGreedy, agentapi.QualifyRequest{Shapes: shapes})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "no room") {
 		t.Errorf("error %v, want the engine's HTTP 400", err)
