@@ -70,6 +70,8 @@ const (
 	RecordIdentity     = "identity"
 	RecordVerification = "verification"
 	RecordAccounting   = "accounting"
+	// RecordCrashLoopHold: a crash-loop hold on one deployment ID (HBEP-7, Health and restarts, The crash-loop hold).
+	RecordCrashLoopHold = "crash-loop-hold"
 )
 
 // Annotation keys on an Allocation (HBEP-11, The Allocation's record). The
@@ -229,6 +231,18 @@ const IdentityRecordPrefix = "id-"
 // VerificationRecordPrefix starts the name of a verification record,
 // ver-<instance UID>-<generation> (HBEP-7, Instance start).
 const VerificationRecordPrefix = "ver-"
+
+// CrashLoopHoldRecordPrefix begins a crash-loop hold record's name: crash-loop-hold-<failed Instance UID> (HBEP-7,
+// The crash-loop hold).
+const CrashLoopHoldRecordPrefix = "crash-loop-hold-"
+
+// AnnotationLiftCrashLoopHold, on a ModelDeployment, is the operator's lift of a crash-loop hold: its value names a hold record
+// of the held deployment ID. A value naming no unlifted record lifts nothing (HBEP-7, The crash-loop hold).
+const AnnotationLiftCrashLoopHold = Group + "/lift-crash-loop-hold"
+
+// AnnotationCrashLoopHoldLifted, on a crash-loop hold record, marks it lifted, with the cause and the time: a ControllerRevision's data
+// never changes (HBEP-11), so the lift is metadata. The lifecycle controller writes it (HBEP-7, The crash-loop hold).
+const AnnotationCrashLoopHoldLifted = Group + "/crash-loop-hold-lifted"
 
 // AccountingRecordPrefix starts the name of an accounting record,
 // acct-<Allocation UID> (HBEP-8, Provider accounting).

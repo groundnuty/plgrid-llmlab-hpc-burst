@@ -188,6 +188,10 @@ func (p *pass) fail(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, m
 // (HBEP-8, Allocation events, No job ID, path or name in a note).
 func (p *pass) failNoted(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, note string) error {
 	p.r.Recorder.Event(in, nil, eventFailing, reason, note)
+	// A crash-loop hold's record is written before the end, so a crash between the two never loses it (hold.go).
+	if err := p.recordHold(in, reason); err != nil {
+		return err
+	}
 	return p.end(in, alloc, reason, msg, true)
 }
 

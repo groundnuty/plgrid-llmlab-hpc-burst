@@ -27,12 +27,12 @@ import (
 	afake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi/fake"
 )
 
-// The amendment's proposed names, written out here (the code adds them to api/v1alpha1).
+// The names the rows read, written out here from the amendment (PR #837), never taken from the code.
 const (
-	holdReason         = "Held"
-	holdLiftedReason   = "HoldLifted"
-	holdRecordKind     = "hold"
-	holdLiftAnnotation = v1alpha1.Group + "/lift-hold"
+	holdReason         = "CrashLoopHeld"
+	holdLiftedReason   = "CrashLoopHoldLifted"
+	holdRecordKind     = "crash-loop-hold"
+	holdLiftAnnotation = v1alpha1.Group + "/lift-crash-loop-hold"
 	// holdWatch is how long a row watches a hold: on main the next start of a failed deployment comes within one pass,
 	// and three failures in a class pause it for at most restart.window, so 30 minutes would see several.
 	holdWatch = 30 * time.Minute
@@ -103,7 +103,7 @@ func holdShows(t *testing.T, rg *rig, failed string) {
 	}
 	var held int
 	for _, e := range rg.rec.Find(eventDegraded, holdReason) {
-		if e.Kind == "ModelDeployment" && e.Name == "md" {
+		if strings.HasSuffix(e.Kind, "ModelDeployment") && e.Name == "md" {
 			held++
 		}
 	}
@@ -260,10 +260,20 @@ func TestHoldANewServingSpecLiftsTheHold(t *testing.T) {
 	rg, _ := holdAfterFailedQualification(t)
 	holdNothingNew(t, rg, holdSnapshot(rg), 5*time.Minute)
 	rg.engine = func(string) afake.Engine { return afake.Engine{} }
+	before := rg.instances("md")[0].Spec.DeploymentID
 	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) {
-		md.Spec.Source.Served.Flags = append(md.Spec.Source.Served.Flags, v1alpha1.EngineFlag{Name: "max-num-seqs", Value: "8"})
+		// A serving flag, a deployment-ID input, that the engine double's verification accepts (identity_test.go).
+		md.Spec.Source.Served.Flags = append(md.Spec.Source.Served.Flags, v1alpha1.EngineFlag{Name: "dtype", Value: "bfloat16"})
 	})
 	startUntil(rg, "md", 10*time.Minute, "a ready Instance on the new spec", func() bool { return rg.readyCount("md") == 1 })
+	for _, in := range rg.instances("md") {
+		if in.Status.Phase == v1alpha1.InstanceReady && in.Spec.DeploymentID == before {
+			t.Fatalf("the ready Instance %s runs the held ID %s; the row needs a new spec's", in.Name, before.Display())
+		}
+	}
+	if n := len(rg.rec.Find(eventReady, holdLiftedReason)); n != 1 {
+		t.Errorf("%d %s/%s events, want 1", n, eventReady, holdLiftedReason)
+	}
 }
 
 // A changed workload shape lifts a failed first start's hold: the next start tries the new shapes.

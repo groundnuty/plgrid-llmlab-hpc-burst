@@ -462,7 +462,8 @@ func (p *pass) prepareServed() error {
 			p.degrade(v1alpha1.ReasonVerificationFailed, "provisioning in class %s/%s is stopped until %s: %s", c.class.GPUModel, c.class.CPUArch, lifts, blocked)
 		}
 	}
-	return nil
+	// The crash-loop holds are read once the classes' current IDs are known (hold.go).
+	return p.applyHolds()
 }
 
 // pvOf returns the view of an object's Provider, by its provider label; nil

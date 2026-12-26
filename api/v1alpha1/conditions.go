@@ -78,6 +78,11 @@ const (
 	// shape misfit stops it until the spec or the workload's resolved shapes
 	// change (science-agent ruling, 31 Oct 2026).
 	ReasonVerificationFailed = "VerificationFailed"
+	// ReasonCrashLoopHeld: a class's current deployment ID is held after a failed first start or a RestartLoop while no
+	// Instance of it was ready: no Allocation and no Instance is created on it until an Instance of it becomes
+	// ready, the serving spec or the workload changes, or the operator lifts it (HBEP-7, Health and restarts, The
+	// crash-loop hold). The message names the trigger, the failed Instance, the held ID and what lifts the hold.
+	ReasonCrashLoopHeld = "CrashLoopHeld"
 	// ReasonSubmissionRejected: the provider's last attempt was Rejected; the
 	// message carries the scheduler's reason. A refusal for a full submit
 	// limit shows as ReasonSubmitLimitReached instead (HBEP-7, Provisioning).
@@ -375,6 +380,10 @@ const ReasonAgentRegistered = "AgentRegistered"
 // a ModelDeployment when a shape-misfit stop lifts, because the workload's
 // resolved shapes now fit (HBEP-7, Verification).
 const EventReasonShapesFit = "ShapesFit"
+
+// EventReasonCrashLoopHoldLifted is the ready event the lifecycle controller raises on a ModelDeployment when a crash-loop
+// hold lifts, saying what lifted it (HBEP-7, Health and restarts, The crash-loop hold).
+const EventReasonCrashLoopHoldLifted = "CrashLoopHoldLifted"
 
 // EventReasonTunnelOrphaned is the degraded event the lifecycle controller
 // raises when frps lists an online proxy whose name is no current Instance's
