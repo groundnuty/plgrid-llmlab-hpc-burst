@@ -1,0 +1,677 @@
+package main
+
+// hpcburst can-submit: can anything of this host's stack still submit a job, or still hold one (HBEP-11, Can
+// anything still submit: hpcburst can-submit, beta; issue #834)? This file is the command line, the reads, the
+// classification and the report. It reads the API (every namespace) and, for each cluster Provider, its queue
+// listing through the Provider's own credentials, and it writes nothing: no API write, and no cluster call but
+// the queue listing. What decides whether a deployment may still provision is internal/deploymentspec's
+// ShutsDown, the lifecycle controller's own test; nothing here has a second copy of it.
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/sshrun"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
+)
+
+// canSubmitUsage is the help of hpcburst can-submit.
+const canSubmitUsage = `usage: hpcburst can-submit [--state-dir DIR | --kubeconfig FILE] [--json]
+
+Says whether anything of this host's stack can still submit a job, or still holds one. It reads the API with
+the host's kubeconfig (<state-dir>/kubeconfig), or the one --kubeconfig names, in every namespace: the
+ModelDeployments, Instances, Allocations and Operations, and the Providers with their PlatformProfiles. For each
+cluster Provider it reads the queue listing of the calling user's jobs through the Provider's own credentials
+file (read as the controller reads it), so it runs on the control-plane host; a managed Provider has no queue. It
+writes nothing: no API object, and no command on a cluster but the queue listing.
+
+A ModelDeployment is shut down (held, ended, being deleted or managed), windowed (it can submit until its
+endTime) or able to submit (no endTime). An Instance is live until its phase is ended; an Allocation is live
+unless it is Ended, Failed, Lost or Refused and no job of it is completing. A job is the stack's when its name is
+exactly the job tag of one of the stack's Allocations, and live unless the scheduler reports a final state and the
+job is not completing. A live job whose name has the shape of a tag but matches none of the stack's Allocations
+is listed and makes the verdict UNKNOWN: it may be this stack's job whose Allocation is gone, or another stack's.
+Any other name is not the framework's and is not counted.
+
+Exit codes: 0 SAFE (every deployment shut down, nothing live, every part read), 1 UNSAFE (something can submit
+or is live; it wins over UNKNOWN), 3 UNKNOWN (nothing UNSAFE, but a part could not be read or a tag-shaped live
+job is unmatched; never SAFE), 2 a usage error. --json prints {"schemaVersion": 1, "canSubmit": {...}} with the
+same parts and "verdict": "safe", "unsafe" or "unknown".`
+
+// canSubmitHeading is the first line of the text report.
+const canSubmitHeading = "Can anything of this host's stack still submit a job, or still hold one?"
+
+// Verdicts of the report; the exit code follows them.
+const (
+	verdictSafe    = "safe"
+	verdictUnsafe  = "unsafe"
+	verdictUnknown = "unknown"
+
+	// exitUnsafe and exitUnknown are can-submit's own: 1 is UNSAFE (a fact that something can submit or is
+	// live), and 3 is UNKNOWN. hpcburst status's 3, stopped, is another command's.
+	exitUnsafe  = exitFail
+	exitUnknown = 3
+)
+
+// canSubmitQueueTimeout bounds one Provider's whole queue read: the connection and the listing.
+const canSubmitQueueTimeout = 2 * time.Minute
+
+// queueLister is what the command needs of a Provider's batch connection: the queue listing of the calling
+// user's jobs. *slurm.Batch implements it.
+type queueLister interface {
+	Queue(ctx context.Context) ([]provider.Job, error)
+}
+
+// queueOpener makes the queue reader of one cluster Provider from its validated profile and credentials, which
+// the command has read as the Provider's controller reads them (slurm.ProfileReader). The caller closes the
+// Closer. It is the command's one seam to a cluster: production builds the controller's ssh batch (sshQueueOpener),
+// a test hands it slurm.NewBatch over a fakeslurm session.
+type queueOpener func(v slurm.Validated) (queueLister, io.Closer, error)
+
+type nopCloser struct{}
+
+func (nopCloser) Close() error { return nil }
+
+// sshQueueOpener returns the production opener: per Provider an ssh transport (one master per login node and
+// credential file, under a control directory of this run's own, so it never shares the controller's master) and
+// a slurm.Batch over it, as the Provider controller builds one (providerctl.SSHPlatform). Every read is fresh.
+// done removes the control directory; call it after the last Close.
+func sshQueueOpener() (open queueOpener, done func()) {
+	dir := ""
+	open = func(v slurm.Validated) (queueLister, io.Closer, error) {
+		if dir == "" {
+			base := os.Getenv("XDG_RUNTIME_DIR")
+			if !filepath.IsAbs(base) {
+				base = os.TempDir()
+			}
+			d, err := os.MkdirTemp(base, "hpcburst-cs-")
+			if err != nil {
+				return nil, nil, fmt.Errorf("make the ssh control directory: %w", err)
+			}
+			dir = d
+		}
+		t, err := sshrun.New(sshrun.Options{Name: "can-submit-" + v.Settings.Provider, Config: v.SSH, ControlDir: dir, MaxConcurrent: 1})
+		if err != nil {
+			return nil, nil, fmt.Errorf("the ssh transport: %w", err)
+		}
+		fresh := slurm.Options{PollInterval: time.Nanosecond, BusyInterval: time.Nanosecond}
+		return slurm.NewBatch(t, v.Profile, v.Settings, fresh), t, nil
+	}
+	done = func() {
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
+	}
+	return open, done
+}
+
+// canSubmitInput is what a run reads from: the API (or why there is none), the opener of cluster queues and the
+// clock, read once.
+type canSubmitInput struct {
+	Client    client.Reader
+	ClientErr error
+	Open      queueOpener
+	Now       time.Time
+}
+
+func cmdCanSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flags("can-submit", stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, canSubmitUsage)
+		fs.PrintDefaults()
+	}
+	var sd, kubeconfig string
+	var asJSON bool
+	fs.StringVar(&sd, "state-dir", "", stateDirUsage)
+	fs.StringVar(&kubeconfig, "kubeconfig", "", "kubeconfig to read with (default <state-dir>/kubeconfig, the host's)")
+	fs.BoolVar(&asJSON, "json", false, "print the result as JSON")
+	if code, done := parse(fs, args); done {
+		return code
+	}
+	if sd != "" && kubeconfig != "" {
+		fmt.Fprintln(stderr, "hpcburst can-submit: --state-dir and --kubeconfig name two APIs; give one")
+		return exitUsage
+	}
+	in := canSubmitInput{Now: time.Now()}
+	// A kubeconfig or a state directory that cannot be used is the API not read: UNKNOWN, never a plain failure,
+	// whose exit code (1) here means UNSAFE.
+	if kubeconfig == "" {
+		if dir, err := stateDir(sd); err != nil {
+			in.ClientErr = err
+		} else {
+			kubeconfig = filepath.Join(dir, "kubeconfig")
+		}
+	}
+	if in.ClientErr == nil {
+		in.Client, in.ClientErr = accountingClient(kubeconfig)
+	}
+	open, done := sshQueueOpener()
+	defer done()
+	in.Open = open
+	return runCanSubmit(ctx, in, asJSON, stdout)
+}
+
+// runCanSubmit reads, classifies, prints the report and returns the exit code of its verdict.
+func runCanSubmit(ctx context.Context, in canSubmitInput, asJSON bool, stdout io.Writer) int {
+	r := gatherCanSubmit(ctx, in)
+	if asJSON {
+		emitJSON(stdout, canSubmitEnvelope{SchemaVersion: 1, CanSubmit: r})
+	} else {
+		printCanSubmit(stdout, r)
+	}
+	switch r.Verdict {
+	case verdictSafe:
+		return exitOK
+	case verdictUnsafe:
+		return exitUnsafe
+	}
+	return exitUnknown
+}
+
+// canSubmitEnvelope is the --json output: the report under "canSubmit", as docs/agent-cli.md's outputs wrap
+// theirs. There is no boolean: a consumer reads "verdict", and UNKNOWN cannot be taken for safe.
+type canSubmitEnvelope struct {
+	SchemaVersion int              `json:"schemaVersion"`
+	CanSubmit     *canSubmitReport `json:"canSubmit"`
+}
+
+// canSubmitReport is what the command found. Times are RFC 3339 in UTC; a field that is empty is left out,
+// except the lists, which are always arrays.
+type canSubmitReport struct {
+	// Verdict is "safe", "unsafe" or "unknown".
+	Verdict string `json:"verdict"`
+	// Reasons say why the verdict is not safe: each fact that made it unsafe, then each part that could not be
+	// read, and each unmatched tag-shaped live job. Empty for safe.
+	Reasons []canSubmitReason `json:"reasons"`
+	// ReadAt is the clock the classification used.
+	ReadAt time.Time `json:"readAt"`
+	// Seen counts what was read, so a verdict over an empty or wrong API shows as such.
+	Seen        canSubmitSeen         `json:"seen"`
+	Deployments []canSubmitDeployment `json:"deployments"`
+	// Instances and Allocations list the live ones only.
+	Instances   []canSubmitInstance   `json:"instances"`
+	Allocations []canSubmitAllocation `json:"allocations"`
+	Providers   []canSubmitProvider   `json:"providers"`
+	// Operations are those confirmed and not finished, information only (HBEP-10): what they change shows in the
+	// deployments' classes.
+	Operations []canSubmitOperation `json:"operations"`
+}
+
+type canSubmitReason struct {
+	// Kind is "unsafe" or "unknown".
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+}
+
+type canSubmitSeen struct {
+	ModelDeployments int `json:"modelDeployments"`
+	Instances        int `json:"instances"`
+	Allocations      int `json:"allocations"`
+	Providers        int `json:"providers"`
+}
+
+// Classes of a deployment.
+const (
+	classShutDown = "shutDown"
+	classWindowed = "windowed"
+	classAble     = "ableToSubmit"
+)
+
+type canSubmitDeployment struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	// Class is "shutDown", "windowed" or "ableToSubmit".
+	Class string `json:"class"`
+	// Reason is why a shut-down deployment provisions nothing: held, ended, being deleted or managed.
+	Reason string `json:"reason,omitempty"`
+	// EndTime is the deployment's endTime, when it has one: ahead for a windowed one, passed for an ended one.
+	EndTime *time.Time `json:"endTime,omitempty"`
+}
+
+type canSubmitInstance struct {
+	Namespace  string `json:"namespace"`
+	Name       string `json:"name"`
+	Phase      string `json:"phase,omitempty"`
+	Allocation string `json:"allocation,omitempty"`
+}
+
+type canSubmitAllocation struct {
+	Namespace       string `json:"namespace"`
+	Name            string `json:"name"`
+	Phase           string `json:"phase,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	ModelDeployment string `json:"modelDeployment,omitempty"`
+	JobCompleting   bool   `json:"jobCompleting,omitempty"`
+}
+
+// Queue states of a Provider.
+const (
+	queueRead    = "read"
+	queueNotRead = "notRead"
+	queueManaged = "none"
+)
+
+type canSubmitProvider struct {
+	Name string `json:"name"`
+	// Kind is "cluster", or "managed" for a Provider with no queue (HBEP-5).
+	Kind string `json:"kind"`
+	// Queue is "read", "notRead", or "none" for a managed Provider, which is not read and not counted as not
+	// read.
+	Queue string `json:"queue"`
+	// Error says why the queue was not read.
+	Error string `json:"error,omitempty"`
+	// Listed is how many jobs of the calling user the listing held.
+	Listed int `json:"listed,omitempty"`
+	// Jobs are the listed jobs whose name is exactly the job tag of one of the stack's Allocations, live or not.
+	Jobs []canSubmitJob `json:"jobs,omitempty"`
+	// Unmatched are the live jobs with a name of the shape of a tag that match none of the stack's Allocations.
+	Unmatched []canSubmitJob `json:"unmatched,omitempty"`
+	// Ignored counts the listed jobs that are neither: another name, or a tag-shaped name no longer live.
+	Ignored int `json:"ignored,omitempty"`
+}
+
+type canSubmitJob struct {
+	ID    string   `json:"id"`
+	Name  string   `json:"name"`
+	State []string `json:"state"`
+	// Live is true unless the scheduler reports a final state and the job is not completing.
+	Live bool `json:"live"`
+	// Allocation is the matched Allocation, namespace/name.
+	Allocation string `json:"allocation,omitempty"`
+}
+
+type canSubmitOperation struct {
+	Namespace       string `json:"namespace"`
+	Name            string `json:"name"`
+	Action          string `json:"action"`
+	ModelDeployment string `json:"modelDeployment,omitempty"`
+	Phase           string `json:"phase,omitempty"`
+}
+
+// finalJobStates are the scheduler's final job states (HBEP-4, Phases); a job in one is not live unless it is
+// completing. They are read from the job's own state, never from its phase, which maps a requeued job that still
+// runs to Failed.
+var finalJobStates = map[string]bool{
+	"COMPLETED": true, "CANCELLED": true, "FAILED": true, "TIMEOUT": true, "NODE_FAIL": true,
+	"PREEMPTED": true, "OUT_OF_MEMORY": true, "BOOT_FAIL": true, "DEADLINE": true,
+}
+
+// jobIsLive says whether a job of the queue listing is live: held, pending, running, suspended, requeued,
+// configuring and completing jobs all are. A job with no state is live, since a state that cannot be read is not
+// a final one.
+func jobIsLive(j provider.Job) bool {
+	if j.Completing || provider.StateHasFlag(j.State, provider.FlagCompleting) {
+		return true
+	}
+	if len(j.State) == 0 {
+		return true
+	}
+	return !finalJobStates[strings.ToUpper(j.State[0])]
+}
+
+// tagShape is what v1alpha1.JobTag can make: hb-, 1 to 40 characters of an Allocation name (lowercase letters,
+// digits, '.' and '-'; the name is cut at 40 without trimming, so it may end in '-'), '-', and 12 lowercase hex
+// digits.
+var tagShape = regexp.MustCompile(`^hb-[a-z0-9.-]{1,40}-[0-9a-f]{12}$`)
+
+// allocationIsLive says whether an Allocation is live: unless its phase is Ended, Failed, Lost or Refused and no
+// job of it is completing. An Allocation with no phase yet, Submitting, SubmissionUnknown, Held, Pending or
+// Running is live, and so is a phase this code does not know.
+func allocationIsLive(a *v1alpha1.Allocation) bool {
+	if a.Status.AtProvider.JobCompleting {
+		return true
+	}
+	switch a.Status.AtProvider.Phase {
+	case v1alpha1.AllocationEnded, v1alpha1.AllocationFailed, v1alpha1.AllocationLost, v1alpha1.AllocationRefused:
+		return false
+	}
+	return true
+}
+
+// operationIsOpen says whether an Operation is confirmed and not finished (HBEP-10): the owner confirmed a
+// plan, and the phase is not Done, Stale or Refused.
+func operationIsOpen(o *v1alpha1.Operation) bool {
+	if o.Spec.Confirm == nil {
+		return false
+	}
+	switch o.Status.Phase {
+	case v1alpha1.OperationPhaseDone, v1alpha1.OperationPhaseStale, v1alpha1.OperationPhaseRefused:
+		return false
+	}
+	return true
+}
+
+func key(namespace, name string) string { return namespace + "/" + name }
+
+// gatherCanSubmit reads every part, whatever another part's read did, and classifies. A part that cannot be read
+// is noted and makes the verdict UNKNOWN unless a fact already makes it UNSAFE.
+func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
+	r := &canSubmitReport{
+		ReadAt: in.Now.UTC(), Reasons: []canSubmitReason{}, Deployments: []canSubmitDeployment{},
+		Instances: []canSubmitInstance{}, Allocations: []canSubmitAllocation{}, Providers: []canSubmitProvider{},
+		Operations: []canSubmitOperation{},
+	}
+	unsafe := func(format string, a ...any) {
+		r.Reasons = append(r.Reasons, canSubmitReason{Kind: verdictUnsafe, Text: fmt.Sprintf(format, a...)})
+	}
+	var unknown []canSubmitReason
+	notRead := func(format string, a ...any) {
+		unknown = append(unknown, canSubmitReason{Kind: verdictUnknown, Text: fmt.Sprintf(format, a...)})
+	}
+
+	if in.ClientErr != nil || in.Client == nil {
+		err := in.ClientErr
+		if err == nil {
+			err = fmt.Errorf("no API client")
+		}
+		notRead("the API was not read: %v", err)
+		return finishCanSubmit(r, unknown)
+	}
+	c := in.Client
+
+	// Deployments: the lifecycle controller's own test, nothing else.
+	var mds v1alpha1.ModelDeploymentList
+	if err := c.List(ctx, &mds); err != nil {
+		notRead("the ModelDeployments were not read: %v", err)
+	}
+	r.Seen.ModelDeployments = len(mds.Items)
+	for i := range mds.Items {
+		md := &mds.Items[i]
+		d := canSubmitDeployment{Namespace: md.Namespace, Name: md.Name}
+		if md.Spec.EndTime != nil {
+			t := md.Spec.EndTime.UTC()
+			d.EndTime = &t
+		}
+		switch down, reason := deploymentspec.ShutsDown(md, in.Now); {
+		case down:
+			d.Class, d.Reason = classShutDown, reason
+		case md.Spec.EndTime != nil:
+			d.Class = classWindowed
+			unsafe("ModelDeployment %s can submit until %s", key(md.Namespace, md.Name), d.EndTime.Format(time.RFC3339))
+		default:
+			d.Class = classAble
+			unsafe("ModelDeployment %s can submit: it is not shut down and has no endTime", key(md.Namespace, md.Name))
+		}
+		r.Deployments = append(r.Deployments, d)
+	}
+	sort.Slice(r.Deployments, func(i, j int) bool {
+		return key(r.Deployments[i].Namespace, r.Deployments[i].Name) < key(r.Deployments[j].Namespace, r.Deployments[j].Name)
+	})
+
+	// Instances.
+	var insts v1alpha1.InstanceList
+	if err := c.List(ctx, &insts); err != nil {
+		notRead("the Instances were not read: %v", err)
+	}
+	r.Seen.Instances = len(insts.Items)
+	for i := range insts.Items {
+		it := &insts.Items[i]
+		if it.Status.Phase == v1alpha1.InstanceEnded {
+			continue
+		}
+		r.Instances = append(r.Instances, canSubmitInstance{
+			Namespace: it.Namespace, Name: it.Name, Phase: string(it.Status.Phase), Allocation: it.Spec.AllocationRef.Name,
+		})
+		unsafe("Instance %s is live (phase %s)", key(it.Namespace, it.Name), phaseText(string(it.Status.Phase)))
+	}
+	sort.Slice(r.Instances, func(i, j int) bool {
+		return key(r.Instances[i].Namespace, r.Instances[i].Name) < key(r.Instances[j].Namespace, r.Instances[j].Name)
+	})
+
+	// Allocations, and the tags of all of them: a job is matched against every Allocation of the stack, whichever
+	// Provider the Allocation names, since a tag is unique to its Allocation.
+	var allocs v1alpha1.AllocationList
+	if err := c.List(ctx, &allocs); err != nil {
+		notRead("the Allocations were not read: %v", err)
+	}
+	r.Seen.Allocations = len(allocs.Items)
+	tags := map[string]string{}
+	for i := range allocs.Items {
+		a := &allocs.Items[i]
+		tags[v1alpha1.JobTag(a.Namespace, a.Name, a.UID)] = key(a.Namespace, a.Name)
+		if !allocationIsLive(a) {
+			continue
+		}
+		la := canSubmitAllocation{
+			Namespace: a.Namespace, Name: a.Name, Phase: string(a.Status.AtProvider.Phase),
+			JobCompleting: a.Status.AtProvider.JobCompleting,
+		}
+		if a.Spec.ProviderConfigReference != nil {
+			la.Provider = a.Spec.ProviderConfigReference.Name
+		}
+		if a.Spec.ModelDeploymentRef != nil {
+			la.ModelDeployment = a.Spec.ModelDeploymentRef.Name
+		}
+		r.Allocations = append(r.Allocations, la)
+		unsafe("Allocation %s is live (phase %s%s)", key(a.Namespace, a.Name), phaseText(la.Phase), completingText(la.JobCompleting))
+	}
+	sort.Slice(r.Allocations, func(i, j int) bool {
+		return key(r.Allocations[i].Namespace, r.Allocations[i].Name) < key(r.Allocations[j].Namespace, r.Allocations[j].Name)
+	})
+
+	// Operations: information.
+	var ops v1alpha1.OperationList
+	if err := c.List(ctx, &ops); err != nil {
+		notRead("the Operations were not read: %v", err)
+	}
+	for i := range ops.Items {
+		o := &ops.Items[i]
+		if !operationIsOpen(o) {
+			continue
+		}
+		r.Operations = append(r.Operations, canSubmitOperation{
+			Namespace: o.Namespace, Name: o.Name, Action: string(o.Spec.Action),
+			ModelDeployment: o.Spec.ModelDeploymentRef.Name, Phase: string(o.Status.Phase),
+		})
+	}
+	sort.Slice(r.Operations, func(i, j int) bool {
+		return key(r.Operations[i].Namespace, r.Operations[i].Name) < key(r.Operations[j].Namespace, r.Operations[j].Name)
+	})
+
+	// Providers: a managed one has no queue; a cluster one's queue is read with its own credentials. A Provider
+	// whose profile is missing, or whose kind cannot be told because the profiles were not read, is read as a
+	// cluster Provider, and its read then fails and says why: never skipped as managed.
+	var provs v1alpha1.ProviderList
+	if err := c.List(ctx, &provs); err != nil {
+		notRead("the Providers were not read: %v", err)
+	}
+	r.Seen.Providers = len(provs.Items)
+	var profiles v1alpha1.PlatformProfileList
+	if err := c.List(ctx, &profiles); err != nil {
+		notRead("the PlatformProfiles were not read: %v", err)
+	}
+	kinds := map[string]v1alpha1.PlatformKind{}
+	for i := range profiles.Items {
+		kinds[profiles.Items[i].Name] = profiles.Items[i].Spec.ProviderKind
+	}
+	sort.Slice(provs.Items, func(i, j int) bool { return provs.Items[i].Name < provs.Items[j].Name })
+	for i := range provs.Items {
+		p := &provs.Items[i]
+		cp := canSubmitProvider{Name: p.Name, Kind: "cluster"}
+		if kinds[p.Spec.PlatformProfileRef.Name] == v1alpha1.PlatformManaged {
+			cp.Kind, cp.Queue = "managed", queueManaged
+			r.Providers = append(r.Providers, cp)
+			continue
+		}
+		jobs, err := readQueue(ctx, c, in.Open, p.Name)
+		if err != nil {
+			cp.Queue, cp.Error = queueNotRead, err.Error()
+			notRead("the queue of Provider %s was not read: %v", p.Name, err)
+			r.Providers = append(r.Providers, cp)
+			continue
+		}
+		cp.Queue, cp.Listed = queueRead, len(jobs)
+		for _, j := range jobs {
+			cj := canSubmitJob{ID: j.ID, Name: j.Name, State: append([]string{}, j.State...), Live: jobIsLive(j)}
+			if a, ok := tags[j.Name]; ok {
+				cj.Allocation = a
+				cp.Jobs = append(cp.Jobs, cj)
+				if cj.Live {
+					unsafe("job %s %s of Allocation %s is live on Provider %s (state %s)", j.ID, j.Name, a, p.Name, strings.Join(cj.State, ","))
+				}
+				continue
+			}
+			if tagShape.MatchString(j.Name) && cj.Live {
+				cp.Unmatched = append(cp.Unmatched, cj)
+				notRead("job %s on Provider %s is live, named like a job tag (%s) and matches none of the stack's Allocations: it may be this stack's job whose Allocation is gone, or another stack's", j.ID, p.Name, j.Name)
+				continue
+			}
+			cp.Ignored++
+		}
+		sortJobs(cp.Jobs)
+		sortJobs(cp.Unmatched)
+		r.Providers = append(r.Providers, cp)
+	}
+	return finishCanSubmit(r, unknown)
+}
+
+// finishCanSubmit sets the verdict: UNSAFE wins over UNKNOWN, since something seen live or able to submit is a
+// fact whatever else could not be read; UNKNOWN is never SAFE.
+func finishCanSubmit(r *canSubmitReport, unknown []canSubmitReason) *canSubmitReport {
+	switch {
+	case len(r.Reasons) > 0:
+		r.Verdict = verdictUnsafe
+	case len(unknown) > 0:
+		r.Verdict = verdictUnknown
+	default:
+		r.Verdict = verdictSafe
+	}
+	r.Reasons = append(r.Reasons, unknown...)
+	return r
+}
+
+func sortJobs(js []canSubmitJob) {
+	sort.Slice(js, func(i, j int) bool {
+		if js[i].Name != js[j].Name {
+			return js[i].Name < js[j].Name
+		}
+		return js[i].ID < js[j].ID
+	})
+}
+
+// readQueue reads one cluster Provider's queue: its profile and credentials as the controller reads them, then
+// the listing through the opener's connection, closed on return.
+func readQueue(ctx context.Context, c client.Reader, open queueOpener, name string) ([]provider.Job, error) {
+	ctx, cancel := context.WithTimeout(ctx, canSubmitQueueTimeout)
+	defer cancel()
+	v, err := (&slurm.ProfileReader{Reader: c}).Read(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("the Provider's profile and credentials: %w", err)
+	}
+	if open == nil {
+		return nil, fmt.Errorf("no way to reach the cluster")
+	}
+	q, closer, err := open(v)
+	if err != nil {
+		return nil, err
+	}
+	defer closer.Close()
+	jobs, err := q.Queue(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("the queue listing: %w", err)
+	}
+	return jobs, nil
+}
+
+func phaseText(p string) string {
+	if p == "" {
+		return "none yet"
+	}
+	return p
+}
+
+func completingText(c bool) string {
+	if c {
+		return ", a job is completing"
+	}
+	return ""
+}
+
+// printCanSubmit writes the report as text: a line per deployment with its class, the live Instances and
+// Allocations, each Provider's queue, and the verdict with its reasons.
+func printCanSubmit(w io.Writer, r *canSubmitReport) {
+	fmt.Fprintln(w, canSubmitHeading)
+	fmt.Fprintf(w, "read at %s: %d ModelDeployment(s), %d Instance(s), %d Allocation(s), %d Provider(s)\n",
+		r.ReadAt.Format(time.RFC3339), r.Seen.ModelDeployments, r.Seen.Instances, r.Seen.Allocations, r.Seen.Providers)
+	fmt.Fprintln(w, "deployments:")
+	if len(r.Deployments) == 0 {
+		fmt.Fprintln(w, "  none")
+	}
+	for _, d := range r.Deployments {
+		line := "  " + key(d.Namespace, d.Name) + ": "
+		switch d.Class {
+		case classShutDown:
+			line += "shut down (" + d.Reason + ")"
+		case classWindowed:
+			line += "windowed: can submit until " + d.EndTime.Format(time.RFC3339)
+		default:
+			line += "able to submit: no endTime"
+		}
+		fmt.Fprintln(w, line)
+	}
+	fmt.Fprintf(w, "live Instances: %d\n", len(r.Instances))
+	for _, i := range r.Instances {
+		fmt.Fprintf(w, "  %s: phase %s, Allocation %s\n", key(i.Namespace, i.Name), phaseText(i.Phase), i.Allocation)
+	}
+	fmt.Fprintf(w, "live Allocations: %d\n", len(r.Allocations))
+	for _, a := range r.Allocations {
+		fmt.Fprintf(w, "  %s: phase %s%s, Provider %s, ModelDeployment %s\n", key(a.Namespace, a.Name), phaseText(a.Phase),
+			completingText(a.JobCompleting), a.Provider, a.ModelDeployment)
+	}
+	fmt.Fprintln(w, "providers:")
+	if len(r.Providers) == 0 {
+		fmt.Fprintln(w, "  none")
+	}
+	for _, p := range r.Providers {
+		switch p.Queue {
+		case queueManaged:
+			fmt.Fprintf(w, "  %s (managed): no queue, nothing to read\n", p.Name)
+		case queueNotRead:
+			fmt.Fprintf(w, "  %s (cluster): queue NOT READ: %s\n", p.Name, p.Error)
+		default:
+			live := 0
+			for _, j := range p.Jobs {
+				if j.Live {
+					live++
+				}
+			}
+			fmt.Fprintf(w, "  %s (cluster): queue read, %d job(s) listed, %d of the stack (%d live), %d tag-shaped live and unmatched, %d ignored\n",
+				p.Name, p.Listed, len(p.Jobs), live, len(p.Unmatched), p.Ignored)
+			for _, j := range p.Jobs {
+				fmt.Fprintf(w, "    job %s %s: %s, %s (Allocation %s)\n", j.ID, j.Name, strings.Join(j.State, ","), liveText(j.Live), j.Allocation)
+			}
+			for _, j := range p.Unmatched {
+				fmt.Fprintf(w, "    UNMATCHED job %s %s: %s\n", j.ID, j.Name, strings.Join(j.State, ","))
+			}
+		}
+	}
+	if len(r.Operations) > 0 {
+		fmt.Fprintf(w, "Operations confirmed and not finished (information): %d\n", len(r.Operations))
+		for _, o := range r.Operations {
+			fmt.Fprintf(w, "  %s: %s of %s, phase %s\n", key(o.Namespace, o.Name), o.Action, o.ModelDeployment, phaseText(o.Phase))
+		}
+	}
+	fmt.Fprintf(w, "verdict: %s\n", strings.ToUpper(r.Verdict))
+	for _, reason := range r.Reasons {
+		fmt.Fprintf(w, "  - %s: %s\n", reason.Kind, reason.Text)
+	}
+}
+
+func liveText(live bool) string {
+	if live {
+		return "live"
+	}
+	return "ended, not counted"
+}
