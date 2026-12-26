@@ -65,7 +65,7 @@ func (c *Client) Qualify(ctx context.Context, req agentapi.QualifyRequest, s age
 	res.Fingerprint = cut(fp)
 	add(agentapi.CheckChat, "", err)
 	if req.ToolCalls {
-		add(agentapi.CheckToolCall, "", c.toolCallCheck(ctx, s))
+		add(agentapi.CheckToolCall, "", c.toolCallCheck(ctx, s, req.Shapes.OutputTypical))
 	}
 	add(agentapi.CheckCorruption, "", c.corruptionCheck(ctx, s))
 	run, err := c.behaviourCheck(ctx, s, req)
@@ -100,18 +100,25 @@ func (c *Client) chatCheck(ctx context.Context, s agentapi.Sampling) (string, er
 	return r.SystemFingerprint, nil
 }
 
-// toolCallTokens is the tool-call smoke test's answer budget.
+// toolCallTokens is the tool-call smoke test's answer budget on a model
+// without a reasoning parser, and its floor on one with.
 const toolCallTokens = 128
 
 // toolCallCheck is the tool-call smoke test: offered the weather tool and
 // asked to use it, the engine answers with a well-formed call of it. Only the
-// final answer is judged, never the reasoning; with a reasoning parser the
-// request asks for reasoningTokens more.
-func (c *Client) toolCallCheck(ctx context.Context, s agentapi.Sampling) error {
-	budget := int32(toolCallTokens)
+// final answer is judged, never the reasoning. With a reasoning parser the
+// answer budget follows the workload, as the behaviour check's does: the
+// larger of toolCallTokens and outputTypical, plus reasoningTokens (HBEP-7,
+// Instance start, Reasoning models; amended 2026-12-26, #834). The floor keeps
+// a workload whose typical output is toolCallTokens or less at the budget it
+// had before. The budget is capped at the engine's max_model_len
+// (capToWindow), which vLLM would otherwise refuse.
+func (c *Client) toolCallCheck(ctx context.Context, s agentapi.Sampling, outputTypical int32) error {
+	limit := int64(toolCallTokens)
 	if c.reasoning {
-		budget += reasoningTokens
+		limit = max(limit, int64(outputTypical)) + reasoningTokens
 	}
+	budget := c.capToWindow(ctx, limit)
 	r, err := c.chat(ctx, s, string(agentapi.CheckToolCall), chatRequest{
 		Messages:   []message{{Role: "user", Content: toolPrompt}},
 		MaxTokens:  budget,
@@ -207,10 +214,10 @@ func (c *Client) behaviourCheck(ctx context.Context, s agentapi.Sampling, req ag
 	if req.ToolCalls {
 		tail, tools, choice = behaviourToolTail, []tool{weatherTool}, "auto"
 	}
-	budget := req.Shapes.OutputTypical
+	limit := int64(req.Shapes.OutputTypical)
 	run.contextTokens = int64(req.Shapes.ContextLongest)
 	if c.reasoning {
-		budget += reasoningTokens
+		limit += reasoningTokens
 		maxLen, overhead, err := c.contextLimit(ctx)
 		if err != nil {
 			return run, err
@@ -218,6 +225,9 @@ func (c *Client) behaviourCheck(ctx context.Context, s agentapi.Sampling, req ag
 		run.contextTokens = agentapi.BehaviourContextTokens(req.Shapes, maxLen, overhead, true)
 		run.note = reasoningNote(req.Shapes, run.contextTokens, maxLen)
 	}
+	// Capped at the engine's max_model_len, which vLLM would otherwise refuse
+	// (capToWindow): the typical output plus reasoningTokens can exceed it.
+	budget := c.capToWindow(ctx, limit)
 	content, err := c.prompt(ctx, int32(run.contextTokens), tail, tools, true)
 	if err != nil {
 		return run, err

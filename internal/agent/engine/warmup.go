@@ -121,7 +121,7 @@ func (c *Client) timedCall(ctx context.Context, s agentapi.Sampling, w warmShape
 		// (science-agent ruling, 31 Oct 2026). A fixed figure in alpha, and a
 		// known limit.
 		if c.reasoning {
-			maxTokens += reasoningTokens
+			maxTokens = c.capToWindow(ctx, int64(maxTokens)+reasoningTokens)
 		}
 	}
 	// A fixed-length shape asks for min_tokens = max_tokens; the controller
