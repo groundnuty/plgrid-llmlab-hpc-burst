@@ -174,7 +174,7 @@ func TestReasoningTextIsNeverJudged(t *testing.T) {
 		})
 	}
 	c, _ := doubleWith(t, "", nil, reply, WithReasoning(true))
-	if err := c.toolCallCheck(context.Background(), testGreedy); err == nil || reasonOf(err) == agentapi.ReasonReasoningBudgetExhausted {
+	if err := c.toolCallCheck(context.Background(), testGreedy, shapes.OutputTypical); err == nil || reasonOf(err) == agentapi.ReasonReasoningBudgetExhausted {
 		t.Errorf("toolCallCheck = %v, want a failure for the missing call that is not ReasoningBudgetExhausted (the reply stopped)", err)
 	}
 	if _, err := c.behaviourCheck(context.Background(), testGreedy, agentapi.QualifyRequest{Shapes: shapes}); err == nil || !strings.Contains(err.Error(), "empty") {
