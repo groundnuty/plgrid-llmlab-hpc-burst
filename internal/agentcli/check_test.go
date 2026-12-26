@@ -347,6 +347,21 @@ func TestCheckWithNoReadyInstanceNamesWhy(t *testing.T) {
 		return in
 	}
 	none := []*v1alpha1.Instance{}
+	// A positive condition at False is in the way too, not only at Unknown.
+	tunnelFalse := verifying(metav1.ConditionFalse)
+	tunnelFalse.Status.Conditions[4] = cond(v1alpha1.ConditionTunnelConnected, metav1.ConditionFalse, "ProxyOffline", "frps lists the proxy as offline")
+	unhealthy := modelchecktest.Instance("example-deployment-h", "00000000-0000-4000-8000-0000000000e2", v1alpha1.InstanceStarting)
+	unhealthy.Status.Conditions = []metav1.Condition{
+		cond(v1alpha1.ConditionVerified, metav1.ConditionTrue, "Passed", "verified"),
+		cond(v1alpha1.ConditionHealthy, metav1.ConditionFalse, "EngineExited", "the engine exited"),
+	}
+	// Instances that are not the deployment's own: another ModelDeployment's, and an earlier deployment's of the same name.
+	foreign := modelchecktest.Instance("other-deployment-x", "00000000-0000-4000-8000-0000000000e3", v1alpha1.InstanceVerifying)
+	foreign.OwnerReferences[0].Name, foreign.OwnerReferences[0].UID = "other-deployment", "00000000-0000-4000-8000-0000000000c9"
+	foreign.Status.Conditions = []metav1.Condition{cond(v1alpha1.ConditionTunnelConnected, metav1.ConditionFalse, "ForeignReason", "not this deployment's")}
+	earlier := modelchecktest.Instance("example-deployment-old", "00000000-0000-4000-8000-0000000000e4", v1alpha1.InstanceStarting)
+	earlier.OwnerReferences[0].UID = "00000000-0000-4000-8000-0000000000ca"
+	earlier.Status.Conditions = []metav1.Condition{cond(v1alpha1.ConditionVerified, metav1.ConditionUnknown, "EarlierReason", "an earlier deployment's")}
 	cases := []struct {
 		name      string
 		o         modelchecktest.Opts
@@ -365,6 +380,18 @@ func TestCheckWithNoReadyInstanceNamesWhy(t *testing.T) {
 			modelchecktest.Opts{Instances: []*v1alpha1.Instance{verifying(metav1.ConditionTrue)}},
 			[]string{"in its way: AgentUnreachable=True Reporting: the agent's reports; TunnelConnected=Unknown ProxyListUnreadable"},
 			[]string{"Verified="}},
+		{"a positive condition at False is in the way: TunnelConnected",
+			modelchecktest.Opts{Instances: []*v1alpha1.Instance{tunnelFalse}},
+			[]string{"in its way: TunnelConnected=False ProxyOffline: frps lists the proxy as offline"},
+			[]string{"Verified=", "AgentUnreachable"}},
+		{"a positive condition at False is in the way: Healthy, which is never Unknown",
+			modelchecktest.Opts{Instances: []*v1alpha1.Instance{unhealthy}},
+			[]string{"Instance example-ns/example-deployment-h is starting; in its way: Healthy=False EngineExited: the engine exited"},
+			[]string{"Verified="}},
+		{"Instances that are not the deployment's own are not named",
+			modelchecktest.Opts{Instances: []*v1alpha1.Instance{verifying(metav1.ConditionFalse), foreign, earlier}},
+			[]string{"the deployment has no ready Instance (1 of its own, none ready)", "Instance example-ns/example-deployment-v is verifying"},
+			[]string{"other-deployment-x", "ForeignReason", "example-deployment-old", "EarlierReason"}},
 		{"a deployment that is not degraded names no Degraded reason",
 			modelchecktest.Opts{Deployment: degraded(metav1.ConditionFalse, "AsDesired", "no degradation"), Instances: none},
 			[]string{"the deployment has no ready Instance (0 of its own, none ready)"},
