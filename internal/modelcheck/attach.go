@@ -262,9 +262,11 @@ type attachWorld struct {
 	// replies are the headers of the replies that were judged; unjudged counts those that were not (no HTTP response at all, or 401 or 403).
 	replies  []http.Header
 	unjudged int
-	// unreadInstance and unreadRecord say an API read failed for a reason that says nothing of the object.
-	unreadInstance bool
-	unreadRecord   bool
+	// unreadKV, unreadRecord and unreadThroughput say that the LAST call of that observation's own read failed (an API error that says nothing of the object):
+	// each observation carries whether its own read succeeded, so a later read that fails cannot hide what an earlier one showed (a failure seen wins).
+	unreadKV         bool
+	unreadRecord     bool
+	unreadThroughput bool
 }
 
 var _ AttachWorld = (*attachWorld)(nil)
@@ -378,12 +380,12 @@ func displayOf(in *v1alpha1.Instance) string {
 // its Provider and display ID, and a pinned name cannot name one Instance among them. An Instance of another Provider or another ID is not reached. For the
 // others the owner ModelDeployment is read (a get), and the Instance counts only when its model is this deployment's; an owner that cannot be read, or an
 // Instance with no owner, counts as reaching: the run cannot tell, so it does not go on.
-func (w *attachWorld) reaching(ctx context.Context, others []v1alpha1.Instance) []v1alpha1.Instance {
+func (w *attachWorld) reaching(ctx context.Context, others []v1alpha1.Instance, provider, display string) []v1alpha1.Instance {
 	var out []v1alpha1.Instance
 	models := map[string]string{} // owner name -> its model, "" when it could not be read
 	for i := range others {
 		o := &others[i]
-		if o.Labels[v1alpha1.LabelProvider] != w.provider || displayOf(o) != w.display {
+		if o.Labels[v1alpha1.LabelProvider] != provider || displayOf(o) != display {
 			continue
 		}
 		owner := ""
@@ -466,12 +468,16 @@ func (w *attachWorld) Start(ctx context.Context) (Started, error) {
 	if !FullIDRE.MatchString(id) {
 		return Started{}, undecided("the Instance carries no full deployment ID, so no request could be pinned to it and none was sent")
 	}
-	w.in = in
-	w.provider, w.display = provider, id[:12]
-	w.pinned = md.Spec.Model + "@" + provider + "/" + w.display
-	if r := w.reaching(ctx, others); len(r) > 0 {
-		return Started{}, undecided("%d other ready Instance(s) (%s) have this Provider and deployment ID and belong to a deployment of the same model or to none that can be read, so the pinned name reaches them as well and the replies cannot be told from the Instance's own: no request was sent", len(r), instanceNames(r))
+	display := id[:12]
+	// Another ready Instance of the model on this Provider and ID is reached by the same pinned name: no single Instance was found, so none is named as the one checked
+	// (w.in stays unset until the Instance is decided), and the reason names every ready Instance the name reaches, the deployment's own included.
+	if r := w.reaching(ctx, others, provider, display); len(r) > 0 {
+		all := append(append([]v1alpha1.Instance(nil), ready...), r...)
+		return Started{}, undecided("%d ready Instances (%s) have this Provider and deployment ID, the deployment's own (%s) and %d of another deployment of the same model or of none that can be read, so the pinned name reaches them all and the replies cannot be told from one Instance's: no request was sent", len(all), instanceNames(all), instanceNames(ready), len(r))
 	}
+	w.in = in
+	w.provider, w.display = provider, display
+	w.pinned = md.Spec.Model + "@" + provider + "/" + w.display
 	sv := md.Spec.Source.Served
 	maxLen, hasFlag := maxModelLenOf(sv)
 	st := Started{Model: w.pinned, AskedMaxModelLen: maxLen, NoMaxModelLenFlag: !hasFlag, ToolNotApplicable: !toolFlagsOn(sv)}
@@ -556,7 +562,7 @@ func (w *attachWorld) Attached() AttachObs {
 	for _, h := range w.replies {
 		a.ReplyIDs = append(a.ReplyIDs, h.Get("Hpcburst-Deployment-Id"))
 	}
-	a.Unjudged, a.UnreadInstance, a.UnreadRecord = w.unjudged, w.unreadInstance, w.unreadRecord
+	a.Unjudged, a.UnreadKV, a.UnreadRecord, a.UnreadThroughput = w.unjudged, w.unreadKV, w.unreadRecord, w.unreadThroughput
 	return a
 }
 
@@ -696,26 +702,29 @@ func (w *attachWorld) Stream(ctx context.Context, body string) Stream {
 	return s
 }
 
-// instance is the Instance as the API holds it now.
+// instance is the Instance as the API holds it now. A failed read is the caller's to record, in the flag of the observation that read it.
 func (w *attachWorld) instance(ctx context.Context) (v1alpha1.Instance, bool) {
 	var in v1alpha1.Instance
 	if err := w.get(ctx, client.ObjectKey{Namespace: w.ns, Name: w.in.Name}, &in); err != nil {
 		w.logf("the Instance could not be read: %v", err)
-		w.mu.Lock()
-		w.unreadInstance = true
-		w.mu.Unlock()
 		return v1alpha1.Instance{}, false
 	}
 	return in, true
 }
 
+// mark records, in the flag of one observation, whether that observation's own read failed: each call sets it, so a later call of another observation leaves it as it was.
+func (w *attachWorld) mark(flag *bool, failed bool) {
+	w.mu.Lock()
+	*flag = failed
+	w.mu.Unlock()
+}
+
 // Record reads the Instance's latest verification record, by the name its status holds.
 func (w *attachWorld) Record(ctx context.Context) RecordObs {
+	w.mark(&w.unreadRecord, false)
 	in, ok := w.instance(ctx)
 	if !ok {
-		w.mu.Lock()
-		w.unreadRecord = true // the record is named by the Instance's status, which could not be read
-		w.mu.Unlock()
+		w.mark(&w.unreadRecord, true) // the record is named by the Instance's status, which could not be read
 		return RecordObs{}
 	}
 	if in.Status.VerificationRecord == "" {
@@ -725,11 +734,7 @@ func (w *attachWorld) Record(ctx context.Context) RecordObs {
 	var rec appsv1.ControllerRevision
 	if err := w.get(ctx, client.ObjectKey{Namespace: w.ns, Name: in.Status.VerificationRecord}, &rec); err != nil {
 		w.logf("the verification record could not be read: %v", err)
-		if !apierrors.IsNotFound(err) {
-			w.mu.Lock()
-			w.unreadRecord = true
-			w.mu.Unlock()
-		}
+		w.mark(&w.unreadRecord, !apierrors.IsNotFound(err))
 		return RecordObs{}
 	}
 	return RecordOf(rec.Data.Raw)
@@ -738,6 +743,7 @@ func (w *attachWorld) Record(ctx context.Context) RecordObs {
 // KVCacheTokens is the Instance's status.kvCacheTokens now: a service that has run for a while has reported it, so there is no wait for it.
 func (w *attachWorld) KVCacheTokens(ctx context.Context) *int64 {
 	in, ok := w.instance(ctx)
+	w.mark(&w.unreadKV, !ok)
 	if !ok {
 		return nil
 	}
@@ -747,6 +753,7 @@ func (w *attachWorld) KVCacheTokens(ctx context.Context) *int64 {
 // InstanceThroughput is the Instance's status.throughput now.
 func (w *attachWorld) InstanceThroughput(ctx context.Context) *ThroughputObs {
 	in, ok := w.instance(ctx)
+	w.mark(&w.unreadThroughput, !ok) // information only: no check judges on it
 	if !ok || in.Status.Throughput == nil {
 		return nil
 	}

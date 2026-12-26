@@ -66,10 +66,13 @@ func (e Env) terminal() bool { return e.IsTerminal != nil && e.IsTerminal() }
 type cli struct {
 	env     Env
 	connect func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error)
-	now     func() time.Time
-	pause   func(ctx context.Context, d time.Duration) error
-	poll    time.Duration
-	newName func() string
+	// connectNoProgram is connect for hpcburst check, which refuses a kubeconfig that runs a program for its credentials (callerOptions.noProgram): check.go uses this
+	// and never connect, which TestCheckFilesCannotWrite holds.
+	connectNoProgram func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error)
+	now              func() time.Time
+	pause            func(ctx context.Context, d time.Duration) error
+	poll             time.Duration
+	newName          func() string
 	// hubBase is the Hub's origin that hpcburst check reads a checkpoint's template files from, a test seam with no flag and no environment variable: empty, which
 	// is what hpcburst passes, is the Hub itself.
 	hubBase string
@@ -84,6 +87,9 @@ func Run(ctx context.Context, args []string, env Env, stdin io.Reader, stdout, s
 	rt := &cli{env: env, now: time.Now, pause: sleep, poll: pollInterval, newName: generatedName}
 	rt.connect = func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error) {
 		return loadCaller(ctx, kubeconfig, env, stderr)
+	}
+	rt.connectNoProgram = func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error) {
+		return loadCallerWith(ctx, kubeconfig, env, stderr, callerOptions{noProgram: true})
 	}
 	return rt.run(ctx, args, stdin, stdout, stderr)
 }

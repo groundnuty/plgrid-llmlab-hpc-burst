@@ -38,7 +38,7 @@ var (
 	// checkCommandImports are what the command's own file may import.
 	checkCommandImports = []string{"context", "errors", "fmt", "io", "strings", modelcheckPkg}
 	// checkFilesImports are what the file of the private files may import, and checkOSNames and checkSyscallNames what it may use of os and syscall.
-	checkFilesImports  = []string{"errors", "fmt", "io", "os", "strings", "syscall"}
+	checkFilesImports  = []string{"errors", "fmt", "io", "os", "strings", "syscall", "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/hubfiles"}
 	checkOSNames       = []string{"OpenFile", "O_RDONLY", "Getuid", "File"}
 	checkSyscallNames  = []string{"O_NONBLOCK", "Stat_t"}
 	checkWriteMethods  = []string{"Create", "Update", "Patch", "Delete", "DeleteAllOf", "Apply"}
@@ -127,6 +127,10 @@ func guardCheckSource(name string, src []byte, kind int) []string {
 			}
 			if x.Sel.Name == "c" && !okC[x] {
 				add("uses .c, the caller's client, other than as the Reader handed to modelcheck.Inspection")
+			}
+			// The command connects by connectNoProgram, which refuses a kubeconfig that runs a program for its credentials: never by connect, which allows one.
+			if kind == guardCommand && x.Sel.Name == "connect" {
+				add("uses .connect, the credential path that allows a program, where hpcburst check starts no process: it connects by .connectNoProgram")
 			}
 			if id, ok := x.X.(*ast.Ident); ok {
 				switch {
@@ -237,6 +241,7 @@ func TestTheCheckGuardSeesWhatItIsMeantToSee(t *testing.T) {
 		{"a Patch", checkCommandGo, "", "\nfunc mutantPatch(cl *caller) { cl.c.Patch(nil, nil, nil) }\n", "uses .Patch, a method that changes the API"},
 		{"a Create", checkCommandGo, "", "\nfunc mutantCreate(cl *caller) { cl.c.Create(nil, nil) }\n", "uses .Create, a method that changes the API"},
 		{"a status update", checkCommandGo, "", "\nfunc mutantStatus(cl *caller) { cl.c.Status() }\n", "calls .Status(), which opens a sub-resource's client"},
+		{"the credential path that allows a program", checkCommandGo, "", "\nfunc mutantConnect(rt *cli) { rt.connect(nil, \"\", nil) }\n", "uses .connect, the credential path that allows a program"},
 		{"a type assertion", checkCommandGo, "", "\nfunc mutantAssert(x any) { _ = x.(int) }\n", "asserts a type"},
 		{"os/exec", checkCommandGo, "\n// cmdCheck is", "\nimport _ \"os/exec\"\n", "imports os/exec, which no file of the command may"},
 		{"net/http", checkCommandGo, "\n// cmdCheck is", "\nimport _ \"net/http\"\n", "imports net/http, which no file of the command may"},

@@ -117,7 +117,13 @@ func TestEachChecksResultFollowsWhatItWasJudgedOn(t *testing.T) {
 		}, map[string]Result{NameIdentity: ResultFail}},
 		// The KV cache.
 		{"status.kvCacheTokens is unset", func(o *Obs) { o.KVCacheTokens = nil }, map[string]Result{NameKV: ResultFail}},
-		{"status.kvCacheTokens is unset because the Instance could not be read", func(o *Obs) { o.KVCacheTokens, o.Attach.UnreadInstance = nil, true }, map[string]Result{NameKV: ResultUnknown}},
+		{"status.kvCacheTokens is unset because the Instance could not be read", func(o *Obs) { o.KVCacheTokens, o.Attach.UnreadKV = nil, true }, map[string]Result{NameKV: ResultUnknown}},
+		// Each observation carries whether its OWN read succeeded: a later read that failed (the throughput's) changes nothing of what the KV read showed.
+		{"status.kvCacheTokens is unset and only the throughput read failed", func(o *Obs) { o.KVCacheTokens, o.Attach.UnreadThroughput = nil, true }, map[string]Result{NameKV: ResultFail}},
+		{"status.kvCacheTokens is below the flag and only the throughput read failed", func(o *Obs) { o.KVCacheTokens, o.Attach.UnreadThroughput = kv(100000), true }, map[string]Result{NameKV: ResultFail}},
+		{"the throughput read failed beside a healthy KV cache", func(o *Obs) { o.Attach.UnreadThroughput = true }, nil},
+		{"status.kvCacheTokens is below the flag and the record could not be read: the failure wins", func(o *Obs) { o.KVCacheTokens, o.Record, o.Attach.UnreadRecord = kv(100000), RecordObs{}, true },
+			map[string]Result{NameKV: ResultFail}},
 		{"the verification record could not be read", func(o *Obs) { o.Record, o.Attach.UnreadRecord = RecordObs{}, true }, map[string]Result{NameKV: ResultUnknown}},
 		{"the verification record is not there", func(o *Obs) { o.Record = RecordObs{} }, map[string]Result{NameKV: ResultFail}},
 		{"the engine's context is lower than the flag", func(o *Obs) { o.Record.MaxModelLen = 32768 }, map[string]Result{NameKV: ResultFail}},

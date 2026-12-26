@@ -168,10 +168,12 @@ type AttachObs struct {
 	DeploymentID string `json:"deploymentID,omitempty"`
 	// IDRecomputed says the deployment ID was recomputed from the deployment's current serving spec and equals the Instance's.
 	IDRecomputed bool `json:"idRecomputed,omitempty"`
-	// UnreadInstance and UnreadRecord say an API read failed for a reason that says nothing of the object (not "not found"): the Instance's status, or the
-	// verification record. The checks that need them are unknown.
-	UnreadInstance bool `json:"unreadInstance,omitempty"`
-	UnreadRecord   bool `json:"unreadRecord,omitempty"`
+	// UnreadKV, UnreadRecord and UnreadThroughput say that the observation's OWN read failed, for a reason that says nothing of the object (not "not found"): the
+	// Instance's status as the KV read saw it, the verification record, and the Instance's status as the throughput read saw it. Each is that observation's alone, so a
+	// later read that fails cannot hide what an earlier one showed. The KV check is unknown on an unread KV status or record, never on an unread throughput.
+	UnreadKV         bool `json:"unreadKV,omitempty"`
+	UnreadRecord     bool `json:"unreadRecord,omitempty"`
+	UnreadThroughput bool `json:"unreadThroughput,omitempty"`
 }
 
 // Result is a check's result, the same five words in a post, in the command's text and in its JSON (HBEP-10, Operator checks).

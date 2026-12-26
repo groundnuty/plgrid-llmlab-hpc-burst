@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"syscall"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/hubfiles"
 )
 
 // maxPrivateFile bounds what is read of a key or token file: a key is one short line.
@@ -72,12 +74,13 @@ func readKey(path string) (string, error) {
 	return key, nil
 }
 
-// checkHubTokenFile is the same rule for the Hub token file, before the command reads anything: a token file that cannot be used is a usage error here, not an
-// unknown later. The token itself is read, when the Hub is read, by pkg/hubfiles, which holds it in a type that prints nothing.
+// checkHubTokenFile refuses a Hub token file that a read of the Hub would refuse, before the command reads anything: by pkg/hubfiles' own rules (hubfiles.CheckTokenFile,
+// the code that reads the token: its type and mode, not empty, not too large, one line of characters a token can have), so a token file that cannot be used is a usage error
+// here, whether or not the spec has a template of its own, and never an unknown later. The token itself is read, when the Hub is read, by pkg/hubfiles, which holds it in a
+// type that prints nothing; the error names the file and what is wrong with it and holds no content.
 func checkHubTokenFile(path string) error {
-	f, err := checkPrivateFile(path, false)
-	if err != nil {
-		return fmt.Errorf("the Hub token file %s %w", path, err)
+	if err := hubfiles.CheckTokenFile(path); err != nil {
+		return fmt.Errorf("the Hub token file cannot be used: %w", err)
 	}
-	return f.Close()
+	return nil
 }

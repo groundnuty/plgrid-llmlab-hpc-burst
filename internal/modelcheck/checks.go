@@ -321,7 +321,8 @@ func fingerprintCheck(text Reply) (f []Finding, fp string) {
 // kvCheck: the Instance's status.kvCacheTokens is set and at least the example's max-model-len, and the verification record's maxModelLen equals it. An
 // engine that came up with a lower max-model-len is a failure that says so, never a pass at a lower length. A deployment with no max-model-len flag at all
 // (Obs.NoMaxModelLenFlag) has the engine's own context to hold the KV cache to: status.kvCacheTokens must be at least the verification record's maxModelLen.
-// An API read that failed, for a reason that says nothing of the object, leaves what it would have shown unknown.
+// An API read that failed, for a reason that says nothing of the object, leaves what it would have shown unknown, and only that: each leg is judged on its own read,
+// so a failure that was seen wins over an unknown, and a later read that failed (the throughput's) changes nothing here.
 func kvCheck(o Obs) []Finding {
 	var f []Finding
 	asked := o.AskedMaxModelLen
@@ -329,7 +330,7 @@ func kvCheck(o Obs) []Finding {
 		return failing("the KV check: the example's max-model-len was not read, so the engine's cannot be judged against it")
 	}
 	switch {
-	case o.KVCacheTokens == nil && o.Attach != nil && o.Attach.UnreadInstance:
+	case o.KVCacheTokens == nil && o.Attach != nil && o.Attach.UnreadKV:
 		f = append(f, Finding{Text: "the KV check: the Instance's status.kvCacheTokens could not be read", Unknown: true})
 	case o.KVCacheTokens == nil:
 		f = append(f, Finding{Text: "the KV check: the Instance's status.kvCacheTokens is unset"})

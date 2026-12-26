@@ -137,8 +137,8 @@ func TestCheckTheCommandMakesNoAPIWriteButTheSelfSubjectReviewAndSendsOnlyChats(
 	}
 	env := Env{}
 	rt := &cli{env: env, hubBase: hub.URL}
-	rt.connect = func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error) {
-		return loadCaller(ctx, kubeconfig, env, stderr)
+	rt.connectNoProgram = func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error) {
+		return loadCallerWith(ctx, kubeconfig, env, stderr, callerOptions{noProgram: true})
 	}
 	var out, errs strings.Builder
 	code := rt.run(context.Background(), []string{"check", modelchecktest.DeploymentName, "--kubeconfig", kubeconfig, "--front", rig.FrontURL, "--key-file", key, "--hub-token-file", tokenFile, "--json"},

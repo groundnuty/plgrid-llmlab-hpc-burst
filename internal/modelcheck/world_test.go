@@ -111,7 +111,7 @@ func TestTheWorldNeedsExactlyOneReadyInstanceThatThePinnedNameReaches(t *testing
 		{"two ready of its own", []*v1alpha1.Instance{own, ready("example-deployment-bbbbb", "00000000-0000-4000-8000-0000000000c2")}, nil, nil,
 			"the deployment has 2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/example-deployment-bbbbb)"},
 		{"another deployment of the same model, with the Provider and ID, ready", []*v1alpha1.Instance{own, otherInstance("other-deployment-aaaaa", same, v1alpha1.InstanceReady)},
-			[]client.Object{same}, nil, "1 other ready Instance(s) (example-ns/other-deployment-aaaaa)"},
+			[]client.Object{same}, nil, "2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/other-deployment-aaaaa) have this Provider and deployment ID"},
 		{"another deployment of another model, with the Provider and ID", []*v1alpha1.Instance{own, otherInstance("other-deployment-aaaaa", diff, v1alpha1.InstanceReady)},
 			[]client.Object{diff}, nil, ""},
 		{"another deployment of the same model, on another Provider", []*v1alpha1.Instance{own, elsewhere(otherInstance("other-deployment-aaaaa", same, v1alpha1.InstanceReady))},
@@ -121,21 +121,21 @@ func TestTheWorldNeedsExactlyOneReadyInstanceThatThePinnedNameReaches(t *testing
 		{"another deployment of the same model, with the Provider and ID, pending", []*v1alpha1.Instance{own, otherInstance("other-deployment-aaaaa", same, v1alpha1.InstancePending)},
 			[]client.Object{same}, nil, ""},
 		{"a ready Instance with no owner, with the Provider and ID", []*v1alpha1.Instance{own, otherInstance("orphan-aaaaa", nil, v1alpha1.InstanceReady)}, nil, nil,
-			"1 other ready Instance(s) (example-ns/orphan-aaaaa)"},
+			"2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/orphan-aaaaa) have this Provider and deployment ID"},
 		{"an Instance of a deployment that is not there, with the Provider and ID", []*v1alpha1.Instance{own, otherInstance("other-deployment-aaaaa", same, v1alpha1.InstanceReady)}, nil, nil,
-			"1 other ready Instance(s) (example-ns/other-deployment-aaaaa)"},
+			"2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/other-deployment-aaaaa) have this Provider and deployment ID"},
 		{"an Instance of a deployment that cannot be read, with the Provider and ID", []*v1alpha1.Instance{own, otherInstance("other-deployment-aaaaa", same, v1alpha1.InstanceReady)}, []client.Object{same},
 			func(obj client.Object, key client.ObjectKey) error {
 				if _, ok := obj.(*v1alpha1.ModelDeployment); ok && key.Name == "other-deployment" {
 					return apierrors.NewForbidden(schema.GroupResource{Resource: "modeldeployments"}, key.Name, errors.New("denied"))
 				}
 				return nil
-			}, "1 other ready Instance(s) (example-ns/other-deployment-aaaaa)"},
+			}, "2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/other-deployment-aaaaa) have this Provider and deployment ID"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rig := modelchecktest.Opts{Instances: c.instances, Extra: c.extra, GetErr: c.getErr}
-			_, _, err, r := startWorld(t, rig, nil)
+			w, _, err, r := startWorld(t, rig, nil)
 			if c.want == "" {
 				if err != nil {
 					t.Fatalf("the run is refused: %v", err)
@@ -148,6 +148,10 @@ func TestTheWorldNeedsExactlyOneReadyInstanceThatThePinnedNameReaches(t *testing
 			}
 			if n := len(r.Front.Requests()); n != 0 {
 				t.Errorf("the front took %d requests of a run that decided before any", n)
+			}
+			// No single Instance was found, so none is named as the one checked: not even the deployment's own, which the reason names among those the pinned name reaches.
+			if a := w.Attached(); a.Instance != "" || a.InstanceUID != "" || a.DeploymentID != "" {
+				t.Errorf("a run with no single Instance names %+v as the one it checked", a)
 			}
 			if len(r.Writes()) != 0 {
 				t.Errorf("writes: %v", r.Writes())

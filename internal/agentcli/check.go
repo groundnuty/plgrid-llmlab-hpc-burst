@@ -49,7 +49,7 @@ func (rt *cli) cmdCheck(ctx context.Context, args []string, stdout, stderr io.Wr
 	// Connecting is rt.open's, with the exits this command gives it: exit 1 of the other commands means a check failed here. A SelfSubjectReview that failed is an API
 	// read that failed, UNKNOWN (3); everything else (no kubeconfig, one that cannot be used, a controller's credential, which the other commands refuse with 1) is a
 	// usage error (2).
-	cl, err := rt.connect(ctx, o.kubeconfig, stderr)
+	cl, err := rt.connectNoProgram(ctx, o.kubeconfig, stderr)
 	if err != nil {
 		var api apiReadError
 		if errors.As(err, &api) {

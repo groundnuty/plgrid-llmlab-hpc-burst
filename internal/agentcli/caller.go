@@ -39,6 +39,9 @@ const requestTimeout = 30 * time.Second
 // errNoKubeconfig is the usage error of a command with no credential to act with.
 var errNoKubeconfig = errors.New("no kubeconfig: give --kubeconfig <file> or set KUBECONFIG; hpcburst acts as the caller and never falls back to another kubeconfig")
 
+// errKubeconfigProgram is the refusal, by hpcburst check, of a kubeconfig that runs a program for its credentials.
+var errKubeconfigProgram = errors.New("the kubeconfig runs a program for its credentials (an exec plugin or an auth provider), which hpcburst check refuses: it starts no process")
+
 // errController is the refusal of a controller's credential.
 var errController = errors.New("a controller's credential is outside the capacity guard; use your own identity")
 
@@ -70,6 +73,18 @@ type caller struct {
 // who the caller is. A controller's ServiceAccount is refused there, not by path; any identity outside
 // the agents' group is allowed with a note on stderr, since the person acts with the admin kubeconfig.
 func loadCaller(ctx context.Context, flagPath string, env Env, stderr io.Writer) (*caller, error) {
+	return loadCallerWith(ctx, flagPath, env, stderr, callerOptions{})
+}
+
+// callerOptions are what one command asks of loadCaller beyond the rules every command has.
+type callerOptions struct {
+	// noProgram refuses, before any request, a kubeconfig whose credentials come from a program (a users[].user.exec plugin or an auth provider): hpcburst check starts
+	// no process, and client-go would run the plugin on the SelfSubjectReview. The other commands may use one.
+	noProgram bool
+}
+
+// loadCallerWith is loadCaller with options.
+func loadCallerWith(ctx context.Context, flagPath string, env Env, stderr io.Writer, opt callerOptions) (*caller, error) {
 	path := flagPath
 	if path == "" {
 		path = env.Kubeconfig
@@ -95,6 +110,9 @@ func loadCaller(ctx context.Context, flagPath string, env Env, stderr io.Writer)
 	ns, _, err := cc.Namespace()
 	if err != nil {
 		return nil, kubeconfigUnusable(path)
+	}
+	if opt.noProgram && (rc.ExecProvider != nil || rc.AuthProvider != nil) {
+		return nil, usageError{errKubeconfigProgram}
 	}
 	rc.Timeout, rc.UserAgent = requestTimeout, "hpcburst"
 	wrapTransport(rc, env.WrapTransport)

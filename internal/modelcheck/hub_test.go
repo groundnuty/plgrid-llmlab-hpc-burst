@@ -172,9 +172,19 @@ func TestATemplateThatIsNotThereToReadIsAnErrorAndNeverTheEmptyTemplate(t *testi
 	if err == nil || !errors.Is(err, ErrTemplate) || got == hashOfEmpty {
 		t.Errorf("a revision the Hub does not have: %q, %v", got, err)
 	}
-	// The controller's path refuses the same Hub, so the case shows something the controller also treats as an error.
+	// The control: the controller's own path (Files, then TemplateSources) refuses the same two Hubs, so what the check calls an error is what the controller calls an
+	// error, and not a case the controller would read some other way. The healthy Hub is the control of the control: the controller's path reads it.
 	if _, err := controllersHash(t, hub.URL); err != nil {
-		t.Logf("the controller's path, for the checkpoint it lists: %v", err)
+		t.Fatalf("the controller's path refuses the healthy Hub, so a refusal below shows nothing: %v", err)
+	}
+	notServed := modelchecktest.NewHub(t, modelchecktest.Repository, modelchecktest.Revision, map[string]string{"chat_template.jinja": "{{ x }}"})
+	notServed.Fail["chat_template.jinja"] = http.StatusNotFound
+	if got, err := controllersHash(t, notServed.URL); err == nil {
+		t.Errorf("the controller's path reads a listed file that answers 404 as the template %s, so it does not refuse what the check refuses", got)
+	}
+	otherRev := modelchecktest.NewHub(t, modelchecktest.Repository, strings.Repeat("a", 40), map[string]string{"chat_template.jinja": "{{ x }}"})
+	if got, err := controllersHash(t, otherRev.URL); err == nil {
+		t.Errorf("the controller's path reads a revision the Hub does not have as the template %s, so it does not refuse what the check refuses", got)
 	}
 }
 

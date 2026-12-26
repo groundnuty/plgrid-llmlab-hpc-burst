@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/modelchecktest"
 )
@@ -104,6 +106,14 @@ func TestAConditionDecidedBeforeAnyRequestIsUnknownAndNothingIsSent(t *testing.T
 		{"no ready Instance", modelchecktest.Opts{Instances: []*v1alpha1.Instance{}}, "the deployment has no ready Instance", false},
 		{"no deployment", modelchecktest.Opts{NoDeployment: true}, "the deployment could not be read", false},
 		{"a stale Instance", modelchecktest.Opts{Variant: &modelchecktest.Stale}, modelchecktest.StaleID, true},
+		{"another deployment's ready Instance on the same pinned name", func() modelchecktest.Opts {
+			md := modelchecktest.Deployment()
+			md.Name, md.UID = "other-deployment", "00000000-0000-4000-8000-0000000000c0"
+			other := modelchecktest.Instance("other-deployment-aaaaa", "00000000-0000-4000-8000-0000000000d1", v1alpha1.InstanceReady)
+			other.OwnerReferences[0].Name, other.OwnerReferences[0].UID = md.Name, md.UID
+			return modelchecktest.Opts{Instances: []*v1alpha1.Instance{modelchecktest.Instance(modelchecktest.InstanceName, modelchecktest.InstanceUID, v1alpha1.InstanceReady), other},
+				Extra: []client.Object{md}}
+		}(), "2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/other-deployment-aaaaa)", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rep, err, rig := inspect(t, c.o, true, nil)

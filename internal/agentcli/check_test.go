@@ -9,12 +9,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -46,7 +49,7 @@ func newCheckWorld(t *testing.T, o modelchecktest.Opts) *checkWorld {
 	}
 	w.cli = &cli{
 		env: Env{},
-		connect: func(context.Context, string, io.Writer) (*caller, error) {
+		connectNoProgram: func(context.Context, string, io.Writer) (*caller, error) {
 			return &caller{c: rig.Reader, user: userA, groups: groupsOfAgent, namespace: modelchecktest.Namespace}, nil
 		},
 	}
@@ -350,7 +353,7 @@ func TestCheckUnknownCases(t *testing.T) {
 		{"two ready Instances", modelchecktest.Opts{Instances: []*v1alpha1.Instance{readyAs("example-deployment-r1", "00000000-0000-4000-8000-0000000000c2"), readyAs("example-deployment-r2", "00000000-0000-4000-8000-0000000000c3")}},
 			nil, "the deployment has 2 ready Instances (example-ns/example-deployment-r1, example-ns/example-deployment-r2)", false},
 		{"another deployment's ready Instance on the same pinned name", modelchecktest.Opts{Instances: []*v1alpha1.Instance{readyAs(modelchecktest.InstanceName, modelchecktest.InstanceUID), other},
-			Extra: []client.Object{otherMD}}, nil, "1 other ready Instance(s) (example-ns/other-deployment-aaaaa)", false},
+			Extra: []client.Object{otherMD}}, nil, "2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/other-deployment-aaaaa) have this Provider and deployment ID", false},
 		{"a recomputed ID that differs", modelchecktest.Opts{Variant: &modelchecktest.Stale}, nil, modelchecktest.StaleID, false},
 		{"a spec template removed since the Instance started", modelchecktest.Opts{Variant: &modelchecktest.Stale, Deployment: stale()},
 			func(t *testing.T) *modelchecktest.Hub { return hubFile(t, modelchecktest.Template, 0) }, modelchecktest.DeployID, false},
@@ -549,7 +552,7 @@ func TestCheckUsageErrorsAndAManagedDeploymentAreExit2(t *testing.T) {
 		{"a front that is ftp", replaceArg(good, "--front", "ftp://front.example:21"), "the front's URL is neither http nor https"},
 		{"a front with a path", replaceArg(good, "--front", "https://front.example:8443/v1"), "the front's URL holds more than a scheme, a host and a port"},
 		{"a front with credentials", replaceArg(good, "--front", "https://user:pw@front.example:8443"), "the front's URL holds credentials"},
-		{"a Hub token file with mode 644", append(cloneArgs(good), "--hub-token-file", hubOpen), "the Hub token file " + hubOpen + " has mode 0644"},
+		{"a Hub token file with mode 644", append(cloneArgs(good), "--hub-token-file", hubOpen), "hubfiles: unusable token file: " + hubOpen + " has mode 0644; it must be 0600 or 0400 (owner only)"},
 		{"an unknown flag", append(cloneArgs(good), "--instance", "x"), "flag provided but not defined: -instance"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -626,8 +629,8 @@ func TestCheckExitCodesOfTheCredential(t *testing.T) {
 	}
 	run := func(env Env, args ...string) (int, string) {
 		rt := &cli{env: env}
-		rt.connect = func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error) {
-			return loadCaller(ctx, kubeconfig, env, stderr)
+		rt.connectNoProgram = func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error) {
+			return loadCallerWith(ctx, kubeconfig, env, stderr, callerOptions{noProgram: true})
 		}
 		var out, errs bytes.Buffer
 		code := rt.run(context.Background(), append([]string{"check", modelchecktest.DeploymentName, "--front", "http://127.0.0.1:1", "--key-file", key}, args...), strings.NewReader(""), &out, &errs)
@@ -664,7 +667,7 @@ func TestCheckExitCodesOfTheCredential(t *testing.T) {
 func TestCheckUsageErrorsAreFoundBeforeAnythingIsConnected(t *testing.T) {
 	w := newCheckWorld(t, modelchecktest.Opts{})
 	connected := 0
-	w.cli.connect = func(context.Context, string, io.Writer) (*caller, error) {
+	w.cli.connectNoProgram = func(context.Context, string, io.Writer) (*caller, error) {
 		connected++
 		return nil, apiReadError{errors.New("the API is not there")}
 	}
@@ -684,5 +687,233 @@ func TestCheckUsageErrorsAreFoundBeforeAnythingIsConnected(t *testing.T) {
 	// And a connection that fails for the API's sake is UNKNOWN, through the fake connect too.
 	if code := w.run(); code != exitUnknown || connected != 1 {
 		t.Errorf("a failed SelfSubjectReview: exit %d after %d connections, want 3 after 1", code, connected)
+	}
+}
+
+// When no single Instance was found (none ready, two of its own, another deployment's ready Instance on the same pinned name), none is named as the one checked: the JSON
+// leaves `instance` and `deploymentID` out, the text says "instance: none checked", and the reason names EVERY ready Instance the pinned name reaches, the deployment's own
+// included.
+func TestCheckWhenNoSingleInstanceIsFoundNoneIsNamedAsTheOneChecked(t *testing.T) {
+	otherMD := modelchecktest.Deployment()
+	otherMD.Name, otherMD.UID = "other-deployment", types.UID("00000000-0000-4000-8000-0000000000c0")
+	other := modelchecktest.Instance("other-deployment-aaaaa", "00000000-0000-4000-8000-0000000000d1", v1alpha1.InstanceReady)
+	other.OwnerReferences[0].Name, other.OwnerReferences[0].UID = otherMD.Name, otherMD.UID
+	own := modelchecktest.Instance(modelchecktest.InstanceName, modelchecktest.InstanceUID, v1alpha1.InstanceReady)
+	second := modelchecktest.Instance("example-deployment-bbbbb", "00000000-0000-4000-8000-0000000000c2", v1alpha1.InstanceReady)
+	pending := modelchecktest.Instance("example-deployment-p", "00000000-0000-4000-8000-0000000000c1", v1alpha1.InstancePending)
+	for _, c := range []struct {
+		name  string
+		o     modelchecktest.Opts
+		names []string // every ready Instance the reason must name
+	}{
+		{"no ready Instance", modelchecktest.Opts{Instances: []*v1alpha1.Instance{pending}}, nil},
+		{"two ready Instances of its own", modelchecktest.Opts{Instances: []*v1alpha1.Instance{own, second}}, []string{"example-ns/example-deployment-aaaaa", "example-ns/example-deployment-bbbbb"}},
+		{"another deployment's ready Instance on the pinned name", modelchecktest.Opts{Instances: []*v1alpha1.Instance{own, other}, Extra: []client.Object{otherMD}},
+			[]string{"example-ns/example-deployment-aaaaa", "example-ns/other-deployment-aaaaa"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newCheckWorld(t, c.o)
+			if code := w.run("--json"); code != exitUnknown {
+				t.Fatalf("exit %d\n%s", code, w.errs.String())
+			}
+			var raw struct {
+				Check map[string]json.RawMessage `json:"check"`
+			}
+			if err := json.Unmarshal(w.out.Bytes(), &raw); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{"instance", "deploymentID"} {
+				if _, there := raw.Check[k]; there {
+					t.Errorf("the JSON has %q, which a run with no single Instance leaves out: %s", k, raw.Check[k])
+				}
+			}
+			var r report
+			_ = json.Unmarshal(w.out.Bytes(), &r)
+			reasons := strings.Join(r.Check.Reasons, "; ")
+			for _, n := range c.names {
+				if !strings.Contains(reasons, n) {
+					t.Errorf("the reasons %q do not name the ready Instance %s", reasons, n)
+				}
+			}
+			tw := newCheckWorld(t, c.o)
+			if code := tw.run(); code != exitUnknown {
+				t.Fatalf("text: exit %d", code)
+			}
+			contains(t, "the text output", tw.out.String(), "verdict: UNKNOWN\n", "instance: none checked\n")
+			lacks(t, "the text output", tw.out.String(), "\ndeployment ID: ", "(uid ")
+		})
+	}
+}
+
+// A later Instance read that fails does not hide what the KV read showed: the KV status the KV read saw is below the context (or unset), the throughput read then fails, and
+// the verdict is FAIL (exit 1), not UNKNOWN. Instance reads go Record, KV, throughput; the third is the one that fails. And the KV read's own failure is UNKNOWN.
+func TestCheckALaterFailedReadDoesNotTurnAKVFailureIntoAnUnknown(t *testing.T) {
+	failNth := func(n int) func(obj client.Object, key client.ObjectKey) error {
+		calls := 0
+		return func(obj client.Object, _ client.ObjectKey) error {
+			if _, ok := obj.(*v1alpha1.Instance); ok {
+				calls++
+				if calls == n {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "instances"}, "x", nil)
+				}
+			}
+			return nil
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		fault string
+		nth   int
+		code  int
+		kv    string
+	}{
+		{"kvCacheTokens below the flag, then the throughput read fails", "kv-below-max-model-len", 3, exitFail, "fail"},
+		{"kvCacheTokens unset, then the throughput read fails", "kv-unset", 3, exitFail, "fail"},
+		{"a healthy KV cache, then the throughput read fails", "", 3, exitOK, "ok"},
+		{"the KV read itself fails", "", 2, exitUnknown, "unknown"},
+		{"the KV read fails beside a record that is below the context", "record-max-model-len-low", 2, exitFail, "fail"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newCheckWorld(t, modelchecktest.Opts{Fault: c.fault, GetErr: failNth(c.nth)})
+			code, r := w.json()
+			if code != c.code || r.results()[nKV] != c.kv {
+				t.Errorf("exit %d, the KV check %q, want exit %d and %q (reasons %q)", code, r.results()[nKV], c.code, c.kv, r.Check.Reasons)
+			}
+		})
+	}
+}
+
+// The Hub token file is validated as pkg/hubfiles reads a token (hubfiles.CheckTokenFile, the same code): a file that a read of the Hub would refuse is exit 2 before anything is
+// read, whether or not the spec has a template of its own (the Hub is not read then, and the file would never be looked at). The message names the file and what is wrong and
+// holds no content.
+func TestCheckAMalformedHubTokenFileIsAUsageErrorBeforeAnythingIsRead(t *testing.T) {
+	const secret = "SEEDHUBTOKENCONTENT"
+	dir := t.TempDir()
+	write := func(name, content string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(p, mode)
+		return p
+	}
+	cases := []struct{ name, path, want string }{
+		{"empty", write("empty", "", 0o600), "is empty"},
+		{"only whitespace", write("blank", "\n  \n", 0o600), "is empty"},
+		{"two lines", write("two", secret+"\nsecond\n", 0o600), "holds more than one line or characters a token cannot have"},
+		{"a space inside", write("space", "to ken "+secret, 0o600), "holds more than one line or characters a token cannot have"},
+		{"larger than the limit", write("big", strings.Repeat("a", 4097), 0o600), "is larger than 4096 bytes"},
+		{"mode 644", write("open", secret, 0o644), "has mode 0644"},
+		{"not a regular file", dir, "is not a regular file"},
+		{"not there", filepath.Join(dir, "none"), "no such file or directory"},
+	}
+	stale := modelchecktest.Deployment()
+	stale.Spec.Source.Served.ChatTemplate = nil
+	for _, o := range []struct {
+		name string
+		opts modelchecktest.Opts
+	}{{"a spec with a template of its own", modelchecktest.Opts{}}, {"a spec with none", modelchecktest.Opts{Deployment: stale}}} {
+		for _, c := range cases {
+			t.Run(o.name+"/"+c.name, func(t *testing.T) {
+				w := newCheckWorld(t, o.opts)
+				connected := 0
+				w.cli.connectNoProgram = func(context.Context, string, io.Writer) (*caller, error) { connected++; return nil, io.EOF }
+				if code := w.run("--hub-token-file", c.path); code != exitUsage || !strings.Contains(w.errs.String(), c.want) {
+					t.Errorf("exit %d, stderr %q, want exit 2 and %q", code, w.errs.String(), c.want)
+				}
+				if connected != 0 || len(w.rig.Reads()) != 0 || len(w.rig.Front.Requests()) != 0 {
+					t.Errorf("a usage error connected %d times, read %v and sent %d requests", connected, w.rig.Reads(), len(w.rig.Front.Requests()))
+				}
+				if strings.Contains(w.errs.String(), secret) || strings.Contains(w.out.String(), secret) {
+					t.Errorf("the token's content is in the output")
+				}
+			})
+		}
+	}
+	// The control: a good token file is no usage error.
+	w := newCheckWorld(t, modelchecktest.Opts{})
+	if code := w.run("--hub-token-file", write("good", "example-hub-token\n", 0o600)); code != exitOK {
+		t.Errorf("a good token file: exit %d, stderr %q", code, w.errs.String())
+	}
+}
+
+// hpcburst check starts no process: a kubeconfig whose credentials come from a program (a users[].user.exec plugin, or an auth provider) is refused, before the
+// SelfSubjectReview, which is where client-go would run it. The plugin here writes a marker file if it is run. The control runs the very same kubeconfig through the
+// credential path every other command has (callerOptions{}), where the plugin IS run: so the marker is something the test can see.
+func TestCheckRefusesAKubeconfigThatRunsAProgramForItsCredentials(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "plugin-ran")
+	// A TLS stand-in: client-go reads a kubeconfig's credentials, a plugin's included, only for a server it can send them to securely.
+	var mu sync.Mutex
+	var seen []string
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview",
+			"status": map[string]any{"userInfo": map[string]any{"username": userA, "groups": groupsOfAgent}}})
+	}))
+	t.Cleanup(api.Close)
+	requests := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}
+	exec := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: %q, insecure-skip-tls-verify: true}}]
+users: [{name: u, user: {exec: {apiVersion: client.authentication.k8s.io/v1, command: /bin/sh, interactiveMode: Never, args: ["-c", "touch %s; echo '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\"}}'"]}}}]
+contexts: [{name: x, context: {cluster: c, user: u, namespace: ns}}]
+current-context: x
+`, api.URL, marker)
+	provider := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: %q, insecure-skip-tls-verify: true}}]
+users: [{name: u, user: {auth-provider: {name: oidc, config: {idp-issuer-url: "https://issuer.example", client-id: x}}}}]
+contexts: [{name: x, context: {cluster: c, user: u, namespace: ns}}]
+current-context: x
+`, api.URL)
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	key := filepath.Join(dir, "front.key")
+	if err := os.WriteFile(key, []byte(modelchecktest.Key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ name, kubeconfig string }{{"an exec plugin", write("exec.kubeconfig", exec)}, {"an auth provider", write("provider.kubeconfig", provider)}} {
+		t.Run(c.name, func(t *testing.T) {
+			env := Env{}
+			rt := &cli{env: env}
+			rt.connectNoProgram = func(ctx context.Context, kubeconfig string, stderr io.Writer) (*caller, error) {
+				return loadCallerWith(ctx, kubeconfig, env, stderr, callerOptions{noProgram: true})
+			}
+			var out, errs bytes.Buffer
+			code := rt.run(context.Background(), []string{"check", modelchecktest.DeploymentName, "--kubeconfig", c.kubeconfig, "--front", "http://127.0.0.1:1", "--key-file", key},
+				strings.NewReader(""), &out, &errs)
+			if code != exitUsage || !strings.Contains(errs.String(), "the kubeconfig runs a program for its credentials") {
+				t.Errorf("exit %d, stderr %q, want exit 2 naming why", code, errs.String())
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("the plugin ran: its marker file is there")
+			}
+			if got := requests(); len(got) != 0 {
+				t.Errorf("the API server saw %q: not even the SelfSubjectReview may be made", got)
+			}
+		})
+	}
+	// The control: the credential path of the other commands runs the plugin on its SelfSubjectReview.
+	if _, err := loadCaller(context.Background(), filepath.Join(dir, "exec.kubeconfig"), Env{}, io.Discard); err != nil {
+		t.Logf("the other commands' credential path: %v", err)
+	}
+	if got := requests(); len(got) == 0 {
+		t.Errorf("the control reached no API server, so the check above shows nothing")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the control did not run the plugin (no marker), so the test cannot see a plugin that runs: %v", err)
 	}
 }
