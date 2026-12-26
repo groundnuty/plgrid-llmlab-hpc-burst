@@ -7,6 +7,8 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -303,6 +305,38 @@ func (b *Batch) Queue(ctx context.Context) ([]provider.Job, error) {
 		return nil, err
 	}
 	return b.queueJobs(l, func(queueRecord) bool { return true })
+}
+
+// QueueState is one job of the queue listing as the scheduler states it, and nothing derived from it.
+type QueueState struct {
+	// ID is the job ID.
+	ID string
+	// Name is the job name.
+	Name string
+	// State is the scheduler's own job state, upper case: the base state, then any flags. It is empty when the
+	// listing gives none.
+	State []string
+}
+
+// QueueStates returns every job of the calling user in the queue listing with the scheduler's own state, read from
+// the same listing as Queue and sorted by job ID, and interprets none of it. Queue turns each record into a job with
+// a phase, and fails the whole listing when one record's state has no phase (an empty state, or a base state the
+// plugin does not know, such as SPECIAL_EXIT, RESIZING or STAGE_OUT): a job of another name under the same login can
+// then hide every other job. QueueStates fails only when the listing itself cannot be read, and a reader that
+// decides from the state (hpcburst can-submit) uses it. Queue, ListByTag and every caller of the controllers are
+// unchanged.
+func (b *Batch) QueueStates(ctx context.Context) ([]QueueState, error) {
+	l, err := b.queue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	recs := append([]queueRecord(nil), l.records...)
+	sort.SliceStable(recs, func(i, k int) bool { return recs[i].JobID < recs[k].JobID })
+	out := make([]QueueState, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, QueueState{ID: strconv.FormatInt(r.JobID, 10), Name: r.Name, State: r.JobState.upper()})
+	}
+	return out, nil
 }
 
 // accounting runs one sacct line and merges its records. A failed read is
