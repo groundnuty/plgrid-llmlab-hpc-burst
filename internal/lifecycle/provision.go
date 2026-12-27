@@ -253,10 +253,10 @@ func (p *pass) warmOf(pv *providerView) []*v1alpha1.Allocation {
 // Instance until the replacement's own replacement, planned only then, starts and is ready. At exactly the lead it is used.
 // The pick is the first of warmOf's, the latest hard end first, so it is the same on every pass.
 func (p *pass) warmFor(pv *providerView, params v1alpha1.BatchParameters, pred *v1alpha1.Instance) (warm *v1alpha1.Allocation, deferUntil time.Time) {
-	need := 2*startToReady(p.md, pv.class) + drainWindowOf(pv, p.md)
+	need := warmLeaseNeed(pv, p.md)
 	for _, a := range p.warmOf(pv) {
 		obs := a.Status.AtProvider
-		if obs.HardEnd == nil || obs.HardEnd.Sub(p.now) <= need || !fits(a, params) || !p.drainsAfter(pv, a, pred) {
+		if obs.HardEnd == nil || leaseTooShort(obs.HardEnd.Time, p.now, need) || !fits(a, params) || !p.drainsAfter(pv, a, pred) {
 			continue
 		}
 		if len(p.r.Backend.registrations(a.UID)) > 0 {
@@ -337,6 +337,21 @@ func fits(a *v1alpha1.Allocation, params v1alpha1.BatchParameters) bool {
 	b := a.Spec.ForProvider.Batch
 	return b != nil && b.Partition == params.Partition && b.GPUs == params.GPUs &&
 		b.CPUsPerTask >= params.CPUsPerTask && b.Memory.Cmp(params.Memory) >= 0
+}
+
+// warmLeaseNeed is the lease warm placement needs on a Provider's Allocation, more than which an Instance of the
+// deployment may go on it: twice the class's last measured start-to-ready time (30 min until one is measured) plus
+// the drain window as the deployment's routing makes it (HBEP-7, open question 14). Placement (warmFor) and the
+// release of an Allocation nothing can use (retention, releaseWhenUnusable) read this one value, so what cannot be
+// placed on is what is released (HBEP-7, Retention, Release when nothing can use it). pv's profile must be known.
+func warmLeaseNeed(pv *providerView, md *v1alpha1.ModelDeployment) time.Duration {
+	return 2*startToReady(md, pv.class) + drainWindowOf(pv, md)
+}
+
+// leaseTooShort reports whether an Allocation whose job ends at hardEnd has, at now, a lease left not above need:
+// no Instance can be placed on it (warmFor), and under releaseWhenUnusable it is released.
+func leaseTooShort(hardEnd, now time.Time, need time.Duration) bool {
+	return hardEnd.Sub(now) <= need
 }
 
 func drainWindowOf(pv *providerView, md *v1alpha1.ModelDeployment) time.Duration {

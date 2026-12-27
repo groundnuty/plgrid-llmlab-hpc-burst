@@ -280,16 +280,26 @@ func (b *planBuilder) view(a *v1alpha1.Allocation, base fateView) fateView {
 			base.maxIdle = pv.settings.maxIdle
 		}
 	}
+	// The opt-in is read structurally: the plan's effect never depends on the lease left when it is computed
+	// (HBEP-7, Retention, In an Operation's plan), so unusableNeed, the clock rule, stays unset here.
+	base.releaseWhenUnusable = !base.deleted && releaseWhenUnusableOf(b.p.md)
 	return base
 }
 
 // addFate adds the Allocation target for what retention does with an Allocation the plan empties: kept, or
 // released at once. A trim, over-allocation's own, needs no approval.
 func (b *planBuilder) addFate(a *v1alpha1.Allocation, base fateView, trim bool) {
-	effect, until := allocationFate(a, b.view(a, base), b.req.at)
+	v := b.view(a, base)
+	effect, until := allocationFate(a, v, b.req.at)
 	needs, rule := allocationNeeds(effect)
 	if effect == v1alpha1.PlanEffectKeep {
 		rule = ruleKeep + ", until " + keepDate(until)
+		// Under releaseWhenUnusable the kept Allocation is released before its hard end, whatever its lease now: a
+		// release of a started Allocation before its hard end, which needs approval in a plan (open question 8; HBEP-7,
+		// Retention, In an Operation's plan).
+		if v.releaseWhenUnusable && a.Spec.RetentionPolicy.EffectiveMode() == v1alpha1.RetentionKeep {
+			needs, rule = true, ruleKeepUnusable+", until "+keepDate(until)
+		}
 	}
 	if trim {
 		needs, rule = false, ruleOverAllocation

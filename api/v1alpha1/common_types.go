@@ -142,6 +142,7 @@ const (
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.mode) && self.mode == 'ReleaseWhenIdle') ? has(self.idleLimit) : !has(self.idleLimit)",message="idleLimit is required with mode ReleaseWhenIdle and refused with mode Keep"
 // +kubebuilder:validation:XValidation:rule="!(has(self.mode) && self.mode == 'ReleaseWhenIdle') || !has(self.until)",message="until is refused with mode ReleaseWhenIdle: an Allocation released when idle is not kept until a date"
+// +kubebuilder:validation:XValidation:rule="!(has(self.mode) && self.mode == 'ReleaseWhenIdle') || !has(self.releaseWhenUnusable) || !self.releaseWhenUnusable",message="releaseWhenUnusable goes with mode Keep: ReleaseWhenIdle already releases an empty Allocation after its idle limit"
 type RetentionPolicy struct {
 	// Mode is Keep or ReleaseWhenIdle. Unset means Keep.
 	//
@@ -163,6 +164,17 @@ type RetentionPolicy struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="idleLimit must be a positive duration that fits Go's time.Duration (above 0s, at most 2562047h)"
 	IdleLimit *Duration `json:"idleLimit,omitempty"`
+
+	// ReleaseWhenUnusable, with mode Keep, releases an empty, started Allocation that no Instance of its
+	// deployment can use before its hard end: one whose lease left is not above warm placement's threshold,
+	// twice its class's last measured start-to-ready time plus the drain window (HBEP-7, Retention, Release when
+	// nothing can use it; open question 18). It is opt-in, since open question 8 requires approval for any release
+	// while a retention policy says keep; without it, Keep is unchanged. The lifecycle controller reads it from the
+	// ModelDeployment's current spec, so removing it before a drain ends keeps that Allocation. It is not a
+	// deployment-ID input.
+	//
+	// +optional
+	ReleaseWhenUnusable bool `json:"releaseWhenUnusable,omitempty"`
 }
 
 // EffectiveMode returns the mode that applies: Keep when none is set. A nil

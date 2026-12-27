@@ -746,6 +746,7 @@ func TestModelDeploymentProviderNamesAreOrderedAndUnique(t *testing.T) {
 func TestRetentionPolicy(t *testing.T) {
 	const msg = "idleLimit is required with mode ReleaseWhenIdle and refused with mode Keep"
 	const until = "until is refused with mode ReleaseWhenIdle"
+	const unusable = "releaseWhenUnusable goes with mode Keep"
 	pol := func(p v1alpha1.RetentionPolicy) func(*v1alpha1.ModelDeployment) {
 		return func(md *v1alpha1.ModelDeployment) { md.Spec.RetentionPolicy = &p }
 	}
@@ -757,6 +758,8 @@ func TestRetentionPolicy(t *testing.T) {
 		{"release when idle with a date to keep until", pol(v1alpha1.RetentionPolicy{
 			Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: ptr.To(v1alpha1.Duration("10m")), Until: date}), until},
 		{"an unknown mode", pol(v1alpha1.RetentionPolicy{Mode: "Forever"}), "Unsupported value"},
+		{"release when idle with releaseWhenUnusable", pol(v1alpha1.RetentionPolicy{
+			Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: ptr.To(v1alpha1.Duration("10m")), ReleaseWhenUnusable: true}), unusable},
 		{"an idle limit that is not a duration", pol(v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: ptr.To(v1alpha1.Duration("soon"))}), "idleLimit"},
 	}, []mdCase{
 		{"keep until a date", pol(v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, Until: date}), ""},
@@ -764,6 +767,9 @@ func TestRetentionPolicy(t *testing.T) {
 		{"keep with no date (the deployment's end time)", pol(v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep}), ""},
 		{"an empty policy", pol(v1alpha1.RetentionPolicy{}), ""},
 		{"release when idle after a limit", pol(v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: ptr.To(v1alpha1.Duration("30m"))}), ""},
+		{"keep with releaseWhenUnusable (HBEP-7, open question 18)", pol(v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, ReleaseWhenUnusable: true}), ""},
+		{"releaseWhenUnusable with no mode, which is keep", pol(v1alpha1.RetentionPolicy{ReleaseWhenUnusable: true}), ""},
+		{"keep until a date with releaseWhenUnusable", pol(v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, Until: date, ReleaseWhenUnusable: true}), ""},
 	})
 }
 

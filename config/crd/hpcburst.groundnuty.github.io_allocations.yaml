@@ -273,6 +273,16 @@ spec:
                     - Keep
                     - ReleaseWhenIdle
                     type: string
+                  releaseWhenUnusable:
+                    description: |-
+                      ReleaseWhenUnusable, with mode Keep, releases an empty, started Allocation that no Instance of its
+                      deployment can use before its hard end: one whose lease left is not above warm placement's threshold,
+                      twice its class's last measured start-to-ready time plus the drain window (HBEP-7, Retention, Release when
+                      nothing can use it; open question 18). It is opt-in, since open question 8 requires approval for any release
+                      while a retention policy says keep; without it, Keep is unchanged. The lifecycle controller reads it from the
+                      ModelDeployment's current spec, so removing it before a drain ends keeps that Allocation. It is not a
+                      deployment-ID input.
+                    type: boolean
                   until:
                     description: |-
                       Until is the date a kept Allocation is kept until: a date, a grant's end
@@ -290,6 +300,10 @@ spec:
                     released when idle is not kept until a date'
                   rule: '!(has(self.mode) && self.mode == ''ReleaseWhenIdle'') ||
                     !has(self.until)'
+                - message: 'releaseWhenUnusable goes with mode Keep: ReleaseWhenIdle
+                    already releases an empty Allocation after its idle limit'
+                  rule: '!(has(self.mode) && self.mode == ''ReleaseWhenIdle'') ||
+                    !has(self.releaseWhenUnusable) || !self.releaseWhenUnusable'
               writeConnectionSecretToRef:
                 description: |-
                   WriteConnectionSecretToReference names a Secret for connection details.
