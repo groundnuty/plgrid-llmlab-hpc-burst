@@ -73,6 +73,7 @@ func (p *pass) recordEnd() error {
 			return fmt.Errorf("record the deployment's end: %w", err)
 		}
 		if reason == v1alpha1.EndRecordServingWindow {
+			p.windowEndedNow = true
 			p.r.Recorder.Event(p.md, nil, eventEnded, v1alpha1.ReasonWindowEnded,
 				fmt.Sprintf("the serving window ended at %s and is final: the deployment shuts down, and a new ModelDeployment serves again",
 					deploymentspec.FormatRecordedEnd(at)))
@@ -122,9 +123,12 @@ func (p *pass) endTimeIgnored(md *v1alpha1.ModelDeployment) {
 		fmt.Sprintf("spec.endTime %s is ignored: the deployment's end was recorded at %s, and it stays shut down; %s", value, at, how))
 }
 
-// endTimeOf is the deployment's end time as retention reads it: the recorded end's time while one is recorded, never a
-// later spec.endTime that the record ignores, else spec.endTime (HBEP-7, Retention; The recorded end).
-func endTimeOf(md *v1alpha1.ModelDeployment) *time.Time {
+// endTimeOf is the pass's deployment's end time as retention and an Operation's plan read it: the recorded end's time
+// while one is recorded, never a later spec.endTime that the record ignores (HBEP-7, Retention; The recorded end); for
+// a windowed deployment the window's effective end, computed in this pass, never status.servingWindow.end, which is
+// written only at step 10 (HBEP-7, The one-off serving window, At the end); else spec.endTime.
+func (p *pass) endTimeOf() *time.Time {
+	md := p.md
 	if md == nil {
 		return nil
 	}
@@ -132,11 +136,11 @@ func endTimeOf(md *v1alpha1.ModelDeployment) *time.Time {
 		t := md.Status.Ended.Time.Time
 		return &t
 	}
-	// A windowed deployment's default keep-until is the window's effective end, not only spec.endTime (HBEP-7, The
-	// one-off serving window, At the end).
-	if s := md.Status.ServingWindow; md.Spec.ServingWindow != nil && s != nil && s.End != nil {
-		t := s.End.Time
-		return &t
+	if windowed(md) {
+		if end, ok := p.windowEnd(); ok {
+			return &end
+		}
+		return nil
 	}
 	if md.Spec.EndTime == nil {
 		return nil

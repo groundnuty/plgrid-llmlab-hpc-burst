@@ -116,8 +116,11 @@ type pass struct {
 	holds map[holdKey]bool
 	// holdEnds are the failed Instances of the unlifted crash-loop hold records, each with its trigger: one not ended
 	// yet had its end cut short, which resumeHoldEnd carries out.
-	holdEnds  map[types.UID]string
-	classList []v1alpha1.AcceleratorClass
+	holdEnds map[types.UID]string
+	// windowEndedNow: this pass recorded a serving window's end (recordEnd), so step 10 writes the window's block
+	// from this pass's values once more before it freezes it (servingwindow.go, windowStatus).
+	windowEndedNow bool
+	classList      []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation
 	insts  []*v1alpha1.Instance

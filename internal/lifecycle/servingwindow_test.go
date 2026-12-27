@@ -230,6 +230,9 @@ func TestWindowEarlyRelease(t *testing.T) {
 	if rec := windowEnded(rg); rec.Reason != v1alpha1.EndRecordServingWindow {
 		t.Errorf("status.ended %+v, want reason ServingWindow: an early end time ends a window for good", rec)
 	}
+	if s := rg.md("md").Status.ServingWindow; s == nil || s.End == nil || !s.End.Equal(rg.md("md").Spec.EndTime) {
+		t.Errorf("status.servingWindow %+v, want end = the early end time: the pass that ended it writes the end it ended at", s)
+	}
 	name := rg.instances("md")[0].Name
 	w.run(5*time.Minute, 10*time.Second)
 	if in := rg.instance(name); in.Status.Phase != v1alpha1.InstanceDraining || len(rg.allocations("md")) != 1 {
@@ -463,21 +466,65 @@ func TestWindowEndRaisesNoEndTimeIgnoredOnAnUnsetEndTime(t *testing.T) {
 }
 
 // Retention's default keep-until for a windowed deployment is the window's effective end (HBEP-7, The one-off serving
-// window, At the end), read by endTimeOf, which retention, an Operation's plan and the shutdown plan all ask: during
-// the window, before any end is recorded, an Allocation's fate in a plan names that end, not the hard end. Once the end
-// is recorded, the record's time is what every caller reads. It fails a keep-until that reads only spec.endTime.
+// window, At the end), computed in the pass: endTimeOf, which retention, an Operation's plan and the shutdown plan all
+// read before step 10, ignores status.servingWindow.end even when it is stale. Once the end is recorded, the record's
+// time is what every caller reads. It fails a keep-until that reads only spec.endTime, and one read from status.
 func TestWindowKeepUntilIsTheEffectiveEnd(t *testing.T) {
-	end := metav1.NewTime(rigStart.Add(3 * time.Hour))
-	w := v1alpha1.Duration("2h")
-	md := mdSpec("md")
-	md.Spec.ServingWindow = &w
-	md.Status.ServingWindow = &v1alpha1.ServingWindowStatus{Start: &metav1.Time{Time: rigStart.Add(time.Hour)}, End: &end}
-	if got := endTimeOf(md); got == nil || !got.Equal(end.Time) {
-		t.Errorf("endTimeOf during the window = %v, want the effective end %s", got, end.Time.Format(time.RFC3339))
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the start", func() bool {
+		s := rg.md("md").Status.ServingWindow
+		return s != nil && s.Start != nil
+	})
+	start := windowStartOf(t, rg)
+	md := rg.md("md")
+	stale := metav1.NewTime(rg.clock.Now().Add(-time.Minute))
+	md.Status.ServingWindow.End = &stale
+	if err := rg.c.Status().Update(rg.ctx, md); err != nil {
+		t.Fatal(err)
 	}
-	md.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(rigStart.Add(2 * time.Hour)), Reason: v1alpha1.EndRecordServingWindow}
-	if got := endTimeOf(md); got == nil || !got.Equal(rigStart.Add(2*time.Hour)) {
+	p := rg.passOf("md")
+	if got := p.endTimeOf(); got == nil || !got.Equal(start.Add(2*time.Hour)) {
+		t.Errorf("endTimeOf during the window = %v, want the effective end %s, not the stale status end %s", got, start.Add(2*time.Hour).Format(time.RFC3339), stale.Format(time.RFC3339))
+	}
+	p.md.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(start.Add(90 * time.Minute)), Reason: v1alpha1.EndRecordServingWindow}
+	if got := p.endTimeOf(); got == nil || !got.Equal(start.Add(90*time.Minute)) {
 		t.Errorf("endTimeOf once the end is recorded = %v, want the record's time", got)
+	}
+}
+
+// With no Provider or profile view for the serving Instance, the latest reachable end is the Allocation's hard end
+// itself: the window still can't outlast the lease. It fails a latest end that disappears with the view.
+func TestWindowLatestEndWithoutAProviderView(t *testing.T) {
+	rg, w := windowRig(t, "10h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	p := rg.passOf("md")
+	he := rg.allocations("md")[0].Status.AtProvider.HardEnd
+	if he == nil {
+		t.Fatal("the Allocation has no hard end")
+	}
+	p.pvByName = map[string]*providerView{} // the view is gone
+	if le, ok := p.windowLatestEnd(); !ok || !le.Equal(he.Time) {
+		t.Errorf("windowLatestEnd with no view = %v, %t; want the hard end %s", le, ok, he.Format(time.RFC3339))
+	}
+}
+
+// The remainder is held to the classes a replacement could be placed in: a held or blocked class, unmeasured, doesn't
+// pull it down to the default.
+func TestWindowStartToReadySkipsClassesThatCannotPlace(t *testing.T) {
+	a := v1alpha1.AcceleratorClass{GPUModel: "gpu-a", CPUArch: "x86_64"}
+	b := v1alpha1.AcceleratorClass{GPUModel: "gpu-b", CPUArch: "x86_64"}
+	md := mdSpec("md")
+	md.Status.StartToReady = []v1alpha1.ClassStartToReady{{AcceleratorClass: a, Duration: v1alpha1.Duration("40m0s")}}
+	p := &pass{md: md, ids: map[v1alpha1.AcceleratorClass]*classID{
+		a: {class: a, id: "id-a"},
+		b: {class: b, id: "id-b", held: "a crash-loop hold"},
+	}}
+	if got := p.windowStartToReady(); got != 40*time.Minute {
+		t.Errorf("windowStartToReady = %s, want A's measured 40 min: held class B places nothing", got)
+	}
+	p.ids[b].held = ""
+	if got := p.windowStartToReady(); got != defaultStartToReady {
+		t.Errorf("with B usable and unmeasured, windowStartToReady = %s, want the default %s", got, defaultStartToReady)
 	}
 }
 

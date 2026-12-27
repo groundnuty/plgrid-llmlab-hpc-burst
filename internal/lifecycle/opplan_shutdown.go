@@ -26,7 +26,7 @@ type shutdownPlan struct {
 // Instance's target, by the same test.
 func (b *planBuilder) shutdown(s shutdownPlan) {
 	p, md, at := b.p, b.p.md, b.req.at
-	base := fateView{deleted: s.deleted, endTime: endTimeOf(md)}
+	base := fateView{deleted: s.deleted, endTime: p.endTimeOf()}
 	if s.endsNow {
 		base.endTime = &at
 	}

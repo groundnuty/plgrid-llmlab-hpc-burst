@@ -65,10 +65,6 @@ func (p *pass) windowLatestEnd() (time.Time, bool) {
 	if in == nil {
 		return time.Time{}, false
 	}
-	pv := p.pvOf(in.Labels)
-	if pv == nil || pv.profile == nil {
-		return time.Time{}, false
-	}
 	var leaseEnd *metav1.Time
 	if a := p.allocs[in.Spec.AllocationRef.Name]; a != nil && a.Status.AtProvider.HardEnd != nil {
 		leaseEnd = a.Status.AtProvider.HardEnd
@@ -78,9 +74,15 @@ func (p *pass) windowLatestEnd() (time.Time, bool) {
 	if leaseEnd == nil {
 		return time.Time{}, false
 	}
+	// With no Provider or profile view the drain window is unknown: the hard end itself is the wall, never later than
+	// the job's end, so the window still can't outlast the lease.
+	pv := p.pvOf(in.Labels)
+	if pv == nil || pv.profile == nil {
+		return leaseEnd.Time, true
+	}
 	ds, err := v1alpha1.DrainStart(leaseEnd.Time, pv.profile.Spec, p.md.Spec.Routing)
 	if err != nil {
-		return time.Time{}, false
+		return leaseEnd.Time, true
 	}
 	return ds, true
 }
@@ -141,13 +143,14 @@ func (p *pass) windowAllowsPrimary() bool {
 	return end.Sub(p.now) >= p.windowStartToReady()
 }
 
-// windowStartToReady is the start-to-ready time the remainder is held to: the shortest of the deployment's classes'
-// (each its last measured time, or the default until one is measured), since the replacement may be placed in any of
-// them. It reads the status's measurements, never a past Instance, which a tombstone may have deleted.
+// windowStartToReady is the start-to-ready time the remainder is held to: the shortest of the classes the
+// replacement could be placed in, those whose current ID is resolved and neither blocked nor held (each its last
+// measured time, or the default until one is measured). It reads the status's measurements, never a past Instance,
+// which a tombstone may have deleted.
 func (p *pass) windowStartToReady() time.Duration {
 	var best time.Duration
 	for c, cid := range p.ids {
-		if cid == nil {
+		if cid == nil || cid.id == "" || cid.problem != "" || cid.blocked != "" || cid.held != "" {
 			continue
 		}
 		if d := startToReady(p.md, c); best == 0 || d < best {
@@ -180,8 +183,9 @@ func (p *pass) windowStatus(next *v1alpha1.ModelDeployment) (started bool) {
 	if old != nil {
 		s.Start = old.Start
 	}
-	if md.Status.Ended != nil && old != nil {
-		// The window has ended: its end and latest end stay as they were when it ended, whatever a later edit says.
+	if md.Status.Ended != nil && old != nil && !p.windowEndedNow {
+		// The window ended in an earlier pass: its end and latest end stay as that pass wrote them, whatever a later
+		// edit says.
 		s.End, s.LatestEnd = old.End, old.LatestEnd
 		s.Ignored = ignoredFields(md)
 		next.Status.ServingWindow = s
@@ -197,7 +201,15 @@ func (p *pass) windowStatus(next *v1alpha1.ModelDeployment) (started bool) {
 		t := metav1.NewTime(le)
 		s.LatestEnd = &t
 	}
-	if end, ok := p.windowEnd(); ok {
+	if rec := md.Status.Ended; rec != nil {
+		// The pass that ended the window writes the end it ended at: the effective end when it had come, else the
+		// record's time (instances set to 0 ends it before its effective end).
+		t := rec.Time
+		if end, ok := p.windowEnd(); ok && end.Before(rec.Time.Time) {
+			t = metav1.NewTime(end)
+		}
+		s.End = &t
+	} else if end, ok := p.windowEnd(); ok {
 		t := metav1.NewTime(end)
 		s.End = &t
 		p.at(end)
