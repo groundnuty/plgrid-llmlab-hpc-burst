@@ -8,6 +8,7 @@
 |---|---|
 | `hpcburst scale <md> --instances N` | creates a `Scale` Operation for the ModelDeployment, waits for its plan, prints it, and asks to confirm |
 | `hpcburst end <md> [--delete]` | the same for an `End`; `--delete` removes the ModelDeployment |
+| `hpcburst end <md> --now` | no Operation: sets `spec.endTime` to now when it is unset or later and the deployment's end is not recorded, never later, and writes nothing otherwise; prints, or with `--json` returns, `{"schemaVersion", "modelDeployment", "written", "endTime", "why"}` (HBEP-7, The recorded end) |
 | `hpcburst release <allocation>...` or `-l <selector>` | the same for a `Release`, one Operation per ModelDeployment the Allocations belong to |
 | `hpcburst confirm <operation> --plan <id>` | confirms the plan with that ID |
 | `hpcburst approvals [-A]` | lists the Operations the caller may approve and has not approved yet |

@@ -226,6 +226,11 @@ func (p *pass) shutsDown() bool {
 }
 
 func (p *pass) run() error {
+	// The recorded end first, before anything acts (HBEP-7, The recorded end): a pending named reopen, then the end
+	// itself once spec.endTime has passed, in a status write of its own. A write that fails acts on nothing.
+	if err := p.recordEnd(); err != nil {
+		return err
+	}
 	md := p.md
 	p.shutdown = p.shutsDown()
 	if md != nil && md.Spec.EndTime != nil {
@@ -262,7 +267,12 @@ func (p *pass) run() error {
 	instErr = errors.Join(instErr, p.operations())
 	// An Operation may have written the spec and set p.md: a Scale to zero, an End, a delete (opexec.go, applySpec).
 	// The rest of the pass works from what it wrote, never from the object read at the start, and a spec that could
-	// not be written holds back every creation of this pass.
+	// not be written holds back every creation of this pass. An End's write records the end before retention acts.
+	if md := p.md; p.shutdown && md != nil && md.Status.Ended == nil && md.Spec.EndTime != nil && !p.now.Before(md.Spec.EndTime.Time) {
+		if err := p.recordEnd(); err != nil {
+			return errors.Join(instErr, err)
+		}
+	}
 	md = p.md
 	if md != nil && md.Spec.Source.Served != nil && !p.shutdown && !p.opsHold && !p.creationHeld() {
 		if err := p.capacity(); err != nil {

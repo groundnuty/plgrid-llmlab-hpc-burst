@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 )
 
 // isExecuting reports whether the Operation is committed and not finished: Executing, or PartlyFailed with a failure
@@ -236,7 +237,9 @@ func (p *pass) specEffectHolds(op *v1alpha1.Operation, md *v1alpha1.ModelDeploym
 		if op.Spec.End != nil && op.Spec.End.Delete {
 			return false // a live deployment that is not being deleted
 		}
-		return md.Spec.EndTime != nil && !md.Spec.EndTime.After(p.now)
+		// A recorded end holds the End's effect whatever spec.endTime says (HBEP-7, The recorded end): an end time moved
+		// later during its drain is ignored, and the End finishes.
+		return deploymentspec.Ended(md) || (md.Spec.EndTime != nil && !md.Spec.EndTime.After(p.now))
 	}
 	return true
 }
@@ -390,7 +393,8 @@ func (p *pass) applySpec(op *v1alpha1.Operation) error {
 			}
 			return p.recordSpecWritten(op, "the deployment's delete was asked for")
 		}
-		if md.Spec.EndTime == nil || md.Spec.EndTime.After(p.now) {
+		// A deployment whose end is recorded gets no write: it has ended (HBEP-7, The recorded end).
+		if !deploymentspec.Ended(md) && (md.Spec.EndTime == nil || md.Spec.EndTime.After(p.now)) {
 			t := metav1.NewTime(p.now)
 			write, why = md.DeepCopy(), "set spec.endTime to now"
 			write.Spec.EndTime = &t

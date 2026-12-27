@@ -1029,6 +1029,34 @@ spec:
                   aims for.
                 format: int32
                 type: integer
+              ended:
+                description: |-
+                  Ended is the deployment's recorded end (beta; HBEP-7, The recorded end): written by the lifecycle controller in
+                  the first pass that finds spec.endTime past, before that pass acts, and never cleared by the controller itself.
+                  While it is recorded the deployment stays shut down whatever spec.endTime says, until a named reopen.
+                properties:
+                  endTime:
+                    description: EndTime is the spec.endTime that ended it, when one
+                      did.
+                    format: date-time
+                    type: string
+                  reason:
+                    description: |-
+                      Reason is what ended the deployment: EndTime, its end time passed; or ServingWindow, its one-off serving
+                      window ended, which is final.
+                    enum:
+                    - EndTime
+                    - ServingWindow
+                    type: string
+                  time:
+                    description: Time is when the end was recorded, in UTC to the
+                      second (RFC 3339). A named reopen names it exactly.
+                    format: date-time
+                    type: string
+                required:
+                - reason
+                - time
+                type: object
               instances:
                 description: |-
                   Instances is the number of Instances that exist and have not ended. It
@@ -1038,6 +1066,12 @@ spec:
               lastReconcileTime:
                 description: LastReconcileTime is when the controller last reconciled
                   the object.
+                format: date-time
+                type: string
+              lastReopen:
+                description: |-
+                  LastReopen is the recorded end's time that the last named reopen cleared: a new end is always recorded later,
+                  so the same reopen annotation never acts twice (HBEP-7, The recorded end).
                 format: date-time
                 type: string
               observedGeneration:

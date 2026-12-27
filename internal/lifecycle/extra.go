@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 )
 
 // The extra (beta; HBEP-7, Over-allocation and qualification (beta), k, and when the extra is submitted; Its
@@ -231,7 +232,7 @@ func (p *pass) headroomWhere(pv *providerView, sc *qosScope) func(context.Contex
 				continue
 			}
 			if !md.DeletionTimestamp.IsZero() || md.Spec.Source.Served == nil || md.Spec.Instances == 0 ||
-				(md.Spec.EndTime != nil && !now.Before(md.Spec.EndTime.Time)) {
+				(md.Spec.EndTime != nil && !now.Before(md.Spec.EndTime.Time)) || deploymentspec.Ended(md) {
 				continue
 			}
 			allowed, err := selectedProviderNames(md.Spec.Providers, provs.Items)

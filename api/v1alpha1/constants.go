@@ -240,6 +240,11 @@ const CrashLoopHoldRecordPrefix = "crash-loop-hold-"
 // of the held deployment ID. A value naming no unlifted record lifts nothing (HBEP-7, The crash-loop hold).
 const AnnotationLiftCrashLoopHold = Group + "/lift-crash-loop-hold"
 
+// AnnotationReopen, on a ModelDeployment, is the operator's named reopen of a recorded end: its value is the record's
+// time exactly (status.ended.time, RFC 3339). A value naming no recorded end, or the end the last reopen cleared, does
+// nothing; a recorded end with reason ServingWindow is final (beta; HBEP-7, The recorded end).
+const AnnotationReopen = Group + "/reopen"
+
 // AnnotationCrashLoopHoldLifted, on a crash-loop hold record, marks it lifted, with the cause and the time: a ControllerRevision's data
 // never changes (HBEP-11), so the lift is metadata. The lifecycle controller writes it (HBEP-7, The crash-loop hold).
 const AnnotationCrashLoopHoldLifted = Group + "/crash-loop-hold-lifted"

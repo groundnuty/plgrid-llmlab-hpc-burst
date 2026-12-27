@@ -46,12 +46,20 @@ func (rt *cli) cmdScale(ctx context.Context, args []string, stdin io.Reader, std
 func (rt *cli) cmdEnd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs, o := newFlags("end", stderr, true)
 	del := fs.Bool("delete", false, "remove the ModelDeployment, which releases its started Allocations at once")
+	now := fs.Bool("now", false, "no Operation: set spec.endTime to now when it is unset or later and the deployment's end is not recorded, never later, "+
+		"and write nothing otherwise (HBEP-7, The recorded end); for a caller who may edit spec.endTime")
 	md, code, done := oneArg(fs, args, "ModelDeployment name")
 	if done {
 		return code
 	}
 	if code := checkOptions(o, stderr); code != exitOK {
 		return code
+	}
+	if *now {
+		if *del || o.key != "" || o.purpose != "" {
+			return failf(stderr, exitUsage, "--now makes no Operation: it takes no --delete, --key or --purpose")
+		}
+		return rt.endNow(ctx, o, md, stdout, stderr)
 	}
 	spec := v1alpha1.OperationSpec{Action: v1alpha1.OperationActionEnd, ModelDeploymentRef: v1alpha1.ObjectReference{Name: md}}
 	if *del {

@@ -16,11 +16,12 @@ import (
 // sites.
 var raisedByLifecycle = map[string][]string{
 	eventStarted: {v1alpha1.ReasonAgentRegistered},
-	eventReady:   {v1alpha1.EventReasonReady, v1alpha1.EventReasonShapesFit, v1alpha1.EventReasonCrashLoopHoldLifted},
+	eventReady:   {v1alpha1.EventReasonReady, v1alpha1.EventReasonShapesFit, v1alpha1.EventReasonCrashLoopHoldLifted, v1alpha1.EventReasonReopened},
 	eventDegraded: {
 		v1alpha1.ReasonReplacementLate, v1alpha1.ReasonRestartLoop, v1alpha1.ReasonCrashLoopHeld, v1alpha1.ReasonIdentityUnresolved,
 		v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonCapacityDropped, v1alpha1.EventReasonTunnelOrphaned,
 		reasonObservationGap, v1alpha1.ReasonPlanStale, v1alpha1.ReasonReferenceSuspect,
+		v1alpha1.ReasonEndTimeIgnored, v1alpha1.ReasonReopenRefused,
 		// EventsNotLogged, raised through this controller's recorder by the durable log's publisher
 		// (internal/eventcount) when it has one (beta; HBEP-8, The durable log, When it is down).
 		eventcount.ReasonEventsNotLogged,
