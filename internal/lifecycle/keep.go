@@ -98,6 +98,12 @@ func keptIdleCause(provider string, idle time.Duration) string {
 // keptEventAction is the KeptAfterFailure event's action.
 const keptEventAction = eventDegraded
 
+// keepWindowExcluded is the hook for the one-off serving window (#838): a windowed deployment's primary that fails with too
+// little window left gets no replacement, so no retry is planned and its Allocation is not kept (the science agent's
+// ruling on #838). No deployment can carry a serving window until #838's code exists, so it excludes nothing yet; whichever
+// of #838's code and this merges second makes it read the window and adds its Test plan row.
+func keepWindowExcluded(*v1alpha1.ModelDeployment, *v1alpha1.Instance) bool { return false }
+
 // keepDecision is the failure end's decision on the Allocation: keep it (with the mark to write), or release it, with
 // the cause when a bound released it ("" for today's cause).
 type keepDecision struct {
@@ -116,7 +122,7 @@ func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, rea
 	pv := p.pvOf(in.Labels)
 	_, maxRetries, ok := keepSettings(pv)
 	// A deployment that is gone or shutting down places nothing more, so nothing is kept for it.
-	if p.md == nil || p.shutdown || !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
+	if p.md == nil || p.shutdown || keepWindowExcluded(p.md, in) || !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
 		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) {
 		return keepDecision{}
 	}
