@@ -116,8 +116,11 @@ type pass struct {
 	holds map[holdKey]bool
 	// holdEnds are the failed Instances of the unlifted crash-loop hold records, each with its trigger: one not ended
 	// yet had its end cut short, which resumeHoldEnd carries out.
-	holdEnds  map[types.UID]string
-	classList []v1alpha1.AcceleratorClass
+	holdEnds map[types.UID]string
+	// windowEndedNow: this pass recorded a serving window's end (recordEnd), so step 10 writes the window's block
+	// from this pass's values once more before it freezes it (servingwindow.go, windowStatus).
+	windowEndedNow bool
+	classList      []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation
 	insts  []*v1alpha1.Instance
@@ -246,6 +249,15 @@ func (p *pass) run() error {
 	if md != nil && md.Spec.Source.Served != nil {
 		if err := p.prepareServed(); err != nil {
 			return err
+		}
+		// A windowed deployment's end is asked again once the Providers are read: its latest reachable end is the
+		// serving Instance's drain start, read live here, so a lease drain that ends the window records the end before
+		// the drain and before step 7 (HBEP-7, The one-off serving window).
+		if windowed(p.md) && p.md.Status.Ended == nil {
+			if err := p.recordEnd(); err != nil {
+				return err
+			}
+			p.shutdown = p.shutsDown()
 		}
 	} else if err := p.loadReferencedProviders(); err != nil {
 		return err

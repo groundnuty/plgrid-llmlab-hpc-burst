@@ -74,11 +74,10 @@ func fairShareOf(pv *providerView, now time.Time) (c fsCap, inForce, stale bool)
 	return c, waitedLong, false
 }
 
-// fairShareWindowExcluded is the hook for the one-off serving window (#838): a windowed deployment's primary is never
-// an early handover's candidate, whatever its replacement (HBEP-7, Fair yielding, Stated limits). No deployment can
-// carry a serving window until #838's code exists, so it excludes nothing yet; whichever of #838's code and this merges
-// second makes it read the window and adds its Test plan row.
-func fairShareWindowExcluded(*v1alpha1.ModelDeployment) bool { return false }
+// fairShareWindowExcluded is the one-off serving window's exclusion (#838): a windowed deployment's primary is never an
+// early handover's candidate, whatever its replacement (HBEP-7, Fair yielding, Stated limits); it still counts toward
+// the cap.
+func fairShareWindowExcluded(md *v1alpha1.ModelDeployment) bool { return windowed(md) }
 
 // releaseForFairShareOf reports whether the deployment's current retention sets releaseForFairShare (read live, as
 // releaseWhenUnusable is).

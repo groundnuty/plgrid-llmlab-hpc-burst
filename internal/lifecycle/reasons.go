@@ -11,4 +11,5 @@ const (
 	eventFailing    = "failing"
 	eventReplaced   = "replaced"
 	eventEndingSoon = "ending-soon"
+	eventEnded      = "ended"
 )

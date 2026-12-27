@@ -26,8 +26,8 @@ import (
 // (spec.overAllocation) no extra is ever made. A pass cut short before this leaves its round without one, since the
 // next pass has no missing primary.
 func (p *pass) createExtras(placed []string) error {
-	if p.md == nil || p.md.Spec.OverAllocationCount() < 1 {
-		return nil
+	if p.md == nil || p.md.Spec.OverAllocationCount() < 1 || windowed(p.md) {
+		return nil // a windowed deployment makes no extra, whatever overAllocation says
 	}
 	for _, name := range placed {
 		pv := p.pvByName[name]

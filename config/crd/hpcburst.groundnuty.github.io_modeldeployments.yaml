@@ -349,6 +349,21 @@ spec:
                         fits Go's time.Duration (above 0s, at most 2562047h)
                       rule: duration(self) > duration('0s')
                 type: object
+              servingWindow:
+                description: |-
+                  ServingWindow is a one-off serving window (beta; HBEP-7, The one-off serving window): the deployment serves one
+                  Instance for this long from the first time an Instance of it is ready, with no second Instance at any time (no
+                  replacement, hedge member, extra or reserved replacement slot, whatever hedgeWidth and overAllocation say;
+                  status.servingWindow.ignored lists them), and then ends for good: its end is recorded in status.ended with reason
+                  ServingWindow, which no edit reopens. The window can't outlast the serving Allocation's drain start
+                  (status.servingWindow.latestEnd); spec.endTime, when earlier, ends it first. At least one minute; presence fixed at
+                  creation; instances 0 or 1; served sources only. It is not a deployment-ID input.
+                maxLength: 63
+                pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                type: string
+                x-kubernetes-validations:
+                - message: servingWindow must be a duration of at least one minute
+                  rule: duration(self) >= duration('1m')
               source:
                 description: |-
                   Source says what is served: a checkpoint on our engine, or a catalog
@@ -885,6 +900,15 @@ spec:
                 and qualification (HBEP-7); contextTokens.typical, outputTokens.typical
                 and targetSessions are required'
               rule: '!has(self.source.served) || has(self.workload)'
+            - message: 'a deployment with servingWindow has instances 0 or 1: one
+                Instance, and no second at any time (HBEP-7, The one-off serving window)'
+              rule: '!has(self.servingWindow) || self.instances <= 1'
+            - message: 'servingWindow is for a served source only: a managed catalog
+                entry submits no job'
+              rule: '!has(self.servingWindow) || has(self.source.served)'
+            - message: 'servingWindow can''t be added to or removed from an existing
+                deployment: create a new ModelDeployment'
+              rule: has(oldSelf.servingWindow) == has(self.servingWindow)
           status:
             description: ModelDeploymentStatus is the observed state of a ModelDeployment.
             properties:
@@ -1223,6 +1247,53 @@ spec:
                     enum:
                     - Keep
                     - ReleaseWhenIdle
+                    type: string
+                type: object
+              servingWindow:
+                description: |-
+                  ServingWindow is the one-off serving window's state (beta; HBEP-7, The one-off serving window), present when the
+                  spec sets servingWindow.
+                properties:
+                  end:
+                    description: |-
+                      End is the effective end: the earliest of start + servingWindow, spec.endTime and latestEnd; before the start,
+                      spec.endTime alone.
+                    format: date-time
+                    type: string
+                  ignored:
+                    description: |-
+                      Ignored lists the fields whose values would hedge or over-allocate, which a windowed deployment ignores
+                      (hedgeWidth above 1, overAllocation above 0), with their values.
+                    items:
+                      description: IgnoredField is a spec field a windowed deployment
+                        ignores, with its value.
+                      properties:
+                        field:
+                          description: 'Field is the field''s name: hedgeWidth or
+                            overAllocation.'
+                          type: string
+                        value:
+                          description: Value is its value.
+                          format: int32
+                          type: integer
+                      required:
+                      - field
+                      - value
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - field
+                    x-kubernetes-list-type: map
+                  latestEnd:
+                    description: |-
+                      LatestEnd is the serving Instance's drain start once its Allocation has started: the hard end less the drain
+                      window, past which no window reaches, since nothing is created to carry it on.
+                    format: date-time
+                    type: string
+                  start:
+                    description: Start is the first ready time of any Instance of
+                      the deployment, written once and never rewritten.
+                    format: date-time
                     type: string
                 type: object
               startOutcomes:
