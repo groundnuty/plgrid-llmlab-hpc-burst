@@ -727,6 +727,22 @@ A Provider may set `fairShare`, a courtesy cap on a shared cluster: while anothe
 - **What it can't free.** A deployment under `Keep` without `releaseForFairShare` is never a step; a `degraded` event `FairShareUnfreeable` on it names the GPUs it holds. Release them, if you must, by an approved `Release` Operation.
 - **Look at it:** `hbk describe provider <provider>` shows `contention` and any `ContentionUnknown`.
 
+### Keep on failure (beta)
+
+On a scarce cluster, where a new job can wait a day or more, a Provider may set `keepOnFailure`: an Instance that fails while its job still runs leaves its Allocation kept for a retry on it, instead of released ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Keep on failure). Absent, a failed Instance's Allocation is released at once.
+
+- **Turn it on** on the Provider. `idleLimit` is 1 h and `maxRetries` 1 when unset:
+
+  ```
+  hbk patch provider <provider> --type=merge -p '{"spec":{"keepOnFailure":{}}}'
+  ```
+
+- **What is kept.** A failure with `QualificationFailed`, `StartTimeout`, `TunnelNotConnected`, `RestartLoop`, or a `VerificationFailed` from a failed rehash of the checkpoint, while the job runs and the Instance was its Allocation's last. Never a `VerificationFailed` that stops its class, a `RegistrationTimeout`, a `Requeued`, or a failed, lost or refused job. It is kept only when the retry could go there: its lease left is above what warm placement needs, and a failed replacement's drain start is far enough after its primary's.
+- **The retry** is the deployment's next Instance, placed on the kept Allocation by warm placement with no new submission, and verified, qualified and warmed up as any new Instance. A retry lands on the same node, so a node-local fault can fail it again.
+- **What to read.** The Allocation carries the annotation `kept-after-failure`, and the deployment a `degraded` event `KeptAfterFailure` naming the Allocation, the failure's reason and the bounds. A retry that becomes `ready` clears the mark.
+- **The bounds.** Once `maxRetries` retries have failed, the next failure releases the Allocation, its cause naming `maxRetries`. With nothing placed on it within `idleLimit` of the first failure, it is released, its cause naming `idleLimit`. The profile's `maxIdle`, the hard end, the deployment's end time and its deletion still release it first. Every failure, the retries' too, counts toward the class's `RestartLoop` streak.
+- **With a crash-loop hold** the held deployment ID gets no Instance, so the kept Allocation idles until the hold lifts or its idle limit passes.
+
 ### Workloads (beta)
 
 A Workload is one class of a study's requests, declared once as a namespaced object in the study's namespace: its `spec.model`, its `spec.shape`, its expected `spec.sessions`, its `spec.routeOrder`, its `spec.managedSessions`, and its `spec.sessionAffinity` with `spec.pinTTL` and `spec.maxPins`. A ModelDeployment lists the Workloads it serves in `spec.workloads`. The kind is installed and inert: a request that names no Workload is routed exactly as before ([HBEP-5](../hbep/0005-llmlab-compatible-front/README.md), Workloads; [HBEP-764](../hbep/0764-single-study-workloads/README.md)).
