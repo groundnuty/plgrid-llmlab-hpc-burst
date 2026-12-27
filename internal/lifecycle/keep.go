@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -114,7 +115,8 @@ type keepDecision struct {
 func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason string, rehash bool) keepDecision {
 	pv := p.pvOf(in.Labels)
 	_, maxRetries, ok := keepSettings(pv)
-	if !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
+	// A deployment that is gone or shutting down places nothing more, so nothing is kept for it.
+	if p.md == nil || p.shutdown || !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
 		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) {
 		return keepDecision{}
 	}
@@ -194,6 +196,25 @@ func (p *pass) clearKeptMark(alloc *v1alpha1.Allocation) error {
 	}
 	*alloc = *next
 	return nil
+}
+
+// clearKeptMarksOfReady clears the mark of every Allocation of the pass that hosts a ready Instance, level-triggered:
+// becomeReady clears it as the retry becomes ready, and this pass clears it whenever that clear failed or was cut short,
+// so a stale mark never releases a recovered Allocation at idleLimit nor counts a later failure as a spent retry.
+func (p *pass) clearKeptMarksOfReady() error {
+	var errs []error
+	for _, a := range p.allocs {
+		if a.Annotations[v1alpha1.AnnotationKeptAfterFailure] == "" {
+			continue
+		}
+		for _, in := range p.liveOn(a.Name) {
+			if in.Status.Phase == v1alpha1.InstanceReady {
+				errs = append(errs, p.clearKeptMark(a))
+				break
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // keptEvent raises the KeptAfterFailure event on the deployment.

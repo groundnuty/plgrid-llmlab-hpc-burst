@@ -32,8 +32,20 @@ type kfRig struct {
 }
 
 func newKfRig(t *testing.T, opts ...rigOption) *kfRig {
+	return newKfRigShim(t, false, opts...)
+}
+
+// newKfRigShim is newKfRig with startApplyShim's interceptor composed in when shim is set: withInterceptors replaces the
+// rig's interceptors, so the shim and the cause log go in one set.
+func newKfRigShim(t *testing.T, shim bool, opts ...rigOption) *kfRig {
 	log := newCauseLog()
-	rg := newRig(t, append([]rigOption{withMaxTime(4 * time.Hour), withInterceptors(log.funcs())}, opts...)...)
+	f := log.funcs()
+	if shim {
+		var c rigConfig
+		startApplyShim()(&c)
+		f.SubResourceApply = c.interceptors.SubResourceApply
+	}
+	rg := newRig(t, append([]rigOption{withMaxTime(4 * time.Hour), withInterceptors(f)}, opts...)...)
 	return &kfRig{rig: rg, log: log}
 }
 
@@ -200,13 +212,16 @@ func TestKeepOnFailureKeptRetriedAndCleared(t *testing.T) {
 		t.Errorf("the mark is %q after the retry became ready, want it cleared", m)
 	}
 	retry := k.onAlloc(alloc, failed)[0]
-	k.mutateMD(hoMD, func(m *v1alpha1.ModelDeployment) { m.Spec.Instances = 1 })
-	startUntil(k.rig, hoMD, 5*time.Minute, "one Instance drained", func() bool { return k.readyCount(hoMD) == 1 && len(k.liveInstances(hoMD)) == 1 })
+	// Scaled to zero, both drain cleanly; under Keep their Allocations are kept. The first failure's tombstone, still on
+	// the recovered Allocation, must not release it once nothing lives on it.
+	k.mutateMD(hoMD, func(m *v1alpha1.ModelDeployment) { m.Spec.Instances = 0 })
+	startUntil(k.rig, hoMD, 5*time.Minute, "the retry drained", func() bool { return ended(k.instance(retry)) })
+	if r := k.instance(retry).Status.EndReason; r != v1alpha1.ReasonDrained {
+		t.Fatalf("the retry ended %q, want Drained", r)
+	}
 	k.run(5*time.Minute, startTick)
-	if ended(k.instance(retry)) {
-		if _, gone := k.released(alloc); gone {
-			t.Errorf("Allocation %s was released after its retry drained cleanly: the first failure's tombstone must not release it", alloc)
-		}
+	if _, gone := k.released(alloc); gone {
+		t.Errorf("Allocation %s was released after its retry drained cleanly: the first failure's tombstone must not release it", alloc)
 	}
 }
 
@@ -307,7 +322,7 @@ func TestKeepOnFailureNotSet(t *testing.T) {
 
 // Never kept: an Instance whose job still runs but that ends with RegistrationTimeout has its Allocation released at once.
 func TestKeepOnFailureNeverKeptRegistrationTimeout(t *testing.T) {
-	k := newKfRig(t, startApplyShim())
+	k := newKfRigShim(t, true)
 	k.arm(nil, nil)
 	k.noAgents = true
 	k.create(mdSpec(hoMD))
@@ -343,42 +358,115 @@ func TestKeepOnFailureNeverKeptRequeued(t *testing.T) {
 }
 
 // Lease too short: a failure whose Allocation's lease left is at or below warm placement's threshold keeps nothing, and
-// the deployment's next Instance goes on a new Allocation. The second Instance's engine starts 1 h 50 min late and then
-// fails qualification: its lease left is then about 2 h 9 min, below the threshold of 2 h 11 min 40 s (twice the 50 s
-// start-to-ready time the first Instance measured, plus the 2 h 10 min drain window).
+// the deployment's next Instance goes on a new Allocation. The first Instance's engine starts 50 min late, so the class's
+// measured start-to-ready time is about 50 min 50 s and the threshold, twice that plus the 2 h 10 min drain window, about
+// 3 h 51 min 40 s. The second's engine starts 55 min late and then fails qualification at about 08:56, with about 3 h 4 min
+// of its 4 h lease left: below the threshold.
 func TestKeepOnFailureLeaseTooShort(t *testing.T) {
 	k := newKfRig(t)
 	k.arm(nil, nil)
-	failed, alloc := k.startTwo(func() afake.Engine {
+	var mu sync.Mutex
+	first := ""
+	k.engine = func(alloc string) afake.Engine {
+		mu.Lock()
+		defer mu.Unlock()
+		if first == "" {
+			first = alloc
+		}
+		if alloc == first {
+			return afake.Engine{StartDelay: 50 * time.Minute}
+		}
 		e := failingQualify(0)
-		e.StartDelay = time.Hour + 50*time.Minute
+		e.StartDelay = 55 * time.Minute
 		return e
-	}, func(m *v1alpha1.ModelDeployment) {})
-	_ = failed
+	}
+	md := mdSpec(hoMD)
+	md.Spec.Instances = 2
+	k.create(md)
+	k.startedJobs(2)
+	k.queueEverythingLater()
+	var failed, alloc string
+	startUntil(k.rig, hoMD, 90*time.Minute, "the late Instance failed", func() bool {
+		for _, in := range k.instances(hoMD) {
+			if ended(&in) {
+				failed, alloc = in.Name, in.Spec.AllocationRef.Name
+			}
+		}
+		return failed != ""
+	})
+	if r := k.instance(failed).Status.EndReason; r != v1alpha1.ReasonQualificationFailed {
+		t.Fatalf("the late Instance ended %q, want QualificationFailed", r)
+	}
+	if s := k.md(hoMD).Status.StartToReady; len(s) != 1 {
+		t.Fatalf("start-to-ready %+v, want the first Instance's measured before the failure", s)
+	}
 	if cause, gone := k.released(alloc); !gone || k.mark(alloc) != "" {
 		t.Errorf("Allocation %s released %v (cause %q), mark %q: with too short a lease it is released at once", alloc, gone, cause, k.mark(alloc))
+	}
+	// The deployment's next Instance goes on a new Allocation, never on the released one. Here it is the failed primary's
+	// replacement, submitted 30 min before its drain start (with a 50 min start-to-ready time), before the failure.
+	var next bool
+	for _, in := range k.instances(hoMD) {
+		if in.Name == failed || ended(&in) || in.Status.Phase == v1alpha1.InstanceReady {
+			continue
+		}
+		if in.Spec.AllocationRef.Name == alloc {
+			t.Errorf("Instance %s was placed on the released Allocation %s", in.Name, alloc)
+		} else {
+			next = true
+		}
+	}
+	if !next {
+		t.Error("no Instance waits on a new Allocation for the deployment's missing one")
 	}
 }
 
 // The streak: the first failure and the failed retry both count, and when the deployment's next Instance, on a new
-// Allocation, fails too, the class pauses with RestartLoop at that third failure.
+// Allocation, fails too, the class pauses with RestartLoop at that third failure. The failing engine starts 2 min late, so
+// every failure comes after the sound Instance became ready: the streak counts failures since the class's last ready.
 func TestKeepOnFailureTheStreak(t *testing.T) {
 	k := newKfRig(t, withProfile(func(s *v1alpha1.PlatformProfileSpec) {
 		s.Restart = &v1alpha1.RestartPolicy{Window: dur(4 * time.Hour)}
 	}))
 	k.arm(nil, nil)
-	failed, alloc := k.startTwo(func() afake.Engine { return failingQualify(0) }, nil)
+	k.engine = twoFirstOK(func() afake.Engine {
+		e := failingQualify(0)
+		e.StartDelay = 2 * time.Minute
+		return e
+	})
+	md := mdSpec(hoMD)
+	md.Spec.Instances = 2
+	k.create(md)
+	k.startedJobs(2)
+	// Later jobs queue 15 min: the third start, on a new Allocation, still comes within the restart window.
+	for range 8 {
+		k.batch.Enqueue(pfake.Script{QueueWait: 15 * time.Minute})
+	}
+	var alloc string
+	startUntil(k.rig, hoMD, 10*time.Minute, "the first failure", func() bool {
+		for _, in := range k.instances(hoMD) {
+			if ended(&in) {
+				alloc = in.Spec.AllocationRef.Name
+			}
+		}
+		return alloc != ""
+	})
 	startUntil(k.rig, hoMD, 10*time.Minute, "the kept Allocation released after the retry", func() bool { _, gone := k.released(alloc); return gone })
-	// The third start goes on a new Allocation, which queues 10 h: the test lets it start now.
-	for _, a := range k.allocations(hoMD) {
-		if a.Name != alloc && a.Status.AtProvider.Phase == v1alpha1.AllocationPending {
-			k.batch.SetTimeLimit(allocJobID(&a), 4*time.Hour)
+	if n := len(k.rec.Find(eventDegraded, v1alpha1.ReasonRestartLoop)); n != 0 {
+		t.Fatalf("%d RestartLoop events after two failures, want none yet", n)
+	}
+	startUntil(k.rig, hoMD, 40*time.Minute, "the class paused with RestartLoop at the third failure", func() bool {
+		return len(k.rec.Find(eventDegraded, v1alpha1.ReasonRestartLoop)) > 0
+	})
+	failures := 0
+	for _, in := range k.instances(hoMD) {
+		if ended(&in) && in.Status.EndReason == v1alpha1.ReasonQualificationFailed {
+			failures++
 		}
 	}
-	_ = failed
-	startUntil(k.rig, hoMD, 30*time.Minute, "RestartLoop", func() bool {
-		return k.condition(hoMD, v1alpha1.ConditionDegraded).Reason == v1alpha1.ReasonRestartLoop
-	})
+	if failures != 3 {
+		t.Errorf("%d QualificationFailed Instances when the class paused, want 3", failures)
+	}
 }
 
 // A restart: with maxRetries 2, the first failure is kept, the first retry fails (kept again), the controller restarts,
@@ -399,8 +487,9 @@ func TestKeepOnFailureARestartCountsFromTheMark(t *testing.T) {
 	if _, gone := k.released(alloc); gone {
 		t.Fatalf("Allocation %s released after one failed retry, want it kept (maxRetries 2)", alloc)
 	}
-	if m := k.mark(alloc); strings.Count(m, "uid") == 0 || strings.Count(m, ",") < 2 {
-		t.Logf("the mark after the first retry: %s", m)
+	a, _ := k.allocation(alloc)
+	if m, ok := keptMarkOf(a); !ok || len(m.UIDs) != 2 {
+		t.Fatalf("the mark after the first failed retry is %+v, want two UIDs, the first failure's and the retry's", m)
 	}
 	k.restartController()
 	startUntil(k.rig, hoMD, 10*time.Minute, "the kept Allocation released", func() bool { _, gone := k.released(alloc); return gone })
