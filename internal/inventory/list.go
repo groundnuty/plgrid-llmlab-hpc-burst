@@ -281,6 +281,9 @@ func deploymentRow(md *v1alpha1.ModelDeployment, uses map[string]bool) Deploymen
 	if md.Spec.EndTime != nil {
 		row.EndTime = rfc3339(md.Spec.EndTime.Time)
 	}
+	if e := md.Status.Ended; e != nil {
+		row.Ended = &EndedFact{Time: rfc3339(e.Time.Time), Reason: e.Reason}
+	}
 	for name := range uses {
 		row.Providers = append(row.Providers, name)
 	}

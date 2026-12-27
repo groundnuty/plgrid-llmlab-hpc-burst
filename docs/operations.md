@@ -456,6 +456,16 @@ hbk delete allocation <allocation>
 
 Scale back up with `hbk scale modeldeployment <name> --replicas=1`. A new Instance goes through the whole start again.
 
+### Ending a deployment, and its recorded end
+
+To end a deployment now, without an Operation, use `hpcburst end <name> --now` (beta). It sets `spec.endTime` to now when it is unset or later, never moves it later, and writes nothing on a deployment that has already ended. An agent identity can't edit an end time earlier; it uses `hpcburst end <name>`, the Operation, with its plan and approval.
+
+```
+bin/hpcburst end <name> --now
+```
+
+Once a deployment's end time has passed, the controller records the end in `status.ended` before it drains anything ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), The recorded end). From then on the deployment stays shut down whatever `spec.endTime` says: moving the end time later, or removing it, creates nothing, raises one `EndTimeIgnored` event, and `hpcburst can-submit` still counts it as ended. `Progressing` reads false with reason `Ended`, and its message names the recorded time and the reopen. To serve again, set the annotation `hpcburst.groundnuty.github.io/reopen` to that time exactly, as the message gives it, with an end time ahead or none. The controller clears the record, raises `Reopened`, and the deployment follows its spec again. An annotation naming another time does nothing, and one naming an end a reopen already cleared does nothing either. A one-off serving window's end is final: its reopen is refused with `ReopenRefused`, and a new ModelDeployment serves instead.
+
 ### A stuck COMPLETING job
 
 A job keeps Slurm's `COMPLETING` flag until every node has run its epilog and reported. A node that never finishes keeps the flag, and the Allocation's `JobCompleting` condition stays true. Until it clears, the Allocation keeps its finalizer, so its deletion does not complete; it holds its Provider's submit slot, so another Instance there may wait with `SubmitLimitReached`; and its `acct-` record is not written ([HBEP-4](../hbep/0004-provider-interface/README.md), Risks, A job stuck in `COMPLETING`).

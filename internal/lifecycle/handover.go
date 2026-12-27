@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 )
 
 func asUnsupported(err error, u **unsupported) bool { return errors.As(err, u) }
@@ -208,6 +209,9 @@ func (p *pass) overlapOrDefer(in *v1alpha1.Instance) (overlapCheck, bool) {
 // test, so the two never disagree (the science agent's ruling on #598's plan, comment 6897017776: "a primary
 // holds a slot whenever the controller would create its replacement").
 func servesPast(md *v1alpha1.ModelDeployment, t time.Time) bool {
+	if deploymentspec.Ended(md) {
+		return false // its end is recorded: it serves past nothing, whatever spec.endTime says (HBEP-7, The recorded end)
+	}
 	return md.Spec.EndTime == nil || md.Spec.EndTime.After(t)
 }
 

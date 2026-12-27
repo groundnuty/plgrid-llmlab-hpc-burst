@@ -123,8 +123,18 @@ type DeploymentRow struct {
 	ReadyInstances Fact  `json:"readyInstances"`
 	// EndTime is spec.endTime, RFC 3339 in UTC; it is left out when the deployment has none.
 	EndTime string `json:"endTime,omitempty"`
+	// Ended is the recorded end (status.ended, beta; HBEP-7, The recorded end): its time, RFC 3339 in UTC, and its
+	// reason, EndTime or ServingWindow; left out when none is recorded. While it is recorded the deployment stays
+	// shut down whatever endTime says.
+	Ended *EndedFact `json:"ended,omitempty"`
 	// Providers are the Providers of the deployment's Allocations that are not over, sorted.
 	Providers []string `json:"providers"`
+}
+
+// EndedFact is a deployment's recorded end as the inventory shows it.
+type EndedFact struct {
+	Time   string `json:"time"`
+	Reason string `json:"reason"`
 }
 
 // AllocationRow is one Allocation. Its owner and purpose are its own annotations: never its

@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 )
 
 // degradedOrder ranks the Degraded reasons: the condition carries the first
@@ -122,6 +123,16 @@ func (p *pass) writeStatus() error {
 	if held := p.keptWarmHoldingTheDelete(); held != "" {
 		// The delete waits on marked, started Allocations: the controller does nothing until one is released, and says which and how.
 		cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionFalse, v1alpha1.ReasonHeldByKeptWarm, held, gen, now)
+	} else if rec := md.Status.Ended; rec != nil && deploymentspec.Ended(md) {
+		// The recorded end (HBEP-7, The recorded end): the deployment stays shut down whatever its spec says.
+		at := deploymentspec.FormatRecordedEnd(rec.Time.Time)
+		if rec.Reason == v1alpha1.EndRecordServingWindow {
+			cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionFalse, v1alpha1.ReasonWindowEnded,
+				"the serving window ended at "+at+"; it is final: create a new ModelDeployment to serve again", gen, now)
+		} else {
+			cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionFalse, v1alpha1.ReasonEnded,
+				"ended at "+at+"; a later spec.endTime reopens nothing: reopen with the annotation "+v1alpha1.AnnotationReopen+"="+at, gen, now)
+		}
 	} else if stable {
 		cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionFalse, v1alpha1.ReasonStable, "the desired Instances serve", gen, now)
 	} else {

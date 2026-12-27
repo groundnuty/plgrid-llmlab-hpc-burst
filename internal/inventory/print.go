@@ -7,6 +7,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 )
 
 // The printer takes an Inventory and writes it. It reads nothing and holds no clock: every age is already
@@ -46,6 +48,13 @@ func WriteText(w io.Writer, inv *Inventory) error {
 		ends := "no end time"
 		if d.EndTime != "" {
 			ends = "ends " + d.EndTime
+		}
+		// The recorded end outranks spec.endTime, which it ignores (HBEP-7, The recorded end).
+		switch {
+		case d.Ended != nil && d.Ended.Reason == v1alpha1.EndRecordServingWindow:
+			ends = "window ended at " + d.Ended.Time + " (final)"
+		case d.Ended != nil:
+			ends = "ended at " + d.Ended.Time + " (reopen with " + v1alpha1.AnnotationReopen + "=" + d.Ended.Time + ")"
 		}
 		uses := "no Provider"
 		if len(d.Providers) > 0 {
