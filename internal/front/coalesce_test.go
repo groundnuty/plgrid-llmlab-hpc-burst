@@ -263,7 +263,11 @@ func TestAChangeAsTheRebuildsStopIsNotLost(t *testing.T) {
 // away (Bump, whose subscribers run in a goroutine of their own) and give them back (a probe's pass, whose subscribers
 // run in its call) on random Instances, while two route requests and dial each target as the proxy does. Every dial
 // either reaches the double, or fails at the front's own fence (an epoch that moved, no transport), never otherwise;
-// and once the churn stops the view comes to the Tunnel's own registrations, Instance by Instance.
+// and once the churn stops the view comes to the Tunnel's own registrations, Instance by Instance. That the routing and
+// the churn interleave is asserted directly: after its free-running ops, each churner makes interleaveRounds more changes,
+// each only once a router has dialed a target it chose after the churner's change before (a routing decision between two
+// changes), so the rounds hold on any machine's speed. (It counted dials within failAfter before, which a slow runner under
+// -race did not reach: #871.)
 func TestInterleavedRegistrationsEndInTheLastStateAndKeepTheFence(t *testing.T) {
 	const n, workers, ops = 40, 4, 400
 	h := newHarness(t, nil)
@@ -292,23 +296,46 @@ func TestInterleavedRegistrationsEndInTheLastStateAndKeepTheFence(t *testing.T) 
 	stop := make(chan struct{})
 	var churn, routers sync.WaitGroup
 	var dials, fenced atomic.Int64
-	// The churn runs its ops, and on until the routers have dialed minDials targets during it, so that the two
-	// interleave; past failAfter it stops, and the count below fails the test.
-	const minDials = 100
+	// changes counts the churn's changes. A router reads it before it chooses a target, and records, as dialAfter, the
+	// highest such reading of a dial it made: a dial with a reading of c chose its target after the churn's c-th change.
+	// dialed tells a waiting churner that a dial was made. failAfter is a guard only, which a router that cannot route
+	// at all reaches.
+	const interleaveRounds = 25
+	var changes, dialAfter atomic.Int64
+	dialed := make(chan struct{}, 64)
+	interleaved := make(chan error, workers)
 	end := time.Now().Add(failAfter)
 	for w := 0; w < workers; w++ {
 		churn.Add(1)
 		go func(seed int64) {
 			defer churn.Done()
 			rnd := rand.New(rand.NewSource(seed))
-			for i := 0; (i < ops || dials.Load() < minDials) && time.Now().Before(end); i++ {
+			change := func() int64 {
 				u := uids[rnd.Intn(n)]
 				if rnd.Intn(2) == 0 {
 					tun.Bump(u)
 				} else {
 					register(u)
 				}
+				return changes.Add(1)
+			}
+			for i := 0; i < ops; i++ {
+				change()
 				runtime.Gosched() // so that the routers run between the changes, not after them
+			}
+			// The rounds: a change, then a dial chosen after it, before the next change.
+			guard := time.NewTimer(time.Until(end))
+			defer guard.Stop()
+			for r := 0; r < interleaveRounds; r++ {
+				c := change()
+				for dialAfter.Load() < c {
+					select {
+					case <-dialed:
+					case <-guard.C:
+						interleaved <- fmt.Errorf("round %d: no router dialed a target chosen after the churn's change %d within %s: the routing did not run during the churn", r, c, failAfter)
+						return
+					}
+				}
 			}
 		}(int64(w + 1))
 	}
@@ -325,6 +352,7 @@ func TestInterleavedRegistrationsEndInTheLastStateAndKeepTheFence(t *testing.T) 
 				default:
 				}
 				i := rnd.Intn(n)
+				seen := changes.Load() // before the choice: the target is chosen after the churn's seen-th change
 				tg, rerr := h.router.choose(context.Background(), naming.Name{Model: fmt.Sprintf("m-%d", i), Level: naming.LevelModel}, "s", nil)
 				if rerr != nil || tg == nil {
 					continue
@@ -336,6 +364,12 @@ func TestInterleavedRegistrationsEndInTheLastStateAndKeepTheFence(t *testing.T) 
 					continue
 				}
 				dials.Add(1)
+				for d := dialAfter.Load(); seen > d && !dialAfter.CompareAndSwap(d, seen); d = dialAfter.Load() {
+				}
+				select {
+				case dialed <- struct{}{}:
+				default: // the buffer is full: the waiting churners have a signal to read already
+				}
 				conn, err := dial(context.Background())
 				switch {
 				case err == nil:
@@ -360,8 +394,12 @@ func TestInterleavedRegistrationsEndInTheLastStateAndKeepTheFence(t *testing.T) 
 		t.Fatal(err)
 	default:
 	}
-	if dials.Load() < minDials {
-		t.Fatalf("only %d dials during the churn, want %d: the routing and the churn did not interleave", dials.Load(), minDials)
+	close(interleaved)
+	for err := range interleaved {
+		t.Error(err)
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 	waitRouterState(t, "the view to come to the Tunnel's registrations", func() bool {
 		for _, u := range uids {
