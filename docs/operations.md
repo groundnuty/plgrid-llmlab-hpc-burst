@@ -742,6 +742,8 @@ On a scarce cluster, where a new job can wait a day or more, a Provider may set 
 - **What to read.** The Allocation carries the annotation `kept-after-failure`, and the deployment a `degraded` event `KeptAfterFailure` naming the Allocation, the failure's reason and the bounds. A retry that becomes `ready` clears the mark.
 - **The bounds.** Once `maxRetries` retries have failed, the next failure releases the Allocation, its cause naming `maxRetries`. With nothing placed on it within `idleLimit` of the first failure, it is released, its cause naming `idleLimit`. The profile's `maxIdle`, the hard end, the deployment's end time and its deletion still release it first. Every failure, the retries' too, counts toward the class's `RestartLoop` streak.
 - **With a crash-loop hold** the held deployment ID gets no Instance, so the kept Allocation idles until the hold lifts or its idle limit passes.
+- **Removing the setting.** When `keepOnFailure` is removed from the Provider, a kept Allocation's mark stops holding at once: the Allocation follows its own retention, and the mark is cleared, so a re-enable starts fresh.
+- **Operations.** A plan doesn't show the keep-on-failure hold; it lasts at most `idleLimit`.
 
 ### Workloads (beta)
 

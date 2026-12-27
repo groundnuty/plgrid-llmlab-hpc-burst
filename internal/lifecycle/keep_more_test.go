@@ -221,3 +221,51 @@ func TestKeepOnFailureAFailedClearIsRetried(t *testing.T) {
 	}
 	_ = interceptor.Funcs{}
 }
+
+// The setting removed (HBEP-7, Keep on failure, The mark, as amended by #872): a kept Allocation (the ID held, so nothing
+// is placed) whose Provider then drops keepOnFailure follows its own retention at once, and its mark is cleared. Under
+// ReleaseWhenIdle with a 5 min idle limit it is released then, idle for longer than that; under Keep it stays, unmarked.
+func TestKeepOnFailureTheSettingRemoved(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		policy  *v1alpha1.RetentionPolicy
+		release bool
+	}{
+		{"ReleaseWhenIdle, 5 min", &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: dur(5 * time.Minute)}, true},
+		{"Keep", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			k := newKfRig(t)
+			k.arm(nil, nil)
+			k.engine = func(string) afake.Engine { return failingQualify(0) }
+			md := mdSpec(hoMD)
+			md.Spec.RetentionPolicy = c.policy
+			k.create(md)
+			k.startedJobs(1)
+			k.queueEverythingLater()
+			startUntil(k.rig, hoMD, 10*time.Minute, "the Instance failed", func() bool { return ended(&k.instances(hoMD)[0]) })
+			in := k.instances(hoMD)[0]
+			alloc, at := in.Spec.AllocationRef.Name, in.Status.EndTime.Time
+			hoStepTo(k.rig, at.Add(10*time.Minute), time.Minute, nil)
+			if _, gone := k.released(alloc); gone || k.mark(alloc) == "" {
+				t.Fatalf("10 min after the failure Allocation %s is released %v, mark %q; want it kept (the idle limit is 1 h)", alloc, gone, k.mark(alloc))
+			}
+			var p v1alpha1.Provider
+			if err := k.c.Get(k.ctx, client.ObjectKey{Name: rigProvider}, &p); err != nil {
+				t.Fatal(err)
+			}
+			p.Spec.KeepOnFailure = nil
+			if err := k.c.Update(k.ctx, &p); err != nil {
+				t.Fatal(err)
+			}
+			k.run(30*time.Second, startTick)
+			cause, gone := k.released(alloc)
+			switch {
+			case c.release && (!gone || !strings.Contains(cause, "released when idle")):
+				t.Errorf("released %v with cause %q, want released by its own idle limit at once", gone, cause)
+			case !c.release && (gone || k.mark(alloc) != ""):
+				t.Errorf("released %v, mark %q: under Keep it stays, its mark cleared", gone, k.mark(alloc))
+			}
+		})
+	}
+}

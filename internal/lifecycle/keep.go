@@ -201,13 +201,20 @@ func (p *pass) clearKeptMark(alloc *v1alpha1.Allocation) error {
 	return nil
 }
 
-// clearKeptMarksOfReady clears the mark of every Allocation of the pass that hosts a ready Instance, level-triggered:
-// becomeReady clears it as the retry becomes ready, and this pass clears it whenever that clear failed or was cut short,
-// so a stale mark never releases a recovered Allocation at idleLimit nor counts a later failure as a spent retry.
-func (p *pass) clearKeptMarksOfReady() error {
+// clearKeptMarks clears, level-triggered, the mark of every Allocation of the pass that hosts a ready Instance (becomeReady
+// clears it as the retry becomes ready, and this clears it whenever that clear failed or was cut short, so a stale mark
+// never releases a recovered Allocation at idleLimit nor counts a later failure as a spent retry), and of every one whose
+// Provider no longer sets keepOnFailure: the mark stops holding at once (the retention view ignores it), the Allocation
+// follows its own retention, and the mark is cleared, so a re-enable starts fresh (HBEP-7, Keep on failure, The mark, as
+// amended by #872). The failed Instances keep theirs, so their tombstones never release the Allocation for the failure.
+func (p *pass) clearKeptMarks() error {
 	var errs []error
 	for _, a := range p.allocs {
 		if a.Annotations[v1alpha1.AnnotationKeptAfterFailure] == "" {
+			continue
+		}
+		if pv := p.pvOf(a.Labels); pv != nil && pv.prov != nil && pv.prov.Spec.KeepOnFailure == nil {
+			errs = append(errs, p.clearKeptMark(a))
 			continue
 		}
 		for _, in := range p.liveOn(a.Name) {

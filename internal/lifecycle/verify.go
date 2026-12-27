@@ -436,7 +436,7 @@ func (p *pass) becomeReady(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) er
 		p.r.Recorder.Event(in, nil, eventReady, v1alpha1.EventReasonReady, "verified, qualified and warmed up; the front routes to it")
 	}
 	// A retry on an Allocation kept after a failure is ready: the mark is cleared (HBEP-7, Keep on failure, The mark). A
-	// failed clear here is retried later in the same pass by clearKeptMarksOfReady, which reports its own error.
+	// failed clear here is retried later in the same pass by clearKeptMarks, which reports its own error.
 	_ = p.clearKeptMark(alloc)
 	return nil
 }
