@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
@@ -40,14 +41,15 @@ func (a *Agent) watchRouterHealth(r *routerPart) {
 			}
 			now := a.o.Now()
 			ws, err := readClusters(a.ctx, admin)
-			ok := probeRouter(a.ctx, listener)
-			a.post(func() { a.routerRead(r, now, ws, err, ok) })
+			ok, probed := probeRouterUnlessHeld(a.ctx, listener)
+			a.post(func() { a.routerRead(r, now, ws, err, ok, probed) })
 		}
 	}()
 }
 
-// routerRead records one round of the router's polling on the loop.
-func (a *Agent) routerRead(r *routerPart, now time.Time, ws []agentapi.RouterWorker, err error, ok bool) {
+// routerRead records one round of the router's polling on the loop. A round that sent no probe (probed false: a test
+// holds it back) leaves the last probe as it was.
+func (a *Agent) routerRead(r *routerPart, now time.Time, ws []agentapi.RouterWorker, err error, ok, probed bool) {
 	if r.phase != agentapi.PartRunning {
 		return
 	}
@@ -66,6 +68,9 @@ func (a *Agent) routerRead(r *routerPart, now time.Time, ws []agentapi.RouterWor
 		}
 		r.workers, r.clustersReadAt = ws, &now
 	}
+	if !probed {
+		return
+	}
 	p := agentapi.RouterProbe{Time: now, OK: ok}
 	if !ok {
 		p.ConsecutiveFailures = 1
@@ -74,6 +79,26 @@ func (a *Agent) routerRead(r *routerPart, now time.Time, ws []agentapi.RouterWor
 		}
 	}
 	r.probe = &p
+}
+
+// routerProbeGate lets a test hold the router's probe back (HoldRouterProbeForTest, export_test.go). The probe goes
+// through the listener with no session, so it reaches whichever worker Envoy holds, one a test has just killed
+// included, and one failed connection ejects that worker; a test whose requests must meet such a worker holds it.
+// While it is held the watch still reads the workers' health from the admin. Nothing in the agent holds it.
+var (
+	routerProbeGate sync.RWMutex
+	routerProbeHeld bool
+)
+
+// probeRouterUnlessHeld probes the router unless a test holds the probe back, and says whether it probed. It holds
+// the gate's read lock for the probe, so a test's hold waits for a probe in flight to end.
+func probeRouterUnlessHeld(ctx context.Context, listener string) (ok, probed bool) {
+	routerProbeGate.RLock()
+	defer routerProbeGate.RUnlock()
+	if routerProbeHeld {
+		return false, false
+	}
+	return probeRouter(ctx, listener), true
 }
 
 // unixGet sends one GET to a Unix socket and returns the status and body, at most 4 MiB of it.
