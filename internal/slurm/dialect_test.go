@@ -578,6 +578,7 @@ func TestReadLines(t *testing.T) {
 	for _, c := range []struct{ name, got, want string }{
 		{"the queue listing", queueLine(), "squeue --me --json"},
 		{"one job from the queue", queueJobLine("4242"), "squeue --me --json --jobs=4242"},
+		{"the partition's pending queue", pendingLine("gpu"), "squeue --json --states=PENDING --partition=gpu"},
 		{"accounting by tag", accountingTagLine("hb-example-0123456789ab", 7200), "sacct --json -X -D --name=hb-example-0123456789ab -S now-7200 -E now"},
 		{"accounting by job", accountingJobLine("4242"), "sacct --json -X -D -j 4242"},
 		{"scancel", cancelLine("4242"), "scancel 4242"},

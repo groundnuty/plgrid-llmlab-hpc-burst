@@ -244,7 +244,7 @@ func TestSqueueDescendingOrder(t *testing.T) {
 func TestSqueueOptionErrors(t *testing.T) {
 	r := newRig(t, Config{})
 	for _, line := range []string{
-		"squeue --me --json --states=all", "squeue --me --json --jobs", "squeue --me --json --jobs=abc",
+		"squeue --me --json --states", "squeue --me --json --jobs", "squeue --me --json --jobs=abc",
 		"squeue --me --json extra", "squeue -u someone --json",
 	} {
 		if out, errOut, code := r.run(line); code != 1 || out != "" || !strings.HasPrefix(errOut, "squeue: error: ") {

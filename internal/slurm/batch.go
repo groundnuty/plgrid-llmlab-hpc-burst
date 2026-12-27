@@ -42,6 +42,10 @@ type Options struct {
 	// PollInterval and BusyInterval are how old the cached queue listing may
 	// get before a read refreshes it; zero means the defaults.
 	PollInterval, BusyInterval time.Duration
+	// Login is the Provider's own login, the user its ssh configuration names. The pending-queue read compares each
+	// job's login with it in memory, to tell another user's jobs from the Provider's own (ReadWaiting); it is never
+	// stored, logged or written to a status.
+	Login string
 }
 
 // Paths are the login node's resolved paths (HBEP-4, Transport): absolute,
@@ -100,6 +104,8 @@ type Batch struct {
 	clock  Clock
 	poll   time.Duration
 	busyIv time.Duration
+	// login is Options.Login: the Provider's own login, compared in memory only (ReadWaiting).
+	login string
 
 	mu       sync.Mutex
 	profile  provider.Profile
@@ -131,7 +137,7 @@ func NewBatch(runner Runner, profile provider.Profile, settings provider.Setting
 		o.BusyInterval = DefaultBusyInterval
 	}
 	return &Batch{
-		runner: runner, clock: o.Clock, poll: o.PollInterval, busyIv: o.BusyInterval,
+		runner: runner, clock: o.Clock, poll: o.PollInterval, busyIv: o.BusyInterval, login: o.Login,
 		profile: profile, settings: settings, busy: map[string]bool{},
 	}
 }
@@ -251,6 +257,31 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 	b.health.ListingFailed = false
 	b.health.DialectMismatch = ""
 	return b.cache, nil
+}
+
+// ReadWaiting reads the partition's pending queue and returns its aggregates (HBEP-4, The Slurm dialect, The pending
+// queue): how many jobs of another login request a GPU and pend with reason Priority or Resources, and the oldest such
+// job's submission time. Only the counts and the time leave this function. A failed read is an error, and it leaves
+// the listing's health alone: it is not the Provider's own listing, and contention that can't be read is unknown, not
+// a fault of the Provider (HBEP-7, Fair yielding).
+func (b *Batch) ReadWaiting(ctx context.Context) (provider.Waiting, error) {
+	profile, settings := b.config()
+	res, err := b.run(ctx, pendingLine(settings.Partition), nil)
+	if err == nil && res.ExitCode != 0 {
+		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+	}
+	if err != nil {
+		return provider.Waiting{}, err
+	}
+	recs, _, err := parseQueue(res.Stdout, profile.Spec.JSONDataParser)
+	if err != nil {
+		return provider.Waiting{}, err
+	}
+	jobs := make([]provider.PendingJob, 0, len(recs))
+	for _, r := range recs {
+		jobs = append(jobs, provider.PendingJob{User: r.UserName, GPUs: gpusOfTres(r.TresReqStr), Reason: r.StateReason, Submitted: r.SubmitTime.epoch()})
+	}
+	return provider.WaitingOf(jobs, b.login), nil
 }
 
 // Poll reads the listing when it is due, so the Provider's listing is read

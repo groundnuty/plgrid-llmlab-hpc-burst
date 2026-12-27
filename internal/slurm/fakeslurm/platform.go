@@ -54,6 +54,9 @@ type Partition struct {
 // Helios shape, MinJobAge 10 s, no partition list (any partition name is
 // accepted), UTC.
 type Config struct {
+	// PrivateData is the cluster's Slurm PrivateData. When it lists "jobs", a user's squeue lists only their own
+	// jobs, as a cluster that hides other users' jobs answers (HBEP-4, The Slurm dialect, The pending queue).
+	PrivateData []string
 	// DataParser is "v0.0.40" or "v0.0.42" (default): the shape of the JSON
 	// and the value of meta.plugin.data_parser.
 	DataParser string
