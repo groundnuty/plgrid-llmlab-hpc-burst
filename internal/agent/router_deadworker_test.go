@@ -138,6 +138,7 @@ func TestALiveWorkersOwnSessionNeverReachesItsDeadSibling(t *testing.T) {
 	d.Instance.Launch.Env = append(d.Instance.Launch.Env, agentapi.EnvVar{Name: "HB_ENGINE_DOUBLE", Value: "token-delay=200ms"})
 	h.set(d)
 	r := h.waitReport("Envoy holding both workers healthy", time.Minute, routerHolds(map[string]bool{"worker-0": true, "worker-1": true}))
+	holdRouterProbe(t) // no probe may reach worker-1 between its kill and the requests
 	key := r.Instance.Key
 	if key == "" {
 		t.Fatal("the report carries no Instance key")
@@ -232,6 +233,7 @@ func TestAWaveAtAWorkersDeathGetsNoServiceUnavailable(t *testing.T) {
 	d.Instance.Launch.Env = append(d.Instance.Launch.Env, agentapi.EnvVar{Name: "HB_ENGINE_DOUBLE", Value: "token-delay=50ms"})
 	h.set(d)
 	r := h.waitReport("Envoy holding both workers healthy", time.Minute, routerHolds(map[string]bool{"worker-0": true, "worker-1": true}))
+	holdRouterProbe(t) // no probe may reach worker-1 between its kill and the wave
 	key := r.Instance.Key
 	if key == "" {
 		t.Fatal("the report carries no Instance key")
@@ -283,6 +285,7 @@ func TestBothWorkersFailingLeaveOneInTheRing(t *testing.T) {
 	d := workersRouterState(h, 2)
 	h.set(d)
 	r := h.waitReport("Envoy holding both workers healthy", time.Minute, routerHolds(map[string]bool{"worker-0": true, "worker-1": true}))
+	holdRouterProbe(t) // no probe may reach a dead worker before the requests: one failed connection ejects it
 	key := r.Instance.Key
 	if key == "" {
 		t.Fatal("the report carries no Instance key")

@@ -83,6 +83,20 @@ func SetGlibcProbeForTest(argv ...string) (reset func()) {
 	return func() { glibcProbe = old }
 }
 
+// HoldRouterProbeForTest keeps the agent's router probe through the listener from running (routerwatch.go) until
+// release: it returns once a probe in flight has ended, and no probe runs until release. The router watch's reads of
+// the workers' health from Envoy's admin go on.
+func HoldRouterProbeForTest() (release func()) {
+	routerProbeGate.Lock()
+	routerProbeHeld = true
+	routerProbeGate.Unlock()
+	return func() {
+		routerProbeGate.Lock()
+		routerProbeHeld = false
+		routerProbeGate.Unlock()
+	}
+}
+
 // SetRestartStartHookForTest runs f just before a restarted worker's new process starts (converge.go), and
 // returns its reset.
 func SetRestartStartHookForTest(f func(worker string)) (reset func()) {

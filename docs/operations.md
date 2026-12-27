@@ -456,6 +456,19 @@ hbk delete allocation <allocation>
 
 Scale back up with `hbk scale modeldeployment <name> --replicas=1`. A new Instance goes through the whole start again.
 
+### A one-off serving window (beta)
+
+For a study that needs one model for a few hours, set `servingWindow` on the ModelDeployment, with `instances: 1` ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), The one-off serving window). The deployment serves one Instance for that long from the first time an Instance of it is ready, never a second one, and then ends for good:
+
+- the window starts at the first ready, never at apply or at the job's start, and `status.servingWindow.start` keeps that time across restarts;
+- there is no replacement, hedge member, extra or reserved replacement slot, whatever `hedgeWidth` and `overAllocation` say; `status.servingWindow.ignored` lists the two when they would hedge or over-allocate;
+- an Instance that fails during the window is replaced while the remainder is at least the class's start-to-ready time, and the end doesn't move;
+- the window can't outlast the serving Allocation's drain start, `status.servingWindow.latestEnd`: a window raised past it ends there. Write the longest window the study may need, and end early on "done" with `hpcburst end <name> --now`;
+- `status.servingWindow.end` is the effective end, the earliest of the start plus the window, `spec.endTime` and the latest end. The deployment raises `WindowStarted` at the start, `WindowEnding` an hour before the end and `WindowEnded` at the end;
+- at the end, the Instance drains, a started Allocation is released once the drain has finished (the default keep-until is the window's end), and the end is recorded in `status.ended` with reason `ServingWindow`. `instances: 0` ends it the same way. A window's end is final: no edit and no reopen serves again, and `Progressing` reads false with reason `WindowEnded`. Create a new ModelDeployment to serve again.
+
+The field's presence is fixed at creation, `instances` is 0 or 1 with it, and the window is at least one minute. The job asks for the time limit any deployment asks for; set `leaseLimit` for a shorter wall.
+
 ### Ending a deployment, and its recorded end
 
 To end a deployment now, without an Operation, use `hpcburst end <name> --now` (beta). It sets `spec.endTime` to now when it is unset or later, never moves it later, and writes nothing on a deployment that has already ended. An agent identity can't edit an end time earlier; it uses `hpcburst end <name>`, the Operation, with its plan and approval.

@@ -293,6 +293,9 @@ type ProviderSelection struct {
 // the lease limit and the workload.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.source.served) || has(self.workload)",message="a served deployment needs a workload: its shapes drive warm-up and qualification (HBEP-7); contextTokens.typical, outputTokens.typical and targetSessions are required"
+// +kubebuilder:validation:XValidation:rule="!has(self.servingWindow) || self.instances <= 1",message="a deployment with servingWindow has instances 0 or 1: one Instance, and no second at any time (HBEP-7, The one-off serving window)"
+// +kubebuilder:validation:XValidation:rule="!has(self.servingWindow) || has(self.source.served)",message="servingWindow is for a served source only: a managed catalog entry submits no job"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.servingWindow) == has(self.servingWindow)",message="servingWindow can't be added to or removed from an existing deployment: create a new ModelDeployment"
 type ModelDeploymentSpec struct {
 	// Model is the model name clients send. Names follow LLMLab's.
 	//
@@ -388,6 +391,18 @@ type ModelDeploymentSpec struct {
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="leaseLimit must be a positive duration that fits Go's time.Duration (above 0s, at most 2562047h)"
 	LeaseLimit *Duration `json:"leaseLimit,omitempty"`
+
+	// ServingWindow is a one-off serving window (beta; HBEP-7, The one-off serving window): the deployment serves one
+	// Instance for this long from the first time an Instance of it is ready, with no second Instance at any time (no
+	// replacement, hedge member, extra or reserved replacement slot, whatever hedgeWidth and overAllocation say;
+	// status.servingWindow.ignored lists them), and then ends for good: its end is recorded in status.ended with reason
+	// ServingWindow, which no edit reopens. The window can't outlast the serving Allocation's drain start
+	// (status.servingWindow.latestEnd); spec.endTime, when earlier, ends it first. At least one minute; presence fixed at
+	// creation; instances 0 or 1; served sources only. It is not a deployment-ID input.
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m')",message="servingWindow must be a duration of at least one minute"
+	ServingWindow *Duration `json:"servingWindow,omitempty"`
 
 	// Workload holds the shapes for warm-up and qualification (HBEP-7, What
 	// the controller reads). A served deployment needs one.
@@ -824,6 +839,12 @@ type ModelDeploymentStatus struct {
 	// +optional
 	LastReopen *metav1.Time `json:"lastReopen,omitempty"`
 
+	// ServingWindow is the one-off serving window's state (beta; HBEP-7, The one-off serving window), present when the
+	// spec sets servingWindow.
+	//
+	// +optional
+	ServingWindow *ServingWindowStatus `json:"servingWindow,omitempty"`
+
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -886,3 +907,39 @@ const (
 	// EndRecordServingWindow: the deployment's one-off serving window ended. It is final: no reopen clears it.
 	EndRecordServingWindow = "ServingWindow"
 )
+
+// ServingWindowStatus is a one-off serving window's state (HBEP-7, The one-off serving window).
+type ServingWindowStatus struct {
+	// Start is the first ready time of any Instance of the deployment, written once and never rewritten.
+	//
+	// +optional
+	Start *metav1.Time `json:"start,omitempty"`
+
+	// End is the effective end: the earliest of start + servingWindow, spec.endTime and latestEnd; before the start,
+	// spec.endTime alone.
+	//
+	// +optional
+	End *metav1.Time `json:"end,omitempty"`
+
+	// LatestEnd is the serving Instance's drain start once its Allocation has started: the hard end less the drain
+	// window, past which no window reaches, since nothing is created to carry it on.
+	//
+	// +optional
+	LatestEnd *metav1.Time `json:"latestEnd,omitempty"`
+
+	// Ignored lists the fields whose values would hedge or over-allocate, which a windowed deployment ignores
+	// (hedgeWidth above 1, overAllocation above 0), with their values.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=field
+	Ignored []IgnoredField `json:"ignored,omitempty"`
+}
+
+// IgnoredField is a spec field a windowed deployment ignores, with its value.
+type IgnoredField struct {
+	// Field is the field's name: hedgeWidth or overAllocation.
+	Field string `json:"field"`
+	// Value is its value.
+	Value int32 `json:"value"`
+}

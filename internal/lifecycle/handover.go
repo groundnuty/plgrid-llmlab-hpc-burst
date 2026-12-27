@@ -49,6 +49,12 @@ func (p *pass) capacity() error {
 	// Handover, No-overlap mode, the one-slot path and the retries).
 	carriers := p.noOverlapCarriers()
 	var placed []string // the Providers where the loop made a new Allocation, in order
+	// A windowed deployment's one primary, and one that fails before the start, are created as any; during the window
+	// a failed one is replaced only while the remainder is at least the class's start-to-ready time (HBEP-7, The
+	// one-off serving window).
+	if windowed(p.md) && !p.windowAllowsPrimary() {
+		desired = len(prim)
+	}
 	for i := len(prim); i < desired; i++ {
 		var ok bool
 		var err error
@@ -209,6 +215,12 @@ func (p *pass) overlapOrDefer(in *v1alpha1.Instance) (overlapCheck, bool) {
 // test, so the two never disagree (the science agent's ruling on #598's plan, comment 6897017776: "a primary
 // holds a slot whenever the controller would create its replacement").
 func servesPast(md *v1alpha1.ModelDeployment, t time.Time) bool {
+	if windowed(md) {
+		// A windowed deployment never has a replacement, so it holds no reserved replacement slot and its extras'
+		// units never count one, before its first ready or on a lease shorter than its window (HBEP-7, The one-off
+		// serving window).
+		return false
+	}
 	if deploymentspec.Ended(md) {
 		return false // its end is recorded: it serves past nothing, whatever spec.endTime says (HBEP-7, The recorded end)
 	}
@@ -221,6 +233,9 @@ func servesPast(md *v1alpha1.ModelDeployment, t time.Time) bool {
 // predecessor's drain start minus the class's start-to-ready time (HBEP-7,
 // Handover).
 func (p *pass) replacements() error {
+	if windowed(p.md) {
+		return nil // a windowed deployment never has a replacement (HBEP-7, The one-off serving window)
+	}
 	hedges := map[string][]*v1alpha1.Instance{}
 	for _, g := range p.primaryHedges() {
 		hedges[g.key] = g.members

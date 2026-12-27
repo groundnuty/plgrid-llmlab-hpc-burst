@@ -253,6 +253,18 @@ func killWorker(t *testing.T, h *harness, w string, gen int64) (time.Time, bool)
 	return killAt, !out
 }
 
+// holdRouterProbe keeps the agent's router probe from running for the rest of the test (agent.HoldRouterProbeForTest:
+// it returns once a probe in flight has ended). The probe, GET /health through Envoy's listener with no session every
+// probe interval (the harness's 100 ms), reaches whichever worker Envoy holds, one just killed included, and one
+// failed connection ejects that worker (envoyOutlierLocalOrigin is 1). So a test whose requests must meet a dead
+// worker that Envoy still routes to holds it before its kill: under -race the window from the kill to the requests
+// grew long enough for a probe to eject the worker first (go race, #871: TestBothWorkersFailingLeaveOneInTheRing).
+// The router watch's reads of Envoy go on, so the report, and the agent's restart, which waits on them, are as before.
+func holdRouterProbe(t *testing.T) {
+	t.Helper()
+	t.Cleanup(agent.HoldRouterProbeForTest())
+}
+
 // killInWindow kills worker idx of d's Instance, as killWorker does, until Envoy still routes to it once
 // the agent has seen its exit: when Envoy's check closed the window first, the worker is restarted and
 // verified again, Envoy waited for to hold it healthy, and killed again (#507's review: a precondition
@@ -287,6 +299,7 @@ func TestADeadWorkersRequestsGoToItsSibling(t *testing.T) {
 	d := workersRouterState(h, 2)
 	h.set(d)
 	h.waitReport("Envoy holding both workers healthy", time.Minute, routerHolds(map[string]bool{"worker-0": true, "worker-1": true}))
+	holdRouterProbe(t) // no probe may reach worker-1 between its kill and the requests
 	session := sessionOn(t, h, "worker-1")
 	killAt := killInWindow(t, h, &d, 1)
 	for i := 0; i < 10; i++ {
@@ -378,6 +391,7 @@ func TestConcurrentRequestsOfADeadWorkerAllGoToItsSibling(t *testing.T) {
 	d.Instance.Launch.Env = append(d.Instance.Launch.Env, agentapi.EnvVar{Name: "HB_ENGINE_DOUBLE", Value: "token-delay=50ms"})
 	h.set(d)
 	r := h.waitReport("Envoy holding both workers healthy", time.Minute, routerHolds(map[string]bool{"worker-0": true, "worker-1": true}))
+	holdRouterProbe(t) // no probe may reach worker-1 between its kill and the requests
 	key := r.Instance.Key
 	if key == "" {
 		t.Fatal("the report carries no Instance key")

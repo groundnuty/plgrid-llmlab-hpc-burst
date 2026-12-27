@@ -143,7 +143,14 @@ func (p *pass) writeStatus() error {
 		cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionTrue, v1alpha1.ReasonProvisioning, msg, gen, now)
 	}
 	s.ObservedGeneration, s.LastReconcileTime = gen, &now
-	return p.updateMDStatus(next)
+	// The one-off serving window's block: the start written once, the effective end (and the pass's requeue at it),
+	// the latest reachable end and the ignored fields (HBEP-7, The one-off serving window).
+	started := p.windowStatus(next)
+	if err := p.updateMDStatus(next); err != nil {
+		return err
+	}
+	p.windowEvents(started)
+	return nil
 }
 
 // keptWarmHoldingTheDelete says what holds a deployment's delete, or "" when nothing does: while the deployment is being deleted under

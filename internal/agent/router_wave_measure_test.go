@@ -108,6 +108,7 @@ func TestWaveMeasure(t *testing.T) {
 	d.Instance.Launch.Env = append(d.Instance.Launch.Env, agentapi.EnvVar{Name: "HB_ENGINE_DOUBLE", Value: "token-delay=50ms"})
 	h.set(d)
 	r := h.waitReport("Envoy holding every worker healthy", time.Minute, routerHolds(holding))
+	holdRouterProbe(t) // no probe may reach worker-1 between its kill and the wave
 	key := r.Instance.Key
 	if key == "" {
 		t.Fatal("the report carries no Instance key")
