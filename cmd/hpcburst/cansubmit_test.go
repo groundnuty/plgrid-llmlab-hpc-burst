@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/fakeslurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
@@ -111,8 +112,11 @@ type csWorld struct {
 	runners   map[string]*csRunner
 	listFail  map[string]error // by list kind: "ModelDeploymentList"
 	clientErr error
-	writes    int
-	onWrite   func(what string) // nil: a write fails the test
+	// restore and restoreErr are the state directory's restore record as the command would read it.
+	restore    *launcher.RestoreRecord
+	restoreErr error
+	writes     int
+	onWrite    func(what string) // nil: a write fails the test
 	// ran holds, per Provider, the calls the fake cluster logged DURING the last run of the command; the test's own
 	// setup (the sbatch of each job) is not among them.
 	ran map[string][]fakeslurm.Call
@@ -336,7 +340,7 @@ func (w *csWorld) input() canSubmitInput {
 		fresh := slurm.Options{Clock: w.clock, PollInterval: time.Nanosecond, BusyInterval: time.Nanosecond}
 		return slurm.NewBatch(r, v.Profile, v.Settings, fresh), nopCloser{}, nil
 	}
-	in := canSubmitInput{Client: c, Open: open, Now: csNow, ClientErr: w.clientErr}
+	in := canSubmitInput{Client: c, Open: open, Now: csNow, ClientErr: w.clientErr, Restore: w.restore, RestoreErr: w.restoreErr}
 	return in
 }
 
@@ -1543,5 +1547,111 @@ func TestCanSubmitSchemeKnowsTheAccountingRecords(t *testing.T) {
 	}
 	if !s.Recognizes(appsv1.SchemeGroupVersion.WithKind("ControllerRevisionList")) || !s.Recognizes(v1alpha1.GroupVersion.WithKind("ProviderList")) {
 		t.Error("can-submit's scheme does not know ControllerRevisionList and ProviderList")
+	}
+}
+
+// HBEP-11, Can anything still submit, a job submitted before a restore ((r2'), #856): a restore drops the Providers,
+// Allocations and accounting records made after its backup while their jobs may still run, so while the state directory
+// holds a restore record, an unmatched tag-shaped live job submitted before restoredAt plus the skew margin, or with no
+// submit time, stays UNKNOWN whatever its fit; one submitted after it is judged by the fit. The fake cluster stamps a
+// job's submit time from the test's clock, which reads csNow.
+func TestCanSubmitAfterARestore(t *testing.T) {
+	foreign := v1alpha1.JobTag("their-ns", "sano-a100-a16dq", "uid-theirs")
+	at := func(d time.Duration) *launcher.RestoreRecord {
+		return &launcher.RestoreRecord{RestoredAt: csNow.Add(d), Backup: "/backups/example"}
+	}
+	cases := []struct {
+		name       string
+		restore    *launcher.RestoreRecord
+		restoreErr error
+		withJob    bool
+		exit       int
+		verdict    string
+		reason     string
+	}{
+		{"a foreign job submitted before the restore is UNKNOWN, naming the restore", at(time.Hour), nil, true, 3, verdictUnknown, "the store was restored at"},
+		{"one submitted within the skew margin after it is UNKNOWN", at(-5 * time.Minute), nil, true, 3, verdictUnknown, "the store was restored at"},
+		{"one submitted after the restore and its margin is another stack's: SAFE", at(-time.Hour), nil, true, 0, verdictSafe, ""},
+		{"an unreadable restore record keeps it UNKNOWN", nil, errors.New("the restore record does not parse"), true, 3, verdictUnknown, "whether a restore could have orphaned it cannot be told"},
+		{"a restore alone, with no such job, leaves SAFE", at(time.Hour), nil, false, 0, verdictSafe, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w, _ := csBase(t, jobEnded)
+			w.restore, w.restoreErr = c.restore, c.restoreErr
+			if c.withJob {
+				w.submit(csMain, foreign, jobRunning)
+			}
+			r := w.run()
+			r.wantExit(t, c.exit, c.verdict)
+			p := r.provider(csMain)
+			if c.reason == "" {
+				if len(r.rep.Reasons) != 0 || len(p.Unmatched) != 0 {
+					t.Errorf("reasons %v, unmatched %+v; want none", r.rep.Reasons, p.Unmatched)
+				}
+				if c.withJob && (len(p.Foreign) != 1 || p.Foreign[0].SubmitTime == nil) {
+					t.Errorf("foreign %+v, want the job, with its submit time", p.Foreign)
+				}
+				return
+			}
+			if len(p.Foreign) != 0 || len(p.Unmatched) != 1 || p.Unmatched[0].Name != foreign {
+				t.Errorf("foreign %+v, unmatched %+v; want the job unmatched", p.Foreign, p.Unmatched)
+			}
+			if k := r.reasons(verdictUnknown); len(k) != 1 || !strings.Contains(k[0], c.reason) || !strings.Contains(k[0], foreign) {
+				t.Errorf("unknown reasons %q, want one naming %s and saying %q", k, foreign, c.reason)
+			}
+			if r.rep.Restore == nil {
+				t.Error("the report says nothing of the restore")
+			}
+		})
+	}
+}
+
+// A job with no submit time is taken as submitted before the restore; with no restore record nothing is.
+func TestSubmittedBeforeRestore(t *testing.T) {
+	rec := &launcher.RestoreRecord{RestoredAt: csNow}
+	before, inMargin, after := csNow.Add(-time.Minute), csNow.Add(restoreSkew-time.Second), csNow.Add(restoreSkew+time.Second)
+	for _, c := range []struct {
+		name string
+		j    slurm.QueueState
+		rec  *launcher.RestoreRecord
+		want bool
+	}{
+		{"before", slurm.QueueState{SubmitTime: &before}, rec, true},
+		{"within the margin", slurm.QueueState{SubmitTime: &inMargin}, rec, true},
+		{"after the margin", slurm.QueueState{SubmitTime: &after}, rec, false},
+		{"no submit time", slurm.QueueState{}, rec, true},
+		{"no restore record", slurm.QueueState{SubmitTime: &before}, nil, false},
+	} {
+		if got := submittedBeforeRestore(c.j, c.rec); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The command reads the restore record from the state directory; with --kubeconfig it reads no state directory, so a
+// restore cannot be ruled out.
+func TestCanSubmitReadsTheRestoreRecord(t *testing.T) {
+	if rec, err := restoreOf(""); rec != nil || err == nil || !strings.Contains(err.Error(), "--kubeconfig") {
+		t.Errorf("--kubeconfig: %v, %v; want no record and an error naming --kubeconfig", rec, err)
+	}
+	dir := t.TempDir()
+	if rec, err := restoreOf(dir); rec != nil || err != nil {
+		t.Errorf("no record: %v, %v; want none and no error", rec, err)
+	}
+	when := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(filepath.Join(dir, launcher.RestoreRecordName), []byte(`{"restoredAt": "`+when.Format(time.RFC3339)+`", "backup": "b"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := restoreOf(dir); err != nil || rec == nil || !rec.RestoredAt.Equal(when) {
+		t.Errorf("a record: %v, %v; want it, restored at %s", rec, err, when)
+	}
+	for _, bad := range []string{`{"restoredAt": `, `{"backup": "b"}`} {
+		if err := os.WriteFile(filepath.Join(dir, launcher.RestoreRecordName), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rec, err := restoreOf(dir); rec != nil || err == nil {
+			t.Errorf("%s: %v, %v; want an error", bad, rec, err)
+		}
 	}
 }

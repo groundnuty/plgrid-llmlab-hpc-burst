@@ -10,6 +10,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/accounting"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/agentcli"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/sshrun"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
@@ -52,7 +54,9 @@ exactly the job tag of one of the stack's Allocations, and live unless the sched
 job is not completing. A live job whose name has the shape of a tag but matches none of the stack's Allocations
 is another stack's, listed and not counted, when its Allocation name fits no Provider this stack has or has had
 (today's, and those its accounting records name); otherwise it makes the verdict UNKNOWN: it may be this stack's
-job whose Allocation is gone.
+job whose Allocation is gone. After a restore (<state-dir>/restored.json), such a job submitted before it, or
+with no submit time, stays UNKNOWN while live; with --kubeconfig no state directory is read, so a restore cannot be
+ruled out and no job is called another stack's.
 Any other name is not the framework's and is not counted.
 
 Exit codes: 0 SAFE (every deployment shut down, nothing live, every part read), 1 UNSAFE (something can submit
@@ -137,6 +141,33 @@ type canSubmitInput struct {
 	ClientErr error
 	Open      queueOpener
 	Now       time.Time
+	// Restore is the state directory's restore record, nil when there is none; RestoreErr says why whether a restore
+	// happened cannot be told (the record cannot be read, or no state directory was read). Either keeps every
+	// unmatched tag-shaped job that a restore could have orphaned UNKNOWN.
+	Restore    *launcher.RestoreRecord
+	RestoreErr error
+}
+
+// restoreOf is the restore record of the state directory dir, or why whether a restore happened cannot be told. An
+// empty dir is the API named by --kubeconfig: no state directory is read, so a restore record cannot be seen.
+func restoreOf(dir string) (*launcher.RestoreRecord, error) {
+	if dir == "" {
+		return nil, errors.New("no state directory was read (the API was named by --kubeconfig), so a restore of its store cannot be ruled out")
+	}
+	return launcher.ReadRestoreRecord(dir)
+}
+
+// restoreSkew is the margin for the skew between the host's clock, which the restore record holds, and the cluster's,
+// which a job's submit time is on (HBEP-11, Can anything still submit: a job submitted before a restore).
+const restoreSkew = 10 * time.Minute
+
+// submittedBeforeRestore says whether a job may be an orphan of a restore: there is a restore record, and the job was
+// submitted before its time plus the skew margin, or the listing gives no submit time.
+func submittedBeforeRestore(j slurm.QueueState, rec *launcher.RestoreRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return j.SubmitTime == nil || j.SubmitTime.Before(rec.RestoredAt.Add(restoreSkew))
 }
 
 func cmdCanSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -177,7 +208,10 @@ func cmdCanSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			in.ClientErr = err
 		} else {
 			kubeconfig = filepath.Join(dir, "kubeconfig")
+			in.Restore, in.RestoreErr = restoreOf(dir)
 		}
+	} else {
+		in.Restore, in.RestoreErr = restoreOf("")
 	}
 	if in.ClientErr == nil {
 		in.Client, in.ClientErr = canSubmitClient(kubeconfig)
@@ -269,6 +303,15 @@ type canSubmitReport struct {
 	// Records says what the accounting records gave: the Providers this stack has had, which tell another stack's
 	// tag-shaped jobs from this stack's.
 	Records canSubmitRecords `json:"records"`
+	// Restore is the store's last restore, when the state directory records one, or why that cannot be told.
+	Restore *canSubmitRestore `json:"restore,omitempty"`
+}
+
+// canSubmitRestore is what the restore record says: a job submitted before RestoredAt may be an orphan of a Provider
+// the restore dropped. Error says why it could not be read.
+type canSubmitRestore struct {
+	RestoredAt *time.Time `json:"restoredAt,omitempty"`
+	Error      string     `json:"error,omitempty"`
 }
 
 // canSubmitRecords is the read of the accounting records (HBEP-8, Provider accounting), which name the Provider of
@@ -368,6 +411,8 @@ type canSubmitJob struct {
 	Live bool `json:"live"`
 	// ProviderPrefix is, for another stack's job, the start of the Provider name its Allocation name was made from.
 	ProviderPrefix string `json:"providerPrefix,omitempty"`
+	// SubmitTime is when the scheduler says the job was submitted, when the listing gives it.
+	SubmitTime *time.Time `json:"submitTime,omitempty"`
 	// Allocation is the matched Allocation, namespace/name.
 	Allocation string `json:"allocation,omitempty"`
 }
@@ -647,6 +692,13 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 		}
 		sort.Strings(r.Records.Providers)
 	}
+	switch {
+	case in.RestoreErr != nil:
+		r.Restore = &canSubmitRestore{Error: in.RestoreErr.Error()}
+	case in.Restore != nil:
+		at := in.Restore.RestoredAt.UTC()
+		r.Restore = &canSubmitRestore{RestoredAt: &at}
+	}
 	// fitting is the first of this stack's Providers that a name part fits, current ones before recorded ones.
 	fitting := func(n string) (string, string) {
 		names := make([]string, 0, len(known))
@@ -684,7 +736,7 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 		}
 		cp.Queue, cp.Listed = queueRead, len(jobs)
 		for _, j := range jobs {
-			cj := canSubmitJob{ID: j.ID, Name: j.Name, State: append([]string{}, j.State...), Live: jobIsLive(j.State)}
+			cj := canSubmitJob{ID: j.ID, Name: j.Name, State: append([]string{}, j.State...), Live: jobIsLive(j.State), SubmitTime: j.SubmitTime}
 			if a, ok := tags[j.Name]; ok {
 				cj.Allocation = a
 				cp.Jobs = append(cp.Jobs, cj)
@@ -704,6 +756,16 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 						why = "the Providers were not read"
 					}
 					notRead("job %s on Provider %s is live, named like a job tag (%s) and matches none of the stack's Allocations, and whether it is another stack's cannot be told: %s", j.ID, p.Name, j.Name, why)
+				case in.RestoreErr != nil:
+					cp.Unmatched = append(cp.Unmatched, cj)
+					notRead("job %s on Provider %s is live, named like a job tag (%s) and matches none of the stack's Allocations, and whether a restore could have orphaned it cannot be told: %v", j.ID, p.Name, j.Name, in.RestoreErr)
+				case submittedBeforeRestore(j, in.Restore):
+					cp.Unmatched = append(cp.Unmatched, cj)
+					when := "its submit time is unknown"
+					if j.SubmitTime != nil {
+						when = "it was submitted at " + j.SubmitTime.UTC().Format(time.RFC3339)
+					}
+					notRead("job %s on Provider %s is live, named like a job tag (%s) and matches none of the stack's Allocations: the store was restored at %s and %s, before it, so it may be an orphan of a Provider the restore dropped", j.ID, p.Name, j.Name, in.Restore.RestoredAt.UTC().Format(time.RFC3339), when)
 				case prov != "":
 					cp.Unmatched = append(cp.Unmatched, cj)
 					had := "a Provider of this stack"
@@ -848,6 +910,13 @@ func printCanSubmit(w io.Writer, r *canSubmitReport) {
 			for _, j := range p.Foreign {
 				fmt.Fprintf(w, "    another stack's job %s %s: %s (its Allocation name fits no Provider of this stack: Provider %s…, not counted)\n", j.ID, j.Name, strings.Join(j.State, ","), j.ProviderPrefix)
 			}
+		}
+	}
+	if r.Restore != nil {
+		if r.Restore.RestoredAt != nil {
+			fmt.Fprintf(w, "restore: the store was restored at %s; tag-shaped jobs submitted before it stay UNKNOWN while live\n", r.Restore.RestoredAt.Format(time.RFC3339))
+		} else {
+			fmt.Fprintf(w, "restore: NOT known (%s): no tag-shaped job is called another stack's\n", r.Restore.Error)
 		}
 	}
 	if r.Records.Read {

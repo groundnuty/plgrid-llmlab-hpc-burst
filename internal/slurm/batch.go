@@ -316,6 +316,8 @@ type QueueState struct {
 	// State is the scheduler's own job state, upper case: the base state, then any flags. It is empty when the
 	// listing gives none.
 	State []string
+	// SubmitTime is when the job was submitted, as the listing gives it (the cluster's clock); nil when it gives none.
+	SubmitTime *time.Time
 }
 
 // QueueStates returns every job of the calling user in the queue listing with the scheduler's own state, read from
@@ -334,7 +336,7 @@ func (b *Batch) QueueStates(ctx context.Context) ([]QueueState, error) {
 	sort.SliceStable(recs, func(i, k int) bool { return recs[i].JobID < recs[k].JobID })
 	out := make([]QueueState, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, QueueState{ID: strconv.FormatInt(r.JobID, 10), Name: r.Name, State: r.JobState.upper()})
+		out = append(out, QueueState{ID: strconv.FormatInt(r.JobID, 10), Name: r.Name, State: r.JobState.upper(), SubmitTime: r.SubmitTime.epoch()})
 	}
 	return out, nil
 }
