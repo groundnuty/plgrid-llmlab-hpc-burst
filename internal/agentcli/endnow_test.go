@@ -6,9 +6,7 @@ import (
 	"testing"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -102,13 +100,35 @@ func TestEndNowWritesNothingOnAnEndedDeployment(t *testing.T) {
 // The write carries the resourceVersion it read: an edit made since fails it, and the command says so. It refuses the
 // flags of an Operation beside --now.
 func TestEndNowConflictAndFlags(t *testing.T) {
+	// A concurrent edit lands between the command's read and its write: the store's resourceVersion moves on, and the
+	// command's update, carrying the one it read, is refused by the store itself. An update that dropped the
+	// resourceVersion would succeed here and write over the edit.
+	edited, sentRV := false, ""
 	w := newWorld(t, []client.Object{endNowMD(nil)}, interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			return apierrors.NewConflict(schema.GroupResource{Group: v1alpha1.Group, Resource: "modeldeployments"}, obj.GetName(), nil)
+			if md, ok := obj.(*v1alpha1.ModelDeployment); ok && !edited {
+				edited, sentRV = true, md.ResourceVersion
+				var cur v1alpha1.ModelDeployment
+				if err := c.Get(ctx, client.ObjectKeyFromObject(md), &cur); err != nil {
+					return err
+				}
+				cur.Spec.Instances = 2 // a person's edit, made after the command read the deployment
+				if err := c.Update(ctx, &cur); err != nil {
+					return err
+				}
+			}
+			return c.Update(ctx, obj, opts...)
 		},
 	})
+	readRV := w.md("m").ResourceVersion
 	if code := w.run("", "end", "m", "--now", "-n", testNS); code != exitFail || !strings.Contains(w.errs.String(), "changed since it was read, so nothing was written") {
 		t.Errorf("exit %d, stderr %q; want the conflict reported", code, w.errs.String())
+	}
+	if sentRV != readRV {
+		t.Errorf("the update carried resourceVersion %q, want %q, the one it read: the precondition", sentRV, readRV)
+	}
+	if md := w.md("m"); md.Spec.EndTime != nil || md.Spec.Instances != 2 {
+		t.Errorf("after the refused write: endTime %v, instances %d; want no end time and the person's 2 kept", md.Spec.EndTime, md.Spec.Instances)
 	}
 	for _, extra := range [][]string{{"--delete"}, {"--key", "op-k"}, {"--purpose", "done"}} {
 		w := newWorld(t, []client.Object{endNowMD(nil)})

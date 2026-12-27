@@ -279,6 +279,178 @@ func TestRecordedEndAWindowsEndIsFinal(t *testing.T) {
 	}
 }
 
+// recordedEndOpRig is the Operations fixture with one ready Instance and an approved, executing End that committed to
+// drain it, with the pass's client wrapped: acted records every write of an Instance or delete of an Allocation made
+// while the stored ModelDeployment has no recorded end, and failRecord, while set, refuses the status write that
+// records it with a conflict.
+func recordedEndOpRig(t *testing.T) (g *opRig, acted *[]string, failRecord *bool) {
+	t.Helper()
+	f := newOpFixture(t, 1)
+	f.md.Generation, f.md.Spec.EndTime = 3, nil
+	f.addInstance(instOpts{name: "r", phase: v1alpha1.InstanceReady, started: true, hardEnd: tp(opHardEnd)})
+	op := executingOp("op", endOp(false), []v1alpha1.CommittedTarget{committedOf(v1alpha1.TargetKindInstance, "r", v1alpha1.PlanEffectDrainInstance)})
+	g = newOpRig(t, f, op)
+	var log []string
+	fail := false
+	recorded := func(ctx context.Context) bool {
+		var md v1alpha1.ModelDeployment
+		if err := g.c.Get(ctx, types.NamespacedName{Namespace: opNS, Name: opMD}, &md); err != nil {
+			t.Fatal(err)
+		}
+		return md.Status.Ended != nil
+	}
+	note := func(ctx context.Context, verb string, obj client.Object) {
+		switch obj.(type) {
+		case *v1alpha1.Instance, *v1alpha1.Allocation:
+			if !recorded(ctx) {
+				log = append(log, verb+" "+obj.GetName())
+			}
+		}
+	}
+	g.r.Client = interceptor.NewClient(g.c.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			note(ctx, "update", obj)
+			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			note(ctx, "patch", obj)
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			note(ctx, "delete", obj)
+			return c.Delete(ctx, obj, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if md, ok := obj.(*v1alpha1.ModelDeployment); ok && fail && md.Status.Ended != nil {
+				fail = false
+				return apierrors.NewConflict(schema.GroupResource{Group: v1alpha1.Group, Resource: "modeldeployments"}, md.Name, nil)
+			}
+			note(ctx, "status "+sub, obj)
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			note(ctx, "status patch", obj)
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	return g, &log, &fail
+}
+
+func opInstance(g *opRig, name string) *v1alpha1.Instance {
+	g.t.Helper()
+	var in v1alpha1.Instance
+	if err := g.c.Get(g.ctx, types.NamespacedName{Namespace: opNS, Name: name}, &in); err != nil {
+		g.t.Fatal(err)
+	}
+	return &in
+}
+
+// opRunPass runs what a pass runs of the Operations, in run's order: the recorded end first, then the Operations step.
+// The spec it wrote is the fixture's from here on.
+func opRunPass(g *opRig, now time.Time) error {
+	p := g.f.pass()
+	p.r, p.ctx, p.now = g.r, g.ctx, now
+	p.mem = g.r.memory()
+	err := p.recordEnd()
+	if err == nil {
+		err = p.operations()
+	}
+	g.f.md = p.md
+	return err
+}
+
+// An approved End records the end in its own status write before it acts on any target: its spec write brings the end
+// time to now, and the record follows before the drain. It fails an End that acts first and records later in the pass.
+func TestRecordedEndAnEndRecordsBeforeItActs(t *testing.T) {
+	g, acted, _ := recordedEndOpRig(t)
+	if err := opRunPass(g, opAt); err != nil {
+		t.Fatal(err)
+	}
+	if len(*acted) > 0 {
+		t.Fatalf("acted before the end was recorded: %v", *acted)
+	}
+	var md v1alpha1.ModelDeployment
+	if err := g.c.Get(g.ctx, types.NamespacedName{Namespace: opNS, Name: opMD}, &md); err != nil {
+		t.Fatal(err)
+	}
+	if md.Status.Ended == nil || md.Status.Ended.EndTime == nil || !md.Status.Ended.EndTime.Time.Equal(opAt) {
+		t.Fatalf("status.ended %+v, want the End's end time recorded", md.Status.Ended)
+	}
+}
+
+// A record that fails holds back every act of the pass: the End's spec write lands, the record's write fails with a
+// conflict, and nothing is drained; the next pass records the end first and the End acts. It fails an End that acts
+// on a failed record.
+func TestRecordedEndAFailedRecordHoldsBackTheEnd(t *testing.T) {
+	g, acted, failRecord := recordedEndOpRig(t)
+	*failRecord = true
+	if err := opRunPass(g, opAt); err == nil {
+		t.Fatal("the pass whose record failed reported no error")
+	}
+	if *failRecord {
+		t.Fatal("the record's write was never tried")
+	}
+	if in := opInstance(g, "r"); in.Status.Phase != v1alpha1.InstanceReady {
+		t.Fatalf("Instance r is %s after the pass whose record failed, want still ready: nothing acts on a failed record", in.Status.Phase)
+	}
+	if err := opRunPass(g, opAt.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if len(*acted) > 0 {
+		t.Fatalf("acted before the end was recorded: %v", *acted)
+	}
+	if in := opInstance(g, "r"); in.Status.Phase != v1alpha1.InstanceDraining && in.Status.Phase != v1alpha1.InstanceEnded {
+		t.Errorf("Instance r is %s after the pass that recorded the end, want draining", in.Status.Phase)
+	}
+}
+
+// An end time moved later during an approved End's drain is ignored: the End is not stopped with
+// SpecChangedSinceCommit, and its target is not failed. It fails an End whose effect reads spec.endTime alone.
+func TestRecordedEndAnIgnoredLaterEndTimeDoesNotStopAnEnd(t *testing.T) {
+	g, _, _ := recordedEndOpRig(t)
+	if err := opRunPass(g, opAt); err != nil {
+		t.Fatal(err)
+	}
+	var md v1alpha1.ModelDeployment
+	if err := g.c.Get(g.ctx, types.NamespacedName{Namespace: opNS, Name: opMD}, &md); err != nil {
+		t.Fatal(err)
+	}
+	later := metav1.NewTime(opAt.Add(24 * time.Hour))
+	md.Spec.EndTime = &later
+	md.Generation++
+	if err := g.c.Update(g.ctx, &md); err != nil {
+		t.Fatal(err)
+	}
+	g.f.md = md.DeepCopy()
+	if err := opRunPass(g, opAt.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	got := g.op("op")
+	if got.Status.Phase == v1alpha1.OperationPhasePartlyFailed || got.Status.FinishedAt != nil && got.Status.Phase != v1alpha1.OperationPhaseDone {
+		t.Fatalf("phase %q after an ignored later end time, want the End carried on: %+v", got.Status.Phase, got.Status.Targets)
+	}
+	for _, tg := range got.Status.Targets {
+		if tg.Reason == reasonSpecChangedSinceCommit {
+			t.Errorf("target %s failed with %s: the recorded end holds the End's effect", tg.Name, tg.Reason)
+		}
+	}
+}
+
+// servesPast, which the reserved replacement slot and the extras' units ask, is false for a deployment whose end is
+// recorded, whatever spec.endTime says: an ended deployment reserves no replacement slot.
+func TestRecordedEndServesPastNothing(t *testing.T) {
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	far := metav1.NewTime(now.Add(24 * time.Hour))
+	md := &v1alpha1.ModelDeployment{Spec: v1alpha1.ModelDeploymentSpec{EndTime: &far}}
+	if !servesPast(md, now.Add(time.Hour)) {
+		t.Fatalf("no record, an end time a day ahead: servesPast an hour from now is false")
+	}
+	md.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(now.Add(-time.Minute)), Reason: v1alpha1.EndRecordEndTime}
+	if servesPast(md, now.Add(time.Hour)) {
+		t.Errorf("the end recorded, the end time moved a day ahead: servesPast is true")
+	}
+}
+
 // An End Operation honours the record: its effect holds while the end is recorded, whatever spec.endTime says, so an
 // end time moved later during its drain doesn't stop it; with no record, the effect is the end time's alone.
 func TestRecordedEndHoldsAnEndsEffect(t *testing.T) {

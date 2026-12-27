@@ -422,7 +422,9 @@ func (p *pass) writeSpec(next *v1alpha1.ModelDeployment, what string) error {
 	}
 	p.md = next
 	p.shutdown = p.shutdown || p.shutsDown()
-	return nil
+	// An End's write brings the end time to now: the end is recorded here, in its own status write, before the Operation
+	// acts on any target, and a write that fails holds back every act of this pass (HBEP-7, The recorded end).
+	return p.recordEnd()
 }
 
 // holdDeletionForKeptWarm adds FinalizerKeptWarm to the ModelDeployment, an update with the resourceVersion read, and makes the
