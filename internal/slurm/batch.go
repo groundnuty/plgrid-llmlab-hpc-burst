@@ -42,6 +42,10 @@ type Options struct {
 	// PollInterval and BusyInterval are how old the cached queue listing may
 	// get before a read refreshes it; zero means the defaults.
 	PollInterval, BusyInterval time.Duration
+	// Login is the Provider's own login, the user its ssh configuration names. The pending-queue read compares each
+	// job's login with it in memory, to tell another user's jobs from the Provider's own (ReadWaiting); it is never
+	// stored, logged or written to a status.
+	Login string
 }
 
 // Paths are the login node's resolved paths (HBEP-4, Transport): absolute,
@@ -100,6 +104,8 @@ type Batch struct {
 	clock  Clock
 	poll   time.Duration
 	busyIv time.Duration
+	// login is Options.Login: the Provider's own login, compared in memory only (ReadWaiting).
+	login string
 
 	mu       sync.Mutex
 	profile  provider.Profile
@@ -131,7 +137,7 @@ func NewBatch(runner Runner, profile provider.Profile, settings provider.Setting
 		o.BusyInterval = DefaultBusyInterval
 	}
 	return &Batch{
-		runner: runner, clock: o.Clock, poll: o.PollInterval, busyIv: o.BusyInterval,
+		runner: runner, clock: o.Clock, poll: o.PollInterval, busyIv: o.BusyInterval, login: o.Login,
 		profile: profile, settings: settings, busy: map[string]bool{},
 	}
 }
@@ -253,6 +259,37 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 	return b.cache, nil
 }
 
+// ReadWaiting reads the partition's pending queue and returns its aggregates (HBEP-4, The Slurm dialect, The pending
+// queue): how many jobs of another login request a GPU and pend with reason Priority or Resources, and the oldest such
+// job's submission time. Only the counts and the time leave this function. A failed read is an error, and it leaves
+// the listing's health alone: it is not the Provider's own listing, and contention that can't be read is unknown, not
+// a fault of the Provider (HBEP-7, Fair yielding).
+func (b *Batch) ReadWaiting(ctx context.Context) (provider.Waiting, error) {
+	profile, settings := b.config()
+	res, err := b.run(ctx, pendingLine(settings.Partition), nil)
+	if err == nil && res.ExitCode != 0 {
+		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+	}
+	if err != nil {
+		return provider.Waiting{}, err
+	}
+	recs, _, err := parseQueue(res.Stdout, profile.Spec.JSONDataParser)
+	if err != nil {
+		return provider.Waiting{}, err
+	}
+	// Filtered on our side, as the queue listing is (HBEP-4, The Slurm dialect, The pending queue): Slurm 23.11's squeue
+	// --json (data_parser v0.0.40) skips its own --states and --partition filters, so a job of another partition, one
+	// that has left PENDING (a cancelled one stays listed until MinJobAge) and a held one are dropped here.
+	jobs := make([]provider.PendingJob, 0, len(recs))
+	for _, r := range recs {
+		if r.Partition != settings.Partition || !r.JobState.has("PENDING") || heldBy(r.Hold, r.Priority, r.StateReason) {
+			continue
+		}
+		jobs = append(jobs, provider.PendingJob{User: r.UserName, GPUs: gpusOfTres(r.TresReqStr), Reason: r.StateReason, Submitted: r.SubmitTime.epoch()})
+	}
+	return provider.WaitingOf(jobs, b.login), nil
+}
+
 // Poll reads the listing when it is due, so the Provider's listing is read
 // once per poll interval even with no Allocation to observe.
 func (b *Batch) Poll(ctx context.Context) error {
@@ -316,6 +353,8 @@ type QueueState struct {
 	// State is the scheduler's own job state, upper case: the base state, then any flags. It is empty when the
 	// listing gives none.
 	State []string
+	// SubmitTime is when the job was submitted, as the listing gives it (the cluster's clock); nil when it gives none.
+	SubmitTime *time.Time
 }
 
 // QueueStates returns every job of the calling user in the queue listing with the scheduler's own state, read from
@@ -334,7 +373,7 @@ func (b *Batch) QueueStates(ctx context.Context) ([]QueueState, error) {
 	sort.SliceStable(recs, func(i, k int) bool { return recs[i].JobID < recs[k].JobID })
 	out := make([]QueueState, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, QueueState{ID: strconv.FormatInt(r.JobID, 10), Name: r.Name, State: r.JobState.upper()})
+		out = append(out, QueueState{ID: strconv.FormatInt(r.JobID, 10), Name: r.Name, State: r.JobState.upper(), SubmitTime: r.SubmitTime.epoch()})
 	}
 	return out, nil
 }

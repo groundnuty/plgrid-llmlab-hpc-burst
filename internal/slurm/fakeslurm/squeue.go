@@ -22,6 +22,14 @@ const invalidJob = "slurm_load_jobs error: Invalid job id specified"
 var squeueDefs = []optDef{
 	{name: "json"}, {name: "me"},
 	{name: "jobs", short: 'j', value: valRequired},
+	{name: "states", short: 't', value: valRequired},
+	{name: "partition", short: 'p', value: valRequired},
+}
+
+// squeueFilter is squeue's --states and --partition: each, when set, lists only the jobs it names.
+type squeueFilter struct {
+	states    map[string]bool
+	partition string
 }
 
 // squeueJob is a job object of squeue --json: S7's v0.0.42 running-job shape,
@@ -88,7 +96,20 @@ func (sh *shell) squeue(args []string) int {
 	if err != nil {
 		return sh.fail(1, "squeue: error: %v", err)
 	}
-	rows, ok := sh.p.squeueRows(sh.s.user, p.has("me"), ids, sh.now)
+	var f squeueFilter
+	// Slurm 23.11's --json branch skips the client-side filter (_filter_job), --states and --partition with it, as it
+	// skips the state filter (HBEP-4, The Slurm dialect; Athena's NotListed mode models 23.11): the reader filters on its side.
+	clientFilters := !(p.has("json") && sh.p.cfg.NotListed == NotListedAthena)
+	if v, ok := p.get("states"); ok && clientFilters && !strings.EqualFold(v, "all") { // "all" lists every state, as squeue's does
+		f.states = map[string]bool{}
+		for _, st := range splitList(v) {
+			f.states[strings.ToUpper(st)] = true
+		}
+	}
+	if v, ok := p.get("partition"); ok && clientFilters {
+		f.partition = v
+	}
+	rows, ok := sh.p.squeueRows(sh.s.user, p.has("me"), ids, sh.now, f)
 	if !ok {
 		return sh.fail(1, "%s", invalidJob)
 	}
@@ -136,10 +157,20 @@ func parseJobIDs(v string) ([]int, error) {
 // purge skips a completing job (see job.purged). Once they are gone the mode's
 // rule applies again. A job another user owns is known to slurmctld, so --me
 // --jobs=<id> for it is an empty list, not the error.
-func (p *Platform) squeueRows(user string, me bool, ids []int, now time.Time) ([]*job, bool) {
+//
+// With PrivateData listing "jobs", a user sees only their own jobs, with or without --me, as Slurm's PrivateData=jobs
+// hides other users' jobs from a user who is not an operator; f narrows the list to --states and --partition.
+func (p *Platform) squeueRows(user string, me bool, ids []int, now time.Time, f squeueFilter) ([]*job, bool) {
 	var rows []*job
+	own := me || p.privateJobs()
 	listed := func(j *job) bool {
-		if j.purged(now, p.cfg.MinJobAge) || (me && j.user != user) {
+		if j.purged(now, p.cfg.MinJobAge) || (own && j.user != user) {
+			return false
+		}
+		if f.states != nil && !f.states[strings.ToUpper(j.state())] {
+			return false
+		}
+		if f.partition != "" && j.partition != f.partition {
 			return false
 		}
 		return !IsTerminal(j.state()) || j.completing() || p.cfg.NotListed == NotListedAthena

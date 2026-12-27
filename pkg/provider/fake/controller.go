@@ -298,6 +298,20 @@ type Controller struct {
 	// no Provider or PlatformProfile for them: the test says what they are.
 	Grant, Account string
 	BillingUnit    v1alpha1.BillingUnit
+	// PrivateData is the platform's privateData, as the PlatformProfile would give it (nil: not measured). With the
+	// Provider's fairShare it decides whether the pending queue is read (provider.ContentionUnknowable). The stand-in
+	// reads no PlatformProfile: the test says what it is.
+	PrivateData []string
+	// ContentionInterval is how often the pending queue is read; zero means 30 s, the real controller's default poll.
+	ContentionInterval time.Duration
+
+	// cont is the pending-queue read's memory: when it was last tried, its error, and the last good read (applied at
+	// every pass until the next one, as the real controller does).
+	contLast    time.Time
+	contErr     error
+	contOK      bool
+	contWaiting provider.Waiting
+	contAt      time.Time
 }
 
 const (

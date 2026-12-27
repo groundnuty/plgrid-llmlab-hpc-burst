@@ -229,6 +229,9 @@ type Settings struct {
 	// Labels are the Provider's labels (organization, platform, partition,
 	// account; HBEP-3).
 	Labels map[string]string
+	// FairShare is the Provider's fair-share cap, nil when it has none (HBEP-4, Provider settings): then its controller
+	// makes no pending-queue read.
+	FairShare *v1alpha1.FairShare
 }
 
 // StagingDirOf is THE staging directory of a Provider (HBEP-4, Provider

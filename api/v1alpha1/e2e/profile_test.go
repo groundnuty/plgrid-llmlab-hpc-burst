@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -35,6 +36,10 @@ func TestPlatformProfileTypedFields(t *testing.T) {
 			"jobName.maxLength must allow the job tag's 56 characters"},
 		{"jsonDataParser has a space", func(p *v1alpha1.PlatformProfile) { p.Spec.JSONDataParser = "data parser" }, "jsonDataParser"},
 		{"two entries for one partition", func(p *v1alpha1.PlatformProfile) { p.Spec.Partitions[1].Name = p.Spec.Partitions[0].Name }, "Duplicate value"},
+		// privateData (HBEP-4, Platform profile schema): ["none"] says nothing is private. The empty list is
+		// TestPlatformProfilePrivateDataEmptyListIsRefused's: a typed client never sends one (omitempty).
+		{"privateData lists a kind in capitals, as Slurm never prints it", func(p *v1alpha1.PlatformProfile) { p.Spec.PrivateData = []string{"Jobs"} }, "privateData"},
+		{"privateData lists one kind twice", func(p *v1alpha1.PlatformProfile) { p.Spec.PrivateData = []string{"jobs", "jobs"} }, "Duplicate value"},
 	}
 	for _, tc := range refused {
 		t.Run("refuse "+tc.name, func(t *testing.T) {
@@ -61,7 +66,9 @@ func TestPlatformProfileTypedFields(t *testing.T) {
 			p.Spec.JobName = &v1alpha1.JobNameRules{MaxLength: ptr.To(int32(64)), Pattern: `^[A-Za-z0-9_.-]+$`}
 			p.Spec.JobCommentAccounted = ptr.To(false)
 			p.Spec.JSONDataParser = "data_parser/v0.0.42"
+			p.Spec.PrivateData = []string{"jobs", "usage"}
 		}},
+		{"privateData none: nothing private", func(p *v1alpha1.PlatformProfile) { p.Spec.PrivateData = []string{"none"} }},
 		{"a job-name limit of exactly the tag's 56 characters", func(p *v1alpha1.PlatformProfile) {
 			p.Spec.JobName = &v1alpha1.JobNameRules{MaxLength: ptr.To(int32(v1alpha1.JobTagLength))}
 		}},
@@ -260,4 +267,18 @@ func TestPlatformProfileKeepsTheUntypedBlock(t *testing.T) {
 	if got.Spec.Profile == nil || string(got.Spec.Profile.Raw) != `{"extraFact":true,"loginNodePolicy":"example","nested":{"a":[1,2,3]}}` {
 		t.Fatalf("the untyped profile block was pruned or changed: %v", got.Spec.Profile)
 	}
+}
+
+// privateData's absent means not measured (HBEP-4, Platform profile schema), so an empty list, which a reader could not
+// tell from absent, is refused. A typed client drops an empty list (omitempty), so the list is sent as YAML or kubectl
+// would send it: an unstructured object with privateData: [].
+func TestPlatformProfilePrivateDataEmptyListIsRefused(t *testing.T) {
+	p := newProfile(uniq("prof"))
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(p)
+	must(t, err, "convert")
+	u := &unstructured.Unstructured{Object: obj}
+	u.SetAPIVersion(v1alpha1.GroupVersion.String())
+	u.SetKind("PlatformProfile")
+	must(t, unstructured.SetNestedSlice(u.Object, []any{}, "spec", "privateData"), "set privateData: []")
+	requireRefused(t, c.Create(bg(), u), "privateData")
 }

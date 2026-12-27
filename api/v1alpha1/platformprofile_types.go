@@ -627,6 +627,22 @@ type PlatformProfileSpec struct {
 	// +optional
 	JobCommentAccounted *bool `json:"jobCommentAccounted,omitempty"`
 
+	// PrivateData is the platform's Slurm PrivateData, as `scontrol show config` prints it: a list of the kinds of
+	// data hidden from users who are not operators, or ["none"] when nothing is (HBEP-4, Platform profile schema; HBEP-7,
+	// Fair yielding). Absent means not measured. A Provider with fairShare reads its partition's pending queue only when
+	// this is present and does not list jobs: absent, or listing jobs, other users' jobs may be hidden from us, a
+	// hidden queue reads exactly like an empty one, and contention is unknown (the condition ContentionUnknown, with
+	// reason PrivateDataUnknown or JobsHidden), which never applies the cap.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=32
+	// +kubebuilder:validation:items:Pattern=`^[a-z]+$`
+	PrivateData []string `json:"privateData,omitempty"`
+
 	// JSONDataParser is the version of the scheduler's JSON output without its
 	// "data_parser/" prefix: "v0.0.40" or "v0.0.42" for Slurm. Every reply's
 	// meta.plugin.data_parser, with the prefix stripped, must equal it, or the

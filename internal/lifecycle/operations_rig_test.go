@@ -32,7 +32,7 @@ import (
 )
 
 // slurmReads are the calls of the fake Slurm that only read: the call log of a plan holds these and no other.
-var slurmReads = map[string]bool{"squeue": true, "squeue-me": true, "sacct": true, "sacct-job": true}
+var slurmReads = map[string]bool{"squeue": true, "squeue-me": true, "squeue-pending": true, "sacct": true, "sacct-job": true}
 
 // writesOf counts the calls other than reads, by name, in a call log.
 func writesOf(calls []pfake.Call) map[string]int {

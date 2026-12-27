@@ -17,6 +17,8 @@ type RestoreOptions struct {
 	StateDir string
 	Backup   string // a directory under backups/, as upgrade made it
 	Log      io.Writer
+	// Now is the clock of the restore record; nil is time.Now.
+	Now func() time.Time
 }
 
 // RestoreReport is the outcome of a restore.
@@ -141,6 +143,15 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	}
 	if err := l.saveStoreVersion(info.Version, "restore"); err != nil {
 		return nil, err
+	}
+	// The store is restored: record when, before anything else can fail, so can-submit knows that jobs submitted
+	// before now may be orphans of Providers the restore dropped (HBEP-11, Can anything still submit).
+	now := time.Now
+	if o.Now != nil {
+		now = o.Now
+	}
+	if err := writeRestoreRecord(l.dir, RestoreRecord{RestoredAt: now().UTC(), Backup: src}); err != nil {
+		return rep, fmt.Errorf("the API store is restored, but the restore record was not written, so hpcburst can-submit cannot know of the restore: %w", err)
 	}
 	logf(o.Log, "restored the store of k3s %s from %s", info.Version, src)
 	if rep.Replaced != "" {

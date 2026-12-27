@@ -69,6 +69,11 @@ type Platform interface {
 
 	// Health reports the platform's state for the Provider's status.
 	Health() slurm.Health
+
+	// ReadWaiting reads the Provider's partition's pending queue as counts (HBEP-4, The Slurm dialect, The pending
+	// queue): how many jobs of another login wait for a GPU, and since when the oldest has. The status loop calls it
+	// for a Provider with fairShare only.
+	ReadWaiting(ctx context.Context) (provider.Waiting, error)
 }
 
 var _ Platform = (*slurm.Batch)(nil)

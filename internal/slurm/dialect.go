@@ -183,6 +183,13 @@ func queueLine() string { return "squeue --me --json" }
 
 func queueJobLine(id string) string { return "squeue --me --json --jobs=" + id }
 
+// pendingLine lists the partition's whole pending queue, every user's (HBEP-4, The Slurm dialect, The pending queue):
+// a Provider with a fair-share cap reads it to judge whether another user waits. The partition has passed CheckValue
+// when the settings were validated.
+func pendingLine(partition string) string {
+	return "squeue --json --states=PENDING --partition=" + partition
+}
+
 // accountingTagLine reads accounting for the tag from seconds ago until now.
 // -S is always given, as a relative time: without it sacct starts at midnight,
 // and the relative form avoids the login session's time zone (S4). -D keeps
