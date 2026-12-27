@@ -119,6 +119,35 @@ func (m *memory) prune(prefix string, live map[string]bool) {
 	}
 }
 
+// onceFor reports whether msg is new under prefix, and marks it, forgetting every other message under the prefix: an
+// event raised once per change of its message (fair yielding's).
+func (m *memory) onceFor(prefix, msg string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := prefix + msg
+	for k := range m.emitted {
+		if k != key && strings.HasPrefix(k, prefix) {
+			delete(m.emitted, k)
+		}
+	}
+	if m.emitted[key] {
+		return false
+	}
+	m.emitted[key] = true
+	return true
+}
+
+// forget forgets every once-only key under prefix, so the next message under it is raised again.
+func (m *memory) forget(prefix string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.emitted {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.emitted, k)
+		}
+	}
+}
+
 // clear forgets a condition that ended, so its next start fires at once.
 func (m *memory) clear(key string) {
 	m.mu.Lock()

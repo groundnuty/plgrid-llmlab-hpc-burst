@@ -213,8 +213,8 @@ func (p *pass) warmOf(pv *providerView) []*v1alpha1.Allocation {
 	for _, a := range p.allocs {
 		if a.Labels[v1alpha1.LabelProvider] != pv.name || !a.DeletionTimestamp.IsZero() ||
 			a.Status.AtProvider.Phase != v1alpha1.AllocationRunning || len(p.liveOn(a.Name)) > 0 ||
-			p.releasePending(a) || relayEnded(a) || p.committedForRelease(a) {
-			continue
+			p.releasePending(a) || relayEnded(a) || p.committedForRelease(a) || a.Annotations[v1alpha1.AnnotationFairShareStep] != "" {
+			continue // a fair-share cap's marked Allocation is never warm capacity (HBEP-7, Fair yielding, The step mark)
 		}
 		out = append(out, a)
 	}
