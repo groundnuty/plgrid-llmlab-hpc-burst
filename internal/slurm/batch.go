@@ -277,8 +277,14 @@ func (b *Batch) ReadWaiting(ctx context.Context) (provider.Waiting, error) {
 	if err != nil {
 		return provider.Waiting{}, err
 	}
+	// Filtered on our side, as the queue listing is (HBEP-4, The Slurm dialect, The pending queue): Slurm 23.11's squeue
+	// --json (data_parser v0.0.40) skips its own --states and --partition filters, so a job of another partition, one
+	// that has left PENDING (a cancelled one stays listed until MinJobAge) and a held one are dropped here.
 	jobs := make([]provider.PendingJob, 0, len(recs))
 	for _, r := range recs {
+		if r.Partition != settings.Partition || !r.JobState.has("PENDING") || heldBy(r.Hold, r.Priority, r.StateReason) {
+			continue
+		}
 		jobs = append(jobs, provider.PendingJob{User: r.UserName, GPUs: gpusOfTres(r.TresReqStr), Reason: r.StateReason, Submitted: r.SubmitTime.epoch()})
 	}
 	return provider.WaitingOf(jobs, b.login), nil

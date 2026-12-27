@@ -135,17 +135,37 @@ func durationFields(ns string) []durationField {
 	profile("spec.handoverMargin", "handoverMargin", true, func(p *v1alpha1.PlatformProfile, d v1alpha1.Duration) {
 		p.Spec.HandoverMargin = &d
 	})
+
+	// The Provider's fair-share cap (beta; HBEP-4, Provider settings): neither allows zero.
+	provider := func(path, name string, set func(*v1alpha1.Provider, v1alpha1.Duration)) {
+		fields = append(fields, durationField{path: path, name: name,
+			create: func(t *testing.T, d v1alpha1.Duration) error {
+				p := newProvider(uniq("dur"))
+				set(p, d)
+				err := c.Create(bg(), p)
+				if err == nil {
+					cleanup(t, p)
+				}
+				return err
+			}})
+	}
+	provider("Provider spec.fairShare.othersWaitAfter", "othersWaitAfter", func(p *v1alpha1.Provider, d v1alpha1.Duration) {
+		p.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 8, OthersWaitAfter: d}
+	})
+	provider("Provider spec.fairShare.earlyHandoverWithin", "earlyHandoverWithin", func(p *v1alpha1.Provider, d v1alpha1.Duration) {
+		p.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 8, OthersWaitAfter: "60m", EarlyHandoverWithin: &d}
+	})
 	return fields
 }
 
 func TestDurationsArePositiveAndFit(t *testing.T) {
 	ns := newNamespace(t)
 	fields := durationFields(ns)
-	// The list is the 27 spec fields of type Duration that carry a rule. A
+	// The list is the 29 spec fields of type Duration that carry a rule. A
 	// field added without a row here is caught by hack/mutate-cel.sh, which
 	// maps every rule to this test; this count catches a row dropped by mistake.
-	if len(fields) != 27 {
-		t.Fatalf("the table has %d fields, want the 27 Duration fields that carry a rule", len(fields))
+	if len(fields) != 29 {
+		t.Fatalf("the table has %d fields, want the 29 Duration fields that carry a rule", len(fields))
 	}
 	for _, f := range fields {
 		t.Run(f.path, func(t *testing.T) {

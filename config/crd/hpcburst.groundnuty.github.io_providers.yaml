@@ -121,6 +121,10 @@ spec:
                     maxLength: 63
                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: earlyHandoverWithin must be a positive duration that
+                        fits Go's time.Duration (at most 2562047h)
+                      rule: duration(self) > duration('0s')
                   maxGPUsWhileOthersWait:
                     description: MaxGPUsWhileOthersWait is how many of our GPUs may
                       run on the Provider while another user waits.
@@ -133,6 +137,10 @@ spec:
                     maxLength: 63
                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: othersWaitAfter must be a positive duration that fits
+                        Go's time.Duration (at most 2562047h)
+                      rule: duration(self) > duration('0s')
                 required:
                 - maxGPUsWhileOthersWait
                 - othersWaitAfter

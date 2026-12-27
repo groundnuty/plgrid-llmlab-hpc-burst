@@ -39,10 +39,15 @@ type contentionPass struct {
 	at              time.Time
 }
 
-// contentionState is the status loop's memory of the read: when it was last tried, and its error.
+// contentionState is the status loop's memory of the read: when it was last tried, its error, and the last good read's
+// aggregates and time. A good read is applied at every pass until the next one, so a status write that fails, or a pass
+// in between, can't leave the condition cleared over an older contention: the status follows the memory, level-triggered.
 type contentionState struct {
-	last time.Time
-	err  error
+	last    time.Time
+	err     error
+	ok      bool
+	waiting provider.Waiting
+	at      time.Time
 }
 
 // readContention decides this pass's contention, making the read when it is due. v and p are the pass's validated
@@ -68,8 +73,11 @@ func (l *statusLoop) readContention(ctx context.Context, v slurm.Validated, p Pl
 		w, err := p.ReadWaiting(ctx)
 		l.cont.err = err
 		if err == nil {
-			cp.read, cp.waiting, cp.at = true, w, now
+			l.cont.ok, l.cont.waiting, l.cont.at = true, w, now
 		}
+	}
+	if l.cont.ok && l.cont.err == nil {
+		cp.read, cp.waiting, cp.at = true, l.cont.waiting, l.cont.at
 	}
 	if l.cont.err != nil {
 		return contentionPass{mode: contentionUnknown, reason: v1alpha1.ReasonReadFailed,
@@ -90,9 +98,10 @@ func applyContention(st *v1alpha1.ProviderStatus, cp contentionPass, set func(st
 			st.Contention = nil // no read is made: nothing of an earlier read stands
 		}
 	case contentionKnown:
-		apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
-		if cp.read {
-			st.Contention, _ = provider.NextContention(st.Contention, cp.waiting, cp.at)
+		if !cp.read {
+			return // no good read yet: nothing known to write
 		}
+		apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
+		st.Contention, _ = provider.NextContention(st.Contention, cp.waiting, cp.at)
 	}
 }

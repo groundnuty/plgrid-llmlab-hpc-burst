@@ -5,17 +5,21 @@ package providerctl
 // pending GPU job of another login. Every count, time and reason is worked out by hand from what each case sets up.
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/logging"
 
@@ -121,6 +125,16 @@ func TestTheStatusLoopWritesContentionFromTheRead(t *testing.T) {
 	if n := pendingReads(sl); n != 1 {
 		t.Errorf("%d pending-queue reads 20 s after the first, want still 1", n)
 	}
+	rv := func() string {
+		var p v1alpha1.Provider
+		if err := e.c.Get(e.ctx, client.ObjectKey{Name: "prov-a"}, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p.ResourceVersion
+	}
+	if got := rv(); got != before.ResourceVersion {
+		t.Errorf("the Provider was written 20 s later with nothing new (resourceVersion %s, was %s)", got, before.ResourceVersion)
+	}
 	// 40 s after the first (a read is due, the poll interval being 30 s): the same counts, so the status is kept.
 	clock.Advance(20 * time.Second)
 	if err := e.ctl.SyncStatus(e.ctx); err != nil {
@@ -131,6 +145,77 @@ func TestTheStatusLoopWritesContentionFromTheRead(t *testing.T) {
 	}
 	if got := e.provStatus().Contention; got == nil || !got.ReadTime.Equal(&c.ReadTime) {
 		t.Errorf("contention %+v 40 s later with the same counts, want the read time kept at %v", got, c.ReadTime)
+	}
+	if got := rv(); got != before.ResourceVersion {
+		t.Errorf("the Provider was written 40 s later by a read with the same counts (resourceVersion %s, was %s)", got, before.ResourceVersion)
+	}
+	// 70 s after the first: a third read, and the read time, a minute old, moves.
+	clock.Advance(30 * time.Second)
+	if err := e.ctl.SyncStatus(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := pendingReads(sl); n != 3 {
+		t.Errorf("%d pending-queue reads 70 s after the first, want 3", n)
+	}
+	if got := e.provStatus().Contention; got == nil || !got.ReadTime.Time.Equal(clock.Now()) {
+		t.Errorf("contention %+v 70 s after the first read, want the read time moved to %v", got, clock.Now())
+	}
+	if got := rv(); got == before.ResourceVersion {
+		t.Error("the Provider was not written when the read time came a minute old")
+	}
+}
+
+// A good read whose status write fails still reaches the status: the next pass, with no read due, writes it, and never
+// clears ContentionUnknown over an older contention. The sequence: a read finds one waiting; a read fails (ReadFailed);
+// a read finds nobody, but its write fails; 2 s later, no read due, the status shows nobody and no ContentionUnknown.
+func TestAGoodReadWhoseWriteFailedIsWrittenNext(t *testing.T) {
+	clock := fake.NewClock(at(12, 0, 0))
+	sl := newSlurm(clock, fakeslurm.Config{PrivateData: []string{"none"}})
+	id := otherWaits(t, sl)
+	f := &lineFaults{}
+	var failWrite atomic.Bool
+	c := interceptor.NewClient(newFakeClient(t, "prov-a").(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*v1alpha1.Provider); ok && failWrite.Load() {
+				return errors.New("injected: the Provider's status write fails")
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	e := newRealEnv(t, clock, sl, c, "prov-a", "user-a", withFairShare([]string{"none"}, f))
+	if err := e.ctl.SyncStatus(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.fail(pendingLinePrefix, -1, slurm.ErrTransport)
+	clock.Advance(30 * time.Second)
+	if err := e.ctl.SyncStatus(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s, r := contentionCond(e.provStatus()); s != "True" || r != "ReadFailed" {
+		t.Fatalf("ContentionUnknown %s/%s after a failed read, want True/ReadFailed", s, r)
+	}
+	f.clear()
+	// The waiter leaves the queue: its user cancels it.
+	other := sl.Login(fakeslurm.Login{User: otherLogin, Env: map[string]string{"HOME": "/home/" + otherLogin}})
+	if res, err := other.Run(t.Context(), slurm.Command{Line: "scancel " + strconv.Itoa(id)}); err != nil || res.ExitCode != 0 {
+		t.Fatalf("the other login's scancel: %v, exit %d", err, res.ExitCode)
+	}
+	failWrite.Store(true)
+	clock.Advance(30 * time.Second)
+	if err := e.ctl.SyncStatus(e.ctx); err == nil {
+		t.Fatal("the pass whose status write was refused returned no error")
+	}
+	failWrite.Store(false)
+	clock.Advance(2 * time.Second)
+	if err := e.ctl.SyncStatus(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	st := e.provStatus()
+	if s, r := contentionCond(st); s != "" {
+		t.Errorf("ContentionUnknown %s/%s, want it removed by the good read", s, r)
+	}
+	if st.Contention == nil || st.Contention.OthersWaiting != 0 {
+		t.Errorf("contention %+v, want the good read's: nobody waiting", st.Contention)
 	}
 }
 
