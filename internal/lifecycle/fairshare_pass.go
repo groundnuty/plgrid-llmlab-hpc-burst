@@ -25,8 +25,12 @@ func (p *pass) fairShare() error {
 	}
 	var errs []error
 	errs = append(errs, p.resumeFairShareSteps())
-	for _, pv := range p.providers {
-		if pv.prov == nil || pv.prov.Spec.FairShare == nil || !p.hasAllocationOn(pv.name) {
+	// Every Provider this deployment holds an Allocation on, the ones it no longer allows included (pvByName holds the
+	// referenced ones too): its pass is the only one that acts on its own step there, so skipping one would leave every
+	// other deployment's pass picking that step and acting on nothing.
+	for _, name := range orderedKeys(p.pvByName) {
+		pv := p.pvByName[name]
+		if pv == nil || pv.managed || pv.prov == nil || pv.prov.Spec.FairShare == nil || !p.hasAllocationOn(pv.name) {
 			continue
 		}
 		c, inForce, stale := fairShareOf(pv, p.now)
@@ -153,34 +157,36 @@ func (p *pass) markFairShareStep(provider string, s fsStep) (bool, error) {
 	return true, nil
 }
 
-// resumeFairShareSteps carries on a step of this deployment that a pass cut short, from the marks alone (no lock is needed:
-// the mark already makes the step in progress on its Provider):
+// resumeFairShareSteps carries on, or abandons, a step of this deployment that a pass cut short, from the marks alone (no
+// lock is needed: the mark already makes the step in progress on its Provider):
 //   - a marked Allocation whose deployment no longer lets the cap free it (neither releaseForFairShare nor ReleaseWhenIdle,
-//     the opt-in removed) has its mark cleared, so it follows its retention again and the Provider's next step may come;
+//     the opt-in removed) has its mark cleared, so it follows its retention again and the Provider's next step may come
+//     (HBEP-7, Fair yielding, The step mark, as amended by #861);
+//   - a marked Allocation whose Instance drains, or has ended, is a step in progress: nothing to do here, and a marked
+//     empty Allocation is released by retention (retentionFate) under releaseForFairShare, else by its idle limit;
 //   - a marked Allocation hosting a ready Instance that is not draining is an early handover cut short between the mark
-//     and the drain: the Instance is marked, if it is not, and drains now.
-//
-// A marked empty Allocation is released by retention (retentionFate), whatever its lease, under releaseForFairShare.
+//     and the drain: it drains now only while its replacement still serves (replacementServes) and no unfinished
+//     Operation takes it; otherwise the step is abandoned, its marks cleared, as it is for an Instance in any other phase
+//     (a restart since): a step that can't go on never stays in progress.
 func (p *pass) resumeFairShareSteps() error {
 	var errs []error
+	opUIDs := p.unfinishedOperationTargets()
 	for _, a := range p.allocs {
 		mark := a.Annotations[v1alpha1.AnnotationFairShareStep]
 		if mark == "" || !a.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if !fairShareFreeable(p.md) {
-			next := a.DeepCopy()
-			delete(next.Annotations, v1alpha1.AnnotationFairShareStep)
-			if err := p.r.Client.Update(p.ctx, next, owner); err != nil {
-				errs = append(errs, fmt.Errorf("clear the fair-share step mark of Allocation %s: %w", a.Name, err))
-				continue
-			}
-			*a = *next
+			errs = append(errs, p.clearFairShareMark(a, nil))
 			continue
 		}
 		for _, in := range p.liveOn(a.Name) {
-			if in.Status.Phase != v1alpha1.InstanceReady || !in.DeletionTimestamp.IsZero() {
-				continue
+			if in.Status.Phase == v1alpha1.InstanceDraining || !in.DeletionTimestamp.IsZero() {
+				continue // the step goes on: the drain runs, or the Instance is on its way out
+			}
+			if in.Status.Phase != v1alpha1.InstanceReady || opUIDs[in.UID] || opUIDs[a.UID] || !p.replacementStillServes(in, opUIDs) {
+				errs = append(errs, p.clearFairShareMark(a, in))
+				break
 			}
 			if in.Annotations[v1alpha1.AnnotationFairShareStep] == "" {
 				if err := p.setMeta(in, func(n *v1alpha1.Instance) {
@@ -197,6 +203,46 @@ func (p *pass) resumeFairShareSteps() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// replacementStillServes reports whether the primary has a replacement that serves in its place, by the pass's reads.
+func (p *pass) replacementStillServes(in *v1alpha1.Instance, opUIDs map[types.UID]bool) bool {
+	for _, r := range p.replacementMembers(in) {
+		if replacementServes(r, p.allocs[r.Spec.AllocationRef.Name], opUIDs) {
+			return true
+		}
+	}
+	return false
+}
+
+// unfinishedOperationTargets is the UIDs every unfinished Operation of the pass committed to.
+func (p *pass) unfinishedOperationTargets() map[types.UID]bool {
+	out := map[types.UID]bool{}
+	for _, op := range p.ops {
+		if !isExecuting(op) {
+			continue
+		}
+		for _, t := range op.Status.Committed {
+			out[t.UID] = true
+		}
+	}
+	return out
+}
+
+// clearFairShareMark removes the step mark from the Allocation and, when given, from its Instance.
+func (p *pass) clearFairShareMark(a *v1alpha1.Allocation, in *v1alpha1.Instance) error {
+	if in != nil && in.Annotations[v1alpha1.AnnotationFairShareStep] != "" {
+		if err := p.setMeta(in, func(n *v1alpha1.Instance) { delete(n.Annotations, v1alpha1.AnnotationFairShareStep) }); err != nil {
+			return fmt.Errorf("clear the fair-share step mark of Instance %s: %w", in.Name, err)
+		}
+	}
+	next := a.DeepCopy()
+	delete(next.Annotations, v1alpha1.AnnotationFairShareStep)
+	if err := p.r.Client.Update(p.ctx, next, owner); err != nil {
+		return fmt.Errorf("clear the fair-share step mark of Allocation %s: %w", a.Name, err)
+	}
+	*a = *next
+	return nil
 }
 
 // naturalDrainStart is the primary's drain start by the drain rule: its lease end minus the drain window its Provider's

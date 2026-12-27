@@ -287,3 +287,47 @@ func TestFairShareInForceBoundaries(t *testing.T) {
 		t.Errorf("cap %+v, want the 24 h default window and 8 GPUs", c)
 	}
 }
+
+// A replacement serves only on a Running, undeleted, unfailed Allocation, not ranked out and no unfinished Operation's
+// target: otherwise its primary is not an early handover's candidate, and draining it would leave nothing serving.
+func TestFairShareAReplacementMustServe(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		spoil func(f *fsFix, r *v1alpha1.Instance, ra *v1alpha1.Allocation)
+	}{
+		{"its job ended", func(_ *fsFix, _ *v1alpha1.Instance, ra *v1alpha1.Allocation) {
+			ra.Status.AtProvider.Phase = v1alpha1.AllocationEnded
+		}},
+		{"its Allocation is being deleted", func(_ *fsFix, _ *v1alpha1.Instance, ra *v1alpha1.Allocation) {
+			d := metav1.NewTime(fsNow)
+			ra.DeletionTimestamp = &d
+		}},
+		{"it is ranked out", func(_ *fsFix, r *v1alpha1.Instance, _ *v1alpha1.Allocation) {
+			r.Annotations[annotationRankedOut] = "out"
+		}},
+		{"an Operation takes it", func(f *fsFix, r *v1alpha1.Instance, _ *v1alpha1.Allocation) { f.v.opUIDs[r.UID] = true }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFsFix()
+			f.md("b", true, v1alpha1.RetentionKeep)
+			f.handoverPair("b", "p", 10*time.Hour)
+			f.fill(7)
+			var r *v1alpha1.Instance
+			var ra *v1alpha1.Allocation
+			for _, in := range f.v.insts {
+				if in.Name == "p-r" {
+					r = in
+				}
+			}
+			for _, a := range f.v.allocs {
+				if a.Name == "a-p-r" {
+					ra = a
+				}
+			}
+			c.spoil(f, r, ra)
+			if s := f.step(); s.kind == fsHandover {
+				t.Errorf("the early handover of %s was chosen with a replacement that does not serve", s.inst.Name)
+			}
+		})
+	}
+}

@@ -207,7 +207,8 @@ func fairShareStep(v fsView, provider string, c fsCap, now time.Time, drainStart
 	}
 	readyRepl := map[string]bool{} // namespace/predecessor name
 	for _, in := range v.insts {
-		if pred := in.Annotations[v1alpha1.AnnotationPredecessor]; pred != "" && !ended(in) && in.Status.Phase == v1alpha1.InstanceReady && in.DeletionTimestamp.IsZero() {
+		pred := in.Annotations[v1alpha1.AnnotationPredecessor]
+		if pred != "" && replacementServes(in, allocByName[in.Namespace+"/"+in.Spec.AllocationRef.Name], v.opUIDs) {
 			readyRepl[in.Namespace+"/"+pred] = true
 		}
 	}
@@ -247,6 +248,16 @@ func fairShareStep(v fsView, provider string, c fsCap, now time.Time, drainStart
 		s.kind, s.inst, s.alloc, s.owner, s.drainStart = fsHandover, cands[0].in, cands[0].a, deploymentKey(cands[0].in), cands[0].ds
 	}
 	return s
+}
+
+// replacementServes reports whether r, a live Instance naming a primary as its predecessor, serves in its place: ready,
+// not being deleted, not ranked out, never an unfinished Operation's target, on an Allocation whose job is Running, not
+// being deleted and not failed. An early handover drains a primary only beside such a replacement, so no request goes
+// unserved (HBEP-7, Fair yielding, step 2).
+func replacementServes(r *v1alpha1.Instance, ra *v1alpha1.Allocation, opUIDs map[types.UID]bool) bool {
+	return r != nil && ra != nil && !ended(r) && r.Status.Phase == v1alpha1.InstanceReady && r.DeletionTimestamp.IsZero() &&
+		r.Annotations[annotationRankedOut] == "" && !opUIDs[r.UID] && !opUIDs[ra.UID] &&
+		ra.Status.AtProvider.Phase == v1alpha1.AllocationRunning && ra.DeletionTimestamp.IsZero() && !allocationFailed(ra)
 }
 
 // idleSinceOf is when the Allocation became idle, from its idle-since annotation, else its job's start, else zero.

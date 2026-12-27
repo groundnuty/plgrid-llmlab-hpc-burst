@@ -367,6 +367,9 @@ func (p *pass) referencedProviders() []string {
 	}
 	for _, a := range p.allocs {
 		out = append(out, a.Labels[v1alpha1.LabelProvider])
+		if ref := a.Spec.ProviderConfigReference; ref != nil && ref.Name != "" {
+			out = append(out, ref.Name) // the fair-share cap matches Allocations by it (fairshare.go)
+		}
 	}
 	return out
 }
