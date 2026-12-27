@@ -331,3 +331,26 @@ func TestFairShareAReplacementMustServe(t *testing.T) {
 		})
 	}
 }
+
+// A windowed deployment (HBEP-7, The one-off serving window) counts toward the cap and is never drained early, even with
+// a ready replacement whose drain start is inside earlyHandoverWithin (Fair yielding, Stated limits;
+// fairShareWindowExcluded). It fails a cap that takes the windowed primary as its candidate.
+func TestFairShareAWindowedDeploymentIsNeverAStep(t *testing.T) {
+	f := newFsFix()
+	f.md("win", true, v1alpha1.RetentionKeep)
+	w := v1alpha1.Duration("10h")
+	f.v.mds["ns/win"].Spec.ServingWindow = &w
+	f.handoverPair("win", "p", 10*time.Hour)
+	f.fill(7) // 2 + 7 = 9: one over
+	s := f.step()
+	if s.running != 9 || s.over != 1 {
+		t.Fatalf("running %d over %d, want 9 and 1: a windowed deployment counts toward the cap", s.running, s.over)
+	}
+	if s.kind != fsNone {
+		t.Errorf("step %v on %v %v, want none: a windowed primary is never an early handover's candidate", s.kind, s.alloc, s.inst)
+	}
+	f.v.mds["ns/win"].Spec.ServingWindow = nil
+	if s := f.step(); s.kind != fsHandover || s.inst.Name != "p" {
+		t.Errorf("the same deployment without a window: step %v on %v, want the early handover of p", s.kind, s.inst)
+	}
+}

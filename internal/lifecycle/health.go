@@ -367,6 +367,9 @@ func (p *pass) loopPaused(c v1alpha1.AcceleratorClass, st settings) (bool, time.
 // start is less than an hour away and no replacement is ready (HBEP-7, Events
 // and conditions).
 func (p *pass) endingSoon(in *v1alpha1.Instance, pv *providerView) {
+	if windowed(p.md) {
+		return // a window raises WindowEnding before its effective end instead (servingwindow.go)
+	}
 	ds, ok := p.drainStart(in, pv)
 	if !ok {
 		return

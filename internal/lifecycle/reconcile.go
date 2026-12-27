@@ -247,6 +247,15 @@ func (p *pass) run() error {
 		if err := p.prepareServed(); err != nil {
 			return err
 		}
+		// A windowed deployment's end is asked again once the Providers are read: its latest reachable end is the
+		// serving Instance's drain start, read live here, so a lease drain that ends the window records the end before
+		// the drain and before step 7 (HBEP-7, The one-off serving window).
+		if windowed(p.md) && p.md.Status.Ended == nil {
+			if err := p.recordEnd(); err != nil {
+				return err
+			}
+			p.shutdown = p.shutsDown()
+		}
 	} else if err := p.loadReferencedProviders(); err != nil {
 		return err
 	}

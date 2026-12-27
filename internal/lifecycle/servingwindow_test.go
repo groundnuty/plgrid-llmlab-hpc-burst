@@ -1,0 +1,412 @@
+package lifecycle
+
+import (
+	"reflect"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	afake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi/fake"
+	pfake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider/fake"
+)
+
+// The rows of HBEP-7's Test plan, "The one-off serving window, once the field is built" (open question 16). Each
+// names the wrong implementation it fails. Every row counts the Allocations created, never only the computed end
+// (a forbidden verification), and the anchor's rows use a slow first start, so an apply- or start-relative end can't
+// pass for a Ready-relative one.
+
+// windowWatch steps the rig with tick until cond holds or limit passes, and records the name of every Allocation of
+// "md" it has seen. It fails the test when limit passes first.
+type windowWatch struct {
+	rg     *rig
+	allocs map[string]bool
+	// before, when set, runs before every Step.
+	before func()
+}
+
+func newWindowWatch(rg *rig) *windowWatch { return &windowWatch{rg: rg, allocs: map[string]bool{}} }
+
+func (w *windowWatch) seen() {
+	for _, a := range w.rg.allocations("md") {
+		w.allocs[a.Name] = true
+	}
+}
+
+func (w *windowWatch) until(limit, tick time.Duration, what string, cond func() bool) {
+	w.rg.t.Helper()
+	w.seen()
+	for end := w.rg.clock.Now().Add(limit); !cond(); {
+		if !w.rg.clock.Now().Before(end) {
+			w.rg.t.Fatalf("%s: not reached within %s (now %s)", what, limit, w.rg.clock.Now().Format(time.RFC3339))
+		}
+		if w.before != nil {
+			w.before()
+		}
+		startStep(w.rg, "md", tick)
+		w.seen()
+	}
+}
+
+func (w *windowWatch) run(d, tick time.Duration) {
+	w.rg.t.Helper()
+	end := w.rg.clock.Now().Add(d)
+	w.until(d+tick, tick, "the run", func() bool { return !w.rg.clock.Now().Before(end) })
+}
+
+// windowRig makes a rig whose deployment "md" has servingWindow d, and creates it.
+func windowRig(t *testing.T, d string, f func(*v1alpha1.ModelDeployment), opts ...rigOption) (*rig, *windowWatch) {
+	t.Helper()
+	rg := newRig(t, opts...)
+	md := mdSpec("md")
+	w := v1alpha1.Duration(d)
+	md.Spec.ServingWindow = &w
+	if f != nil {
+		f(md)
+	}
+	rg.create(md)
+	return rg, newWindowWatch(rg)
+}
+
+func windowEnded(rg *rig) *v1alpha1.EndRecord { return rg.md("md").Status.Ended }
+
+func windowStartOf(t *testing.T, rg *rig) time.Time {
+	t.Helper()
+	s := rg.md("md").Status.ServingWindow
+	if s == nil || s.Start == nil {
+		t.Fatalf("status.servingWindow.start is not written: %+v", s)
+	}
+	return s.Start.Time
+}
+
+// No successor with a short lease on a fresh Provider: with no recorded waits a replacement would be planned at the
+// job's start (plan.go), but from apply until the window's end exactly one Allocation is created. It fails an
+// implementation that only sets an effective end: before the first ready there is no end, so step 8 would plan the
+// replacement at the job's start.
+func TestWindowNoSuccessorWithAShortLease(t *testing.T) {
+	rg, w := windowRig(t, "2h", nil, withMaxTime(8*time.Hour))
+	// A fresh Provider: its status holds no queue wait at any pass, so step 8 would plan a primary's replacement at its
+	// job's start (plan.go, replacementTime).
+	w.before = func() { hoSetWaits(rg) }
+	w.until(4*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
+	if rec := windowEnded(rg); rec.Reason != v1alpha1.EndRecordServingWindow {
+		t.Fatalf("status.ended %+v, want reason ServingWindow", rec)
+	}
+	w.run(30*time.Minute, time.Minute)
+	if len(w.allocs) != 1 || rg.submissions() != 1 {
+		t.Errorf("%d Allocations seen (%v), %d jobs submitted; want exactly one of each", len(w.allocs), w.allocs, rg.submissions())
+	}
+}
+
+// The end counts from Ready, with a slow start: the job starts 3 h after apply and the Instance is ready about 40 min
+// later; with servingWindow 2h the end is recorded at that ready plus 2 h, not at apply + 2 h or the job's start + 2 h.
+// It fails a window anchored at apply or at the job's start.
+func TestWindowTheEndCountsFromReadyWithASlowStart(t *testing.T) {
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	rg.batch.Enqueue(pfake.Script{QueueWait: 3 * time.Hour})
+	rg.engine = func(string) afake.Engine { return afake.Engine{StartDelay: 40 * time.Minute} }
+	w.until(5*time.Hour, time.Minute, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	ready := rg.instances("md")[0].Status.ReadyTime.Time
+	if ready.Before(rigStart.Add(3*time.Hour + 30*time.Minute)) {
+		t.Fatalf("ready at %s, want a slow start (after apply + 3 h 30 min)", ready.Format(time.RFC3339))
+	}
+	w.until(3*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
+	start := windowStartOf(t, rg)
+	if !start.Equal(ready) {
+		t.Errorf("status.servingWindow.start %s, want the first ready %s", start.Format(time.RFC3339), ready.Format(time.RFC3339))
+	}
+	got := windowEnded(rg).Time.Time
+	if want := ready.Add(2 * time.Hour); got.Before(want) || got.After(want.Add(time.Minute)) {
+		t.Errorf("the end recorded at %s, want ready + 2 h, %s (apply + 2 h is %s)", got.Format(time.RFC3339), want.Format(time.RFC3339), rigStart.Add(2*time.Hour).Format(time.RFC3339))
+	}
+	if len(w.allocs) != 1 || rg.submissions() != 1 {
+		t.Errorf("%d Allocations, %d jobs; want one of each", len(w.allocs), rg.submissions())
+	}
+}
+
+// A restart between Ready and the end: on a 72 h partition the lease's drain start is days away; the controller
+// restarts 1 h after the ready, and the end is still the ready plus 2 h, read from status. It fails an anchor kept in
+// memory.
+func TestWindowARestartBetweenReadyAndTheEnd(t *testing.T) {
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	ready := rg.instances("md")[0].Status.ReadyTime.Time
+	w.run(time.Hour, time.Minute)
+	rg.restartController()
+	w.until(2*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
+	got := windowEnded(rg).Time.Time
+	if want := ready.Add(2 * time.Hour); got.Before(want) || got.After(want.Add(time.Minute)) {
+		t.Errorf("the end recorded at %s, want the ready + 2 h, %s, not the restart + 2 h", got.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+	if len(w.allocs) != 1 {
+		t.Errorf("%d Allocations, want one", len(w.allocs))
+	}
+}
+
+// An Instance lost during the window: the job fails about 30 min after the ready, one replacement Allocation is
+// created and serves, and the end is still the first ready plus 2 h. It fails a window that restarts at the
+// replacement's ready, and one that creates no replacement.
+func TestWindowAnInstanceLostDuringTheWindow(t *testing.T) {
+	fail := 35 * time.Minute
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	rg.batch.Enqueue(pfake.Script{FailAfter: &fail})
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	first := rg.instances("md")[0].Status.ReadyTime.Time
+	w.until(2*time.Hour, 30*time.Second, "a second ready", func() bool {
+		for _, in := range rg.instances("md") {
+			if in.Status.ReadyTime != nil && in.Status.ReadyTime.After(first) {
+				return true
+			}
+		}
+		return false
+	})
+	w.until(2*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
+	if start := windowStartOf(t, rg); !start.Equal(first) {
+		t.Errorf("status.servingWindow.start %s, want the first ready %s", start.Format(time.RFC3339), first.Format(time.RFC3339))
+	}
+	got := windowEnded(rg).Time.Time
+	if want := first.Add(2 * time.Hour); got.Before(want) || got.After(want.Add(time.Minute)) {
+		t.Errorf("the end recorded at %s, want the first ready + 2 h, %s", got.Format(time.RFC3339), want.Format(time.RFC3339))
+	}
+	if len(w.allocs) != 2 || rg.submissions() != 2 {
+		t.Errorf("%d Allocations, %d jobs; want two of each: the first and its one replacement", len(w.allocs), rg.submissions())
+	}
+}
+
+// Nothing after the end: the window is raised to 10 h and spec.endTime moved a day later, and no Allocation is created;
+// the record stays. And the Allocation is given back at the end: under Keep, with no spec.endTime, once the drain has
+// finished the Allocation is released, not kept to its hard end. It fails an end recomputed from the spec with no
+// record, and retention reading only spec.endTime.
+func TestWindowNothingAfterTheEndAndTheAllocationIsGivenBack(t *testing.T) {
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	w.until(3*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
+	rec := windowEnded(rg)
+	w.until(time.Hour, 30*time.Second, "the Allocation released", func() bool { return len(rg.allocations("md")) == 0 })
+	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) {
+		ten := v1alpha1.Duration("10h")
+		md.Spec.ServingWindow = &ten
+		e := metav1.NewTime(rg.clock.Now().Add(24 * time.Hour))
+		md.Spec.EndTime = &e
+	})
+	w.run(time.Hour, time.Minute)
+	if got := windowEnded(rg); got == nil || !got.Time.Equal(&rec.Time) || got.Reason != v1alpha1.EndRecordServingWindow {
+		t.Errorf("status.ended %+v, want the first record kept", got)
+	}
+	if len(w.allocs) != 1 || rg.submissions() != 1 {
+		t.Errorf("%d Allocations, %d jobs; want one of each", len(w.allocs), rg.submissions())
+	}
+	if c := rg.condition("md", v1alpha1.ConditionProgressing); c.Reason != v1alpha1.ReasonWindowEnded {
+		t.Errorf("Progressing %s %s, want WindowEnded", c.Status, c.Reason)
+	}
+}
+
+// Early release: spec.endTime set to now during the window ends it, with reason ServingWindow (a window's end is
+// final, whatever brought it), and the Instance drains and the Allocation is released.
+func TestWindowEarlyRelease(t *testing.T) {
+	rg, w := windowRig(t, "10h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	w.run(20*time.Minute, time.Minute)
+	setEndTime(rg, rg.clock.Now())
+	w.until(time.Minute, 10*time.Second, "the end", func() bool { return windowEnded(rg) != nil })
+	if rec := windowEnded(rg); rec.Reason != v1alpha1.EndRecordServingWindow {
+		t.Errorf("status.ended %+v, want reason ServingWindow: an early end time ends a window for good", rec)
+	}
+	w.until(time.Hour, 30*time.Second, "the Allocation released", func() bool { return len(rg.allocations("md")) == 0 })
+	if len(w.allocs) != 1 {
+		t.Errorf("%d Allocations, want one", len(w.allocs))
+	}
+}
+
+// A raise past the wall: during the window servingWindow is raised past the serving Allocation's drain start;
+// status.servingWindow.latestEnd shows that drain start, the end is recorded at it, and no Allocation is created to
+// carry the window on, during the drain or after it. It fails an implementation that plans a replacement for the raise,
+// and one whose status shows an end it can't reach.
+func TestWindowARaisePastTheWall(t *testing.T) {
+	rg, w := windowRig(t, "1h", nil, withMaxTime(6*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) { d := v1alpha1.Duration("10h"); md.Spec.ServingWindow = &d })
+	w.run(time.Minute, 10*time.Second)
+	s := rg.md("md").Status.ServingWindow
+	if s == nil || s.LatestEnd == nil || s.End == nil || !s.End.Equal(s.LatestEnd) {
+		t.Fatalf("status.servingWindow %+v, want end = latestEnd, the serving Allocation's drain start", s)
+	}
+	latest := s.LatestEnd.Time
+	w.until(7*time.Hour, 30*time.Second, "the end at the drain start", func() bool { return windowEnded(rg) != nil })
+	if got := windowEnded(rg).Time.Time; got.Before(latest) || got.After(latest.Add(time.Minute)) {
+		t.Errorf("the end recorded at %s, want the latest reachable end %s", got.Format(time.RFC3339), latest.Format(time.RFC3339))
+	}
+	w.run(2*time.Hour, time.Minute)
+	if len(w.allocs) != 1 || rg.submissions() != 1 {
+		t.Errorf("%d Allocations, %d jobs; want one of each: nothing carries the window on", len(w.allocs), rg.submissions())
+	}
+}
+
+// Instances set to 0 ends the window for good, and a later 1 creates nothing; the defaults of hedgeWidth and
+// overAllocation (2 and 1) make no hedge member or extra, and status.servingWindow.ignored lists them.
+func TestWindowInstancesZeroAndTheIgnoredFields(t *testing.T) {
+	rg, w := windowRig(t, "10h", func(md *v1alpha1.ModelDeployment) {
+		md.Spec.HedgeWidth, md.Spec.OverAllocation = ptrTo(int32(2)), ptrTo(int32(1))
+	}, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	w.run(10*time.Minute, time.Minute)
+	if len(w.allocs) != 1 {
+		t.Fatalf("%d Allocations with hedgeWidth 2 and overAllocation 1, want one: no hedge member, no extra", len(w.allocs))
+	}
+	s := rg.md("md").Status.ServingWindow
+	if s == nil || len(s.Ignored) != 2 || s.Ignored[0] != (v1alpha1.IgnoredField{Field: "hedgeWidth", Value: 2}) || s.Ignored[1] != (v1alpha1.IgnoredField{Field: "overAllocation", Value: 1}) {
+		t.Errorf("status.servingWindow.ignored %+v, want hedgeWidth 2 and overAllocation 1", s)
+	}
+	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) { md.Spec.Instances = 0 })
+	w.until(time.Minute, 10*time.Second, "the end at instances 0", func() bool { return windowEnded(rg) != nil })
+	if rec := windowEnded(rg); rec.Reason != v1alpha1.EndRecordServingWindow {
+		t.Errorf("status.ended %+v, want reason ServingWindow", rec)
+	}
+	w.until(time.Hour, 30*time.Second, "the Allocation released", func() bool { return len(rg.allocations("md")) == 0 })
+	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) { md.Spec.Instances = 1 })
+	w.run(30*time.Minute, time.Minute)
+	if len(w.allocs) != 1 || rg.submissions() != 1 {
+		t.Errorf("%d Allocations, %d jobs after 1 → 0 → 1; want one of each", len(w.allocs), rg.submissions())
+	}
+}
+
+// The events: WindowStarted once at the start, naming the end; WindowEnding once, an hour before the effective end;
+// WindowEnded at the shutdown it causes. And the pass asks for its next run at the end, not later: a requeue missed
+// would end the window late.
+func TestWindowEventsAndTheRequeue(t *testing.T) {
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the start", func() bool {
+		s := rg.md("md").Status.ServingWindow
+		return s != nil && s.Start != nil
+	})
+	end := rg.md("md").Status.ServingWindow.End.Time
+	// The pass asks for its next run no later than WindowEnding's time, an hour before the end.
+	res, err := rg.r.Reconcile(rg.ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rigNS, Name: "md"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if due := end.Add(-time.Hour).Sub(rg.clock.Now()); res.RequeueAfter > due+time.Second {
+		t.Errorf("requeue after %s, want no later than %s, WindowEnding's time", res.RequeueAfter, due)
+	}
+	w.until(3*time.Hour, time.Minute, "the end", func() bool { return windowEnded(rg) != nil })
+	if n := len(rg.rec.Find(eventReady, v1alpha1.EventReasonWindowStarted)); n != 1 {
+		t.Errorf("%d WindowStarted events, want 1", n)
+	}
+	if n := len(rg.rec.Find(eventEndingSoon, v1alpha1.ReasonWindowEnding)); n != 1 {
+		t.Errorf("%d WindowEnding events, want 1", n)
+	}
+	if n := len(rg.rec.Find(eventEnded, v1alpha1.ReasonWindowEnded)); n != 1 {
+		t.Errorf("%d WindowEnded events, want 1", n)
+	}
+	if n := len(rg.rec.Find(eventEndingSoon, v1alpha1.EventReasonNoReplacementReady)); n != 0 {
+		t.Errorf("%d NoReplacementReady events, want none for a window", n)
+	}
+}
+
+// Not an ID input: a change of servingWindow keeps every current ID (status.currentIDs) as it was. It fails a window
+// that feeds the deployment ID, which would make a new ID, and a new identity, at each change.
+func TestWindowIsNotAnIDInput(t *testing.T) {
+	rg, w := windowRig(t, "10h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	before := rg.md("md").Status.CurrentIDs
+	if len(before) == 0 {
+		t.Fatal("status.currentIDs is empty")
+	}
+	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) { d := v1alpha1.Duration("12h"); md.Spec.ServingWindow = &d })
+	w.run(2*time.Minute, 10*time.Second)
+	if got := rg.md("md").Status.CurrentIDs; !reflect.DeepEqual(got, before) {
+		t.Errorf("status.currentIDs %+v after a change of servingWindow, want %+v", got, before)
+	}
+	if len(w.allocs) != 1 {
+		t.Errorf("%d Allocations, want one", len(w.allocs))
+	}
+}
+
+// The time limit and the lead are a deployment's own: on a profile whose lead is 6 h 10 min (handoverMargin 3 h), a
+// windowed deployment with servingWindow 1h and leaseLimit 5h is refused as PartitionTooShort, exactly as without a
+// window, and with leaseLimit 8h its job asks for 8 h. It fails a wall derived from the window, and a lead without
+// handoverMargin.
+func TestWindowTheTimeLimitAndTheLeadAreADeploymentsOwn(t *testing.T) {
+	profile := withProfile(func(s *v1alpha1.PlatformProfileSpec) {
+		shortProfile(s)
+		s.HandoverMargin = dur(3 * time.Hour)
+	})
+	for _, c := range []struct {
+		lease    time.Duration
+		tooShort bool
+	}{{5 * time.Hour, true}, {8 * time.Hour, false}} {
+		rg := newRig(t, profile)
+		md := mdSpec("md")
+		w := v1alpha1.Duration("1h")
+		md.Spec.ServingWindow, md.Spec.LeaseLimit = &w, dur(c.lease)
+		shortStep(rg, md)
+		if c.tooShort {
+			wantTooShort(t, rg, "md", "time limit 5h0m0s", "set by leaseLimit", "lead 6h10m0s")
+		} else {
+			wantAllocated(t, rg, "md", v1alpha1.Duration("8h0m0s"))
+		}
+	}
+}
+
+// A failure with less of the window left than the class's start-to-ready time creates no replacement: it could serve
+// none of the remainder. The engine takes 20 min to start, so the measured start-to-ready time is over 20 min, and the
+// job fails about 17 min before the end. The window still ends at its effective end. It fails a replacement made
+// whatever the remainder.
+func TestWindowAShortRemainderCreatesNoReplacement(t *testing.T) {
+	fail := 2*time.Hour + 5*time.Minute
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	rg.engine = func(string) afake.Engine { return afake.Engine{StartDelay: 20 * time.Minute} }
+	rg.batch.Enqueue(pfake.Script{FailAfter: &fail})
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	first := rg.instances("md")[0].Status.ReadyTime.Time
+	if s2r := startToReady(rg.md("md"), v1alpha1.AcceleratorClass{GPUModel: rigGPU, CPUArch: rigArch}); s2r < 20*time.Minute {
+		t.Fatalf("the measured start-to-ready time is %s, want over 20 min for the case to hold", s2r)
+	}
+	w.until(3*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
+	if got := windowEnded(rg).Time.Time; got.Before(first.Add(2*time.Hour)) || got.After(first.Add(2*time.Hour+time.Minute)) {
+		t.Errorf("the end recorded at %s, want the first ready + 2 h", got.Format(time.RFC3339))
+	}
+	if len(w.allocs) != 1 || rg.submissions() != 1 {
+		t.Errorf("%d Allocations, %d jobs; want one of each: a failure this close to the end creates no replacement", len(w.allocs), rg.submissions())
+	}
+}
+
+// A windowed deployment holds no reserved replacement slot and its extras' units count none: servesPast is false for
+// it whatever its end time, before its first ready included.
+func TestWindowServesPastNothing(t *testing.T) {
+	md := mdSpec("md")
+	if !servesPast(md, rigStart.Add(time.Hour)) {
+		t.Fatal("without a window and an end time, servesPast is false")
+	}
+	w := v1alpha1.Duration("2h")
+	md.Spec.ServingWindow = &w
+	if servesPast(md, rigStart.Add(time.Hour)) {
+		t.Errorf("a windowed deployment serves past its drain start: it would reserve a replacement slot")
+	}
+}
+
+// No hedge member for a windowed deployment, whatever hedgeWidth says: on two Providers, with A's waits 10 h, a
+// missing primary gets B's member in its first pass (TestAMissingPrimaryHedgesByItsWaits); with a window it gets none.
+// It fails a hedge member grown for a window.
+func TestWindowMakesNoHedgeMember(t *testing.T) {
+	for _, win := range []bool{false, true} {
+		h := newHedgeRig(t)
+		m1 := missingPrimary(t, h, 10*time.Hour, func(md *v1alpha1.ModelDeployment) {
+			md.Spec.HedgeWidth = ptrTo(int32(2))
+			if win {
+				d := v1alpha1.Duration("2h")
+				md.Spec.ServingWindow = &d
+			}
+		})
+		stepUntilClock(h.rig, h.clock.Now().Add(time.Minute), 10*time.Second, nil)
+		got := h.membersOn(hoMD, m1, hedgeB)
+		if win && len(got) != 0 {
+			t.Errorf("a windowed deployment has %d hedge members on B, want none", len(got))
+		}
+		if !win && len(got) != 1 {
+			t.Fatalf("without a window B has %d members, want 1: the case doesn't hedge", len(got))
+		}
+	}
+}

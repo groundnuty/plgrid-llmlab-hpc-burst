@@ -425,6 +425,15 @@ const ReasonFairShareUnfreeable = "FairShareUnfreeable"
 // its recorded end (beta; HBEP-7, The recorded end).
 const EventReasonReopened = "Reopened"
 
+// EventReasonWindowStarted is the ready event the lifecycle controller raises on a ModelDeployment when its one-off
+// serving window starts, at the first ready Instance, naming the effective end (beta; HBEP-7, The one-off serving
+// window). The window's end raises an event of reason ReasonWindowEnded, and an hour before it ReasonWindowEnding.
+const EventReasonWindowStarted = "WindowStarted"
+
+// ReasonWindowEnding is the ending-soon event raised on a ModelDeployment an hour before its serving window's effective
+// end, in place of the lease-keyed NoReplacementReady (beta; HBEP-7, The one-off serving window).
+const ReasonWindowEnding = "WindowEnding"
+
 // EventReasonTunnelOrphaned is the degraded event the lifecycle controller
 // raises when frps lists an online proxy whose name is no current Instance's
 // UID: an orphan (HBEP-6, The inventory; HBEP-8, Reasons in alpha). It regards

@@ -49,18 +49,33 @@ func (p *pass) recordEnd() error {
 		}
 	}
 	if md.Status.Ended == nil {
-		if md.Spec.EndTime == nil || p.now.Before(md.Spec.EndTime.Time) {
+		// A windowed deployment's end is always reason ServingWindow, whatever brought it: the window's effective end,
+		// a lease drain that ends it, an earlier spec.endTime, or instances set to 0 (HBEP-7, The one-off serving
+		// window; The recorded end). It is final.
+		reason, due := v1alpha1.EndRecordEndTime, md.Spec.EndTime != nil && !p.now.Before(md.Spec.EndTime.Time)
+		if windowed(md) {
+			reason, due = v1alpha1.EndRecordServingWindow, p.windowEndDue()
+		}
+		if !due {
 			return nil
 		}
 		at := p.now
 		if last := md.Status.LastReopen; last != nil && !at.After(last.Time) {
 			at = last.Time.Add(time.Second) // a new end is always later than the one the last reopen cleared
 		}
-		end := *md.Spec.EndTime
 		next := md.DeepCopy()
-		next.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(at.UTC().Truncate(time.Second)), Reason: v1alpha1.EndRecordEndTime, EndTime: &end}
+		next.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(at.UTC().Truncate(time.Second)), Reason: reason}
+		if md.Spec.EndTime != nil && !p.now.Before(md.Spec.EndTime.Time) {
+			end := *md.Spec.EndTime
+			next.Status.Ended.EndTime = &end
+		}
 		if err := p.updateMDStatus(next); err != nil {
 			return fmt.Errorf("record the deployment's end: %w", err)
+		}
+		if reason == v1alpha1.EndRecordServingWindow {
+			p.r.Recorder.Event(p.md, nil, eventEnded, v1alpha1.ReasonWindowEnded,
+				fmt.Sprintf("the serving window ended at %s and is final: the deployment shuts down, and a new ModelDeployment serves again",
+					deploymentspec.FormatRecordedEnd(at)))
 		}
 		return nil
 	}
@@ -88,6 +103,9 @@ func (p *pass) endTimeIgnored(md *v1alpha1.ModelDeployment) {
 	if md.Spec.EndTime != nil && !md.Spec.EndTime.After(p.now) {
 		return // an end time still past ends it anyway: nothing is ignored
 	}
+	if rec.Reason != v1alpha1.EndRecordEndTime && md.Spec.EndTime == nil {
+		return // a window's end ignores an end time only when one is set later: an unset one was never an end time
+	}
 	value := "none"
 	if md.Spec.EndTime != nil {
 		value = md.Spec.EndTime.UTC().Format(time.RFC3339)
@@ -112,6 +130,12 @@ func endTimeOf(md *v1alpha1.ModelDeployment) *time.Time {
 	}
 	if deploymentspec.Ended(md) {
 		t := md.Status.Ended.Time.Time
+		return &t
+	}
+	// A windowed deployment's default keep-until is the window's effective end, not only spec.endTime (HBEP-7, The
+	// one-off serving window, At the end).
+	if s := md.Status.ServingWindow; md.Spec.ServingWindow != nil && s != nil && s.End != nil {
+		t := s.End.Time
 		return &t
 	}
 	if md.Spec.EndTime == nil {

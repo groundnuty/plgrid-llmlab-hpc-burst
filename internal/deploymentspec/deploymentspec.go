@@ -38,6 +38,8 @@ func ShutsDown(md *v1alpha1.ModelDeployment, now time.Time) (bool, string) {
 		return true, ReasonDeleting
 	case Ended(md):
 		return true, ReasonEnded
+	case WindowPassed(md, now):
+		return true, ReasonEnded
 	case md.Spec.Instances == 0:
 		return true, ReasonHeld
 	case md.Spec.EndTime != nil && !now.Before(md.Spec.EndTime.Time):
@@ -87,3 +89,21 @@ func ReopenPending(md *v1alpha1.ModelDeployment) bool {
 
 // FormatRecordedEnd is a recorded end's time as the reopen annotation names it: UTC, whole seconds, RFC 3339.
 func FormatRecordedEnd(t time.Time) string { return t.UTC().Truncate(time.Second).Format(time.RFC3339) }
+
+// WindowPassed reports whether md's one-off serving window has reached its effective end as its status shows it, the
+// earliest of status.servingWindow.start + spec.servingWindow and status.servingWindow.latestEnd, before the controller
+// has recorded the end (HBEP-7, The one-off serving window). An earlier spec.endTime is ShutsDown's own case.
+func WindowPassed(md *v1alpha1.ModelDeployment, now time.Time) bool {
+	if md == nil || md.Spec.ServingWindow == nil || md.Status.ServingWindow == nil {
+		return false
+	}
+	s := md.Status.ServingWindow
+	if s.LatestEnd != nil && !now.Before(s.LatestEnd.Time) && s.Start != nil {
+		return true
+	}
+	if s.Start == nil {
+		return false
+	}
+	d, err := md.Spec.ServingWindow.AsDuration()
+	return err == nil && !now.Before(s.Start.Add(d))
+}
