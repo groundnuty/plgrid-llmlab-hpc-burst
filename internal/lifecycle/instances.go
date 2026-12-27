@@ -210,6 +210,12 @@ func (p *pass) failEnd(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason
 		p.keptEvent(in, alloc, d.mark)
 		return p.end(in, alloc, reason, msg, false)
 	}
+	// Not kept: a mark a cut-short pass wrote for this Instance goes, so it keeps its release requirement.
+	if alloc != nil {
+		if err := p.dropFromKeptMark(in, alloc); err != nil {
+			return err
+		}
+	}
 	if d.cause != "" && alloc != nil {
 		return p.endCaused(in, alloc, reason, msg, d.cause)
 	}
@@ -300,8 +306,9 @@ func (p *pass) anchorIfLast(alloc *v1alpha1.Allocation) error {
 // the record of what ran there, and is deleted once the Allocation is gone.
 func (p *pass) tombstone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
 	if alloc != nil && alloc.DeletionTimestamp.IsZero() && releaseRequired(in) && len(p.liveOn(alloc.Name)) == 0 {
-		// The same cause as the release that failed or was cut short: the failure's reason.
-		if err := p.deleteAllocation(alloc, endCause(in, in.Status.EndReason, "")); err != nil {
+		// The same cause as the release that failed or was cut short: the one already written, keep on failure's bound, or
+		// the failure's reason.
+		if err := p.deleteAllocation(alloc, p.failureReleaseCause(in, alloc)); err != nil {
 			return err
 		}
 	} else if err := p.anchorIfLast(alloc); err != nil {

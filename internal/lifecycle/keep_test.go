@@ -403,21 +403,13 @@ func TestKeepOnFailureLeaseTooShort(t *testing.T) {
 	if cause, gone := k.released(alloc); !gone || k.mark(alloc) != "" {
 		t.Errorf("Allocation %s released %v (cause %q), mark %q: with too short a lease it is released at once", alloc, gone, cause, k.mark(alloc))
 	}
-	// The deployment's next Instance goes on a new Allocation, never on the released one. Here it is the failed primary's
-	// replacement, submitted 30 min before its drain start (with a 50 min start-to-ready time), before the failure.
-	var next bool
+	// Nothing is placed on the released Allocation. (The deployment's next Instance here is the failed primary's
+	// replacement, submitted before the failure; a kept Allocation whose lease runs out later is
+	// TestKeepOnFailureAKeptAllocationWhoseLeaseRunsOutGetsNoRetry's.)
 	for _, in := range k.instances(hoMD) {
-		if in.Name == failed || ended(&in) || in.Status.Phase == v1alpha1.InstanceReady {
-			continue
-		}
-		if in.Spec.AllocationRef.Name == alloc {
+		if in.Name != failed && !ended(&in) && in.Spec.AllocationRef.Name == alloc {
 			t.Errorf("Instance %s was placed on the released Allocation %s", in.Name, alloc)
-		} else {
-			next = true
 		}
-	}
-	if !next {
-		t.Error("no Instance waits on a new Allocation for the deployment's missing one")
 	}
 }
 

@@ -162,7 +162,7 @@ func (p *pass) retentionView(a *v1alpha1.Allocation) fateView {
 	if pv != nil && pv.profile != nil {
 		v.maxIdle = pv.settings.maxIdle
 	}
-	if m, ok := keptMarkOf(a); ok {
+	if m, ok := p.activeKeptMark(a); ok {
 		if idle, _, ok := keepSettings(pv); ok {
 			since := m.Since
 			v.keptSince, v.keptIdle, v.keptProvider = &since, idle, pv.name

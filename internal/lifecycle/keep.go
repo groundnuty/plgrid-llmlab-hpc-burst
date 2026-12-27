@@ -98,6 +98,72 @@ func keptIdleCause(provider string, idle time.Duration) string {
 // keptEventAction is the KeptAfterFailure event's action.
 const keptEventAction = eventDegraded
 
+// keptMarkSuperseded reports whether an Instance on the Allocation that the mark does not list became ready at or after
+// the mark's first failure: a retry that succeeded, read from the persisted ReadyTime (the Instances stay while their
+// Allocation exists), so a clear that failed before the retry left ready still counts (HBEP-7, Keep on failure, The
+// mark: cleared when a retry becomes ready). A superseded mark holds nothing and counts no retry.
+func (p *pass) keptMarkSuperseded(a *v1alpha1.Allocation, m keptMark) bool {
+	for _, in := range p.insts {
+		if in.Spec.AllocationRef.Name == a.Name && !slices.Contains(m.UIDs, in.UID) && in.Status.ReadyTime != nil &&
+			!in.Status.ReadyTime.Time.Before(m.Since) {
+			return true
+		}
+	}
+	return false
+}
+
+// activeKeptMark is the Allocation's mark unless a ready retry superseded it.
+func (p *pass) activeKeptMark(a *v1alpha1.Allocation) (keptMark, bool) {
+	m, ok := keptMarkOf(a)
+	if !ok || p.keptMarkSuperseded(a, m) {
+		return keptMark{}, false
+	}
+	return m, true
+}
+
+// dropFromKeptMark removes the Instance from its kept-after-failure mark, the Allocation's (clearing the mark when no
+// UID is left) and its own: an Instance that ends otherwise than as a kept failure (a mark written, then a pass cut short
+// before the end, and the next pass ending it cleanly or releasing its Allocation) leaves no phantom failure to hold the
+// Allocation or count as a retry, and keeps its release requirement (HBEP-7, Keep on failure, The mark).
+func (p *pass) dropFromKeptMark(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
+	if in.Annotations[v1alpha1.AnnotationKeptAfterFailure] != "" {
+		if err := p.setMeta(in, func(n *v1alpha1.Instance) { delete(n.Annotations, v1alpha1.AnnotationKeptAfterFailure) }); err != nil {
+			return fmt.Errorf("clear the kept-after-failure mark of Instance %s: %w", in.Name, err)
+		}
+	}
+	m, ok := keptMarkOf(alloc)
+	if !ok || !slices.Contains(m.UIDs, in.UID) {
+		return nil
+	}
+	m.UIDs = slices.DeleteFunc(slices.Clone(m.UIDs), func(u types.UID) bool { return u == in.UID })
+	if len(m.UIDs) == 0 {
+		return p.clearKeptMark(alloc)
+	}
+	next := alloc.DeepCopy()
+	next.Annotations[v1alpha1.AnnotationKeptAfterFailure] = m.encode()
+	if err := p.r.Client.Update(p.ctx, next, owner); err != nil {
+		return fmt.Errorf("drop Instance %s from the kept-after-failure mark of Allocation %s: %w", in.Name, alloc.Name, err)
+	}
+	*alloc = *next
+	return nil
+}
+
+// failureReleaseCause is the cause a failed Instance's tombstone releases its Allocation with, when the end's own release
+// failed or was cut short: the cause already written, if any (deleteAllocation writes it before the delete), else
+// keepOnFailure's maxRetries bound when the mark shows the failed retries reached it, else the failure's.
+func (p *pass) failureReleaseCause(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) string {
+	if c := alloc.Annotations[v1alpha1.AnnotationReleaseCause]; c != "" {
+		return c
+	}
+	pv := p.pvOf(in.Labels)
+	if _, maxRetries, ok := keepSettings(pv); ok && keepableReason(in.Status.EndReason, true) {
+		if m, ok := p.activeKeptMark(alloc); ok && !slices.Contains(m.UIDs, in.UID) && int32(len(m.UIDs)) >= maxRetries {
+			return keptRetriesCause(pv.name, maxRetries)
+		}
+	}
+	return endCause(in, in.Status.EndReason, "")
+}
+
 // keepWindowExcluded is the hook for the one-off serving window (#838): a windowed deployment's primary that fails with too
 // little window left gets no replacement, so no retry is planned and its Allocation is not kept (the science agent's
 // ruling on #838). No deployment can carry a serving window until #838's code exists, so it excludes nothing yet; whichever
@@ -131,7 +197,7 @@ func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, rea
 			return keepDecision{} // a shared Allocation: kept only when the failed Instance was its last (HBEP-259)
 		}
 	}
-	m, marked := keptMarkOf(alloc)
+	m, marked := p.activeKeptMark(alloc)
 	if marked {
 		var before int
 		for _, u := range m.UIDs {
@@ -221,6 +287,20 @@ func (p *pass) clearKeptMarks() error {
 		}
 		if pv := p.pvOf(a.Labels); pv != nil && pv.prov != nil && pv.prov.Spec.KeepOnFailure == nil {
 			errs = append(errs, p.clearKeptMark(a))
+			continue
+		}
+		if m, ok := keptMarkOf(a); ok && p.keptMarkSuperseded(a, m) {
+			errs = append(errs, p.clearKeptMark(a))
+			continue
+		}
+		// A listed Instance that ended cleanly was never a kept failure (its pass was cut short between the mark and the
+		// end): it is dropped from the mark.
+		for _, in := range p.insts {
+			if m, ok := keptMarkOf(a); ok && slices.Contains(m.UIDs, in.UID) && ended(in) && cleanEnd(in.Status.EndReason) {
+				errs = append(errs, p.dropFromKeptMark(in, a))
+			}
+		}
+		if a.Annotations[v1alpha1.AnnotationKeptAfterFailure] == "" {
 			continue
 		}
 		for _, in := range p.liveOn(a.Name) {
