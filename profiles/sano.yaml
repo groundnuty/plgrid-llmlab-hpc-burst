@@ -123,6 +123,7 @@ spec:
   timeZone: UTC # facts.time.scheduler_time_zone.value, "UTC"; probe 4 found the same
   requeueDefault: true # facts.slurm.requeue.value.job_requeue, 1
   minJobAge: 5m # facts.slurm.min_job_age_s, 300
+  privateData: [none] # facts.slurm.private_data (scontrol show config, 27 Dec 2026): PrivateData = none, so other users' pending jobs are visible (HBEP-4, The pending queue)
   # facts.slurm.squeue_json.note: meta names data_parser/v0.0.40 (HBEP-4, The Slurm dialect), without the prefix.
   jsonDataParser: v0.0.40
   startEstimateTime: epoch-seconds # probe 4 of #735 (facts.slurm.time_format, 18 Nov 2026): SLURM_TIME_FORMAT=%s gives epoch seconds in sbatch --test-only's start (HBEP-4, Estimate)
@@ -317,6 +318,12 @@ spec:
           source: "sbatch --test-only --job-name=s5probe --partition=gpu --qos=gpu1 --gres=gpu:1 --mem=1G --cpus-per-task=1 --time=00:05:00 --wrap=true"
           date: "2026-10-30"
           note: "Exit 0, creates no job, prints an estimated start time and the partition. Also accepted: --partition=test with no --qos; --qos=cpu_s (lands in partition gpu); --gres=gpu:1,scratch:10. Refused: --qos=test with either partition ('Invalid qos specification' for the probing user; the test partition itself carries QoS=test)."
+        private_data:
+          value: "none"
+          method: measured
+          source: "scontrol show config, PrivateData (#834, the GPU cap's read, 27 Dec 2026)"
+          date: "2026-12-27"
+          note: "PrivateData = none: no kind of data is hidden from users, so a user's squeue lists other users' pending jobs and the fair-share cap's pending-queue read can see who waits (HBEP-4, The Slurm dialect, The pending queue)."
         backfill_window:
           value: "bf_window 7 days (10080 min), bf_resolution 300 s"
           method: measured

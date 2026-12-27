@@ -56,6 +56,8 @@ type statusLoop struct {
 	keeper       keeperView
 	keeperRead   func()
 	keeperPassed func()
+	// cont is the pending-queue read's memory (contention.go), under mu.
+	cont contentionState
 }
 
 // statusRefresh is how stale lastSuccessfulStatusRead may get before a pass
@@ -100,6 +102,7 @@ func (l *statusLoop) sync(ctx context.Context) error {
 	} else if p, _ := l.s.h.current(); p != nil {
 		health = p.Health()
 	}
+	cont := l.readContention(ctx, v, p, cfgErr)
 	// Keeper mode: ONE snapshot of the keeper for this pass, recorded as what
 	// it read, for its wake-up (the delta review of PR 360).
 	l.mu.Lock()
@@ -149,7 +152,7 @@ func (l *statusLoop) sync(ctx context.Context) error {
 		if err = l.s.reader.Get(ctx, client.ObjectKey{Name: l.s.o.Provider}, &prov); err != nil {
 			return fmt.Errorf("get Provider %s: %w", l.s.o.Provider, err)
 		}
-		if !l.compute(&prov, health, cfgErr, pollErr, readsFailed, inUse) {
+		if !l.compute(&prov, health, cfgErr, pollErr, readsFailed, inUse, cont) {
 			break
 		}
 		err = l.s.kube.Status().Update(ctx, &prov)
@@ -173,7 +176,7 @@ func (l *statusLoop) sync(ctx context.Context) error {
 // (readsFailed: an accounting read counts, Astra B7), as pkg/provider/fake's
 // Controller judges a pass. inUse, when set, is a host-dialed Provider's
 // refused login host: Ready is False with LoginHostInUse whatever the reads.
-func (l *statusLoop) compute(prov *v1alpha1.Provider, h slurm.Health, cfgErr, pollErr error, readsFailed bool, inUse string) bool {
+func (l *statusLoop) compute(prov *v1alpha1.Provider, h slurm.Health, cfgErr, pollErr error, readsFailed bool, inUse string, cont contentionPass) bool {
 	now := l.s.o.Clock.Now()
 	stamp := *mt(now)
 	st := &prov.Status
@@ -223,6 +226,7 @@ func (l *statusLoop) compute(prov *v1alpha1.Provider, h slurm.Health, cfgErr, po
 		set(v1alpha1.ConditionProviderReady, metav1.ConditionFalse, v1alpha1.ReasonRelayKeeperUnavailable, keeper.unavailable)
 	}
 	l.conditions(st, set, h, cfgErr)
+	applyContention(st, cont, set)
 
 	changed := !apiequality.Semantic.DeepEqual(*old, *st)
 	if !failed {

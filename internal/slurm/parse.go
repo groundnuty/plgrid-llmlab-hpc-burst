@@ -232,9 +232,12 @@ type replyMeta struct {
 type queueRecord struct {
 	// RawID is job_id as read; JobID is set from it once parseQueue has
 	// checked that it is there and positive.
-	RawID       *int64    `json:"job_id"`
-	JobID       int64     `json:"-"`
-	Name        string    `json:"name"`
+	RawID *int64 `json:"job_id"`
+	JobID int64  `json:"-"`
+	Name  string `json:"name"`
+	// UserName is the job's login. Only the pending-queue read uses it, compared with the Provider's own in memory
+	// (provider.WaitingOf); it is never kept.
+	UserName    string    `json:"user_name"`
 	JobState    stateList `json:"job_state"`
 	StateReason string    `json:"state_reason"`
 	Hold        bool      `json:"hold"`

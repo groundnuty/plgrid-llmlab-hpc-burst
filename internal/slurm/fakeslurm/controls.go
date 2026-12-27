@@ -6,6 +6,7 @@ package fakeslurm
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -216,6 +217,29 @@ func (p *Platform) RenameListed(id int, name string) error {
 // dropped and the restart count is 0.
 func (p *Platform) ForgetRequeue(id int) error {
 	return p.withJob(id, func(j *job, _ time.Time) error { j.forgetRequeues(); return nil })
+}
+
+// SetPendingReason sets the reason squeue shows for a pending job, such as Priority or Resources (a job pends with
+// "None" until a test says why it waits). It is an error for a job that is not pending.
+func (p *Platform) SetPendingReason(id int, reason string) error {
+	return p.withJob(id, func(j *job, _ time.Time) error {
+		e := j.cur()
+		if e.state != Pending {
+			return fmt.Errorf("fakeslurm: job %d is %s, not pending", id, e.state)
+		}
+		e.reason = reason
+		return nil
+	})
+}
+
+// privateJobs reports whether PrivateData lists "jobs": a user then sees only their own jobs.
+func (p *Platform) privateJobs() bool {
+	for _, v := range p.cfg.PrivateData {
+		if strings.EqualFold(v, "jobs") {
+			return true
+		}
+	}
+	return false
 }
 
 // SetEstimate sets the start estimate squeue shows for a pending job; nil

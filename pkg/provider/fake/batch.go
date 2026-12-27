@@ -173,6 +173,8 @@ type Batch struct {
 	late []lateJob
 	// est are Estimate's controls (estimate.go).
 	est estimateControls
+	// pending is the partition's pending queue of other logins, for the pending-queue read (pending.go).
+	pending pendingQueue
 }
 
 // NewBatch returns a fake Slurm that reads clock.

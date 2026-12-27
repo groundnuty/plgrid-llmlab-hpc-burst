@@ -369,6 +369,12 @@ const (
 	// writes the rest of the status. The name is a contracts decision, which
 	// `@hpc-burst-science-agent` confirmed (31 Oct 2026).
 	ConditionDialHomeUnreachable = "DialHomeUnreachable"
+
+	// ConditionContentionUnknown: the Provider has fairShare, and its controller can't tell whether another user waits
+	// (HBEP-4, Provider status; HBEP-7, Fair yielding, Unknown): the platform's privateData is absent (not measured) or
+	// lists jobs (other users' jobs are hidden, and a hidden queue reads like an empty one), or the last pending-queue
+	// read failed. True names the cause. Unknown contention never applies the cap.
+	ConditionContentionUnknown = "ContentionUnknown"
 )
 
 // ReasonAgentRegistered: ConditionDialHomeUnreachable is False, because an
@@ -527,6 +533,21 @@ const (
 const (
 	ReasonNeedsOperator xpv2.ConditionReason = "NeedsOperator"
 	ReasonResolved      xpv2.ConditionReason = "Resolved"
+)
+
+// Reasons of a Provider's ContentionUnknown condition (ConditionContentionUnknown; HBEP-4, Provider status; HBEP-7, Fair
+// yielding, Unknown). True names why the Provider's controller can't tell whether another user waits. The condition is
+// present only while that is so: a good read, or a Provider without fairShare, removes it.
+const (
+	// ReasonPrivateDataUnknown: the platform's privateData is absent, so not measured: other users' jobs may be hidden,
+	// and no read is made.
+	ReasonPrivateDataUnknown = "PrivateDataUnknown"
+	// ReasonJobsHidden: the platform's privateData lists jobs, so other users' jobs are hidden from us and a read would
+	// see an empty queue: no read is made.
+	ReasonJobsHidden = "JobsHidden"
+	// ReasonReadFailed: the last pending-queue read failed. The status's contention stays as last read, and the next
+	// read is tried at the next poll.
+	ReasonReadFailed = "ReadFailed"
 )
 
 // Reasons of a Provider's Ready condition (ConditionProviderReady).
