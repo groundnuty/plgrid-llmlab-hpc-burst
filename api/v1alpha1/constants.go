@@ -246,6 +246,11 @@ const AnnotationLiftCrashLoopHold = Group + "/lift-crash-loop-hold"
 // Allocation is never warm capacity. The lifecycle controller writes it before it drains or releases anything.
 const AnnotationFairShareStep = Group + "/fair-share-step"
 
+// AnnotationReopen, on a ModelDeployment, is the operator's named reopen of a recorded end: its value is the record's
+// time exactly (status.ended.time, RFC 3339). A value naming no recorded end, or the end the last reopen cleared, does
+// nothing; a recorded end with reason ServingWindow is final (beta; HBEP-7, The recorded end).
+const AnnotationReopen = Group + "/reopen"
+
 // AnnotationKeptAfterFailure marks an Allocation kept after a failure on a Provider with keepOnFailure: the failure's
 // reason, the time of its first kept failure, and the UID of each failed Instance on it, the failed retries being the
 // UIDs after the first. It is written before the failed Instance's end, and cleared when a retry becomes ready. The

@@ -30,6 +30,7 @@ const (
 // usage is what hpcburst prints for a mistake in these commands.
 const usage = `usage: hpcburst scale <md> --instances N [flags]
        hpcburst end <md> [--delete] [flags]
+       hpcburst end <md> --now [flags]
        hpcburst release <allocation>... | -l <selector> [flags]
        hpcburst confirm <operation> --plan <id> [flags]
        hpcburst approvals [-A] [flags]

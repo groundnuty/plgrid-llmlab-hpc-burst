@@ -1752,3 +1752,30 @@ func TestProviderPrefix(t *testing.T) {
 		}
 	}
 }
+
+// The operator's case of 27 Dec 2026 (HBEP-7, The recorded end; HBEP-11, Can anything still submit): a deployment
+// whose end is recorded, with its endTime edited to two minutes ahead, stays shut down (ended), so the base stays SAFE;
+// the shared test of the lifecycle controller reads status.ended. A reopen annotation naming the record makes it
+// windowed at once, as the controller's next pass will, and flips the base. It fails a classification from the spec
+// alone, and one that misses a pending reopen.
+func TestCanSubmitARecordedEndStaysShutDown(t *testing.T) {
+	soon := csNow.Add(2 * time.Minute)
+	recorded := csNow.Add(-time.Hour)
+	ended := func() *v1alpha1.ModelDeployment {
+		md := csDeployment(csNs1, "md-recorded", 1, &soon)
+		md.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(recorded), Reason: v1alpha1.EndRecordEndTime}
+		return md
+	}
+	w, _ := csBase(t, jobEnded)
+	w.add(ended())
+	r := w.run()
+	r.wantExit(t, 0, verdictSafe)
+	for _, d := range r.rep.Deployments {
+		if d.Name == "md-recorded" && (d.Class != classShutDown || d.Reason != "ended") {
+			t.Errorf("md-recorded: class %q, reason %q; want shut down, ended", d.Class, d.Reason)
+		}
+	}
+	reopened := ended()
+	reopened.Annotations = map[string]string{v1alpha1.AnnotationReopen: recorded.UTC().Format(time.RFC3339)}
+	flip(t, jobEnded, func(w *csWorld, _ string) { w.add(reopened) }, csNs1+"/md-recorded can submit until "+soon.UTC().Format(time.RFC3339))
+}

@@ -179,14 +179,6 @@ func (b *planBuilder) scale(n int32) string {
 	return ""
 }
 
-func endTimeOf(md *v1alpha1.ModelDeployment) *time.Time {
-	if md.Spec.EndTime == nil {
-		return nil
-	}
-	t := md.Spec.EndTime.Time
-	return &t
-}
-
 // scaleEffectOf maps the controller's own effect to the plan's: a pending Allocation is cancelled; an
 // Instance still starting on a started Allocation ends; a ready one drains, and it is the last ready one
 // when no Instance of the deployment would stay ready.

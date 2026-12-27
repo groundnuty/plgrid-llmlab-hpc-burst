@@ -177,6 +177,19 @@ const (
 	// ReasonHeldByKeptWarm: Progressing is false while the deployment's delete waits on the held-by-kept-warm finalizer for marked,
 	// started Allocations; the controller is waiting on a release, which an approved Release can make (HBEP-10, The report, Kept warm).
 	ReasonHeldByKeptWarm = "HeldByKeptWarm"
+	// ReasonEnded: Progressing is false once the deployment's end is recorded with reason EndTime (beta; HBEP-7, The
+	// recorded end): it stays shut down whatever spec.endTime says, until a named reopen.
+	ReasonEnded = "Ended"
+	// ReasonWindowEnded: Progressing is false once the deployment's end is recorded with reason ServingWindow, which
+	// is final (HBEP-7, The one-off serving window; The recorded end).
+	ReasonWindowEnded = "WindowEnded"
+	// ReasonEndTimeIgnored: the reason of the degraded event raised on a ModelDeployment whose end is recorded, once for
+	// each later spec.endTime that would have reopened it, naming the recorded end and the reopen (HBEP-7, The recorded
+	// end).
+	ReasonEndTimeIgnored = "EndTimeIgnored"
+	// ReasonReopenRefused: the reason of the degraded event raised when a reopen names a recorded end with reason
+	// ServingWindow, which is final (HBEP-7, The recorded end).
+	ReasonReopenRefused = "ReopenRefused"
 )
 
 // Instance condition types (metav1.Condition), written by the lifecycle
@@ -407,6 +420,10 @@ const ReasonFairShareStale = "FairShareStale"
 // releaseForFairShare nor ReleaseWhenIdle (HBEP-7, Fair yielding, The cap's release). It names the GPUs it holds and how
 // many the cap is over by; an approved Release Operation may still release them.
 const ReasonFairShareUnfreeable = "FairShareUnfreeable"
+
+// EventReasonReopened is the ready event the lifecycle controller raises on a ModelDeployment when a named reopen clears
+// its recorded end (beta; HBEP-7, The recorded end).
+const EventReasonReopened = "Reopened"
 
 // EventReasonKeptAfterFailure is the event the lifecycle controller raises on a ModelDeployment when it keeps a failed
 // Instance's Allocation for a retry (beta; HBEP-7, Keep on failure, The surface): it names the Allocation, the

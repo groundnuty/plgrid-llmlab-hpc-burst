@@ -25,6 +25,12 @@ func TestNamesForTheLifecycleControllerAndTheFront(t *testing.T) {
 		ReasonPlanStale:                 "PlanStale",
 		ReasonRankedOut:                 "RankedOut",
 		ReasonReferenceSuspect:          "ReferenceSuspect",
+		// HBEP-7, The recorded end: Progressing's two reasons, the two degraded events and the ready event.
+		ReasonEnded:          "Ended",
+		ReasonWindowEnded:    "WindowEnded",
+		ReasonEndTimeIgnored: "EndTimeIgnored",
+		ReasonReopenRefused:  "ReopenRefused",
+		EventReasonReopened:  "Reopened",
 		// HBEP-7, The throughput gate: the gate's four verdicts, written on Instances and start-up outcomes.
 		GatePassed:     "Passed",
 		GateMissed:     "Missed",
