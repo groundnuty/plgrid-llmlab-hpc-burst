@@ -246,6 +246,13 @@ const AnnotationLiftCrashLoopHold = Group + "/lift-crash-loop-hold"
 // Allocation is never warm capacity. The lifecycle controller writes it before it drains or releases anything.
 const AnnotationFairShareStep = Group + "/fair-share-step"
 
+// AnnotationKeptAfterFailure marks an Allocation kept after a failure on a Provider with keepOnFailure: the failure's
+// reason, the time of its first kept failure, and the UID of each failed Instance on it, the failed retries being the
+// UIDs after the first. It is written before the failed Instance's end, and cleared when a retry becomes ready. The
+// failed Instance carries it too, naming the Allocation, so it has no release requirement after the mark is cleared
+// (beta; HBEP-7, Keep on failure, The mark).
+const AnnotationKeptAfterFailure = Group + "/kept-after-failure"
+
 // AnnotationCrashLoopHoldLifted, on a crash-loop hold record, marks it lifted, with the cause and the time: a ControllerRevision's data
 // never changes (HBEP-11), so the lift is metadata. The lifecycle controller writes it (HBEP-7, The crash-loop hold).
 const AnnotationCrashLoopHoldLifted = Group + "/crash-loop-hold-lifted"

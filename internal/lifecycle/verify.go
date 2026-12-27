@@ -352,8 +352,9 @@ func (p *pass) failedVerification(in *v1alpha1.Instance, alloc *v1alpha1.Allocat
 			// (HBEP-7, Instance start).
 			return p.restart(in, alloc, signalRehash, v1alpha1.PartInstance, st)
 		}
-		return p.failNoted(in, alloc, v1alpha1.ReasonVerificationFailed, "the rehash failed again after restaging: "+data.Message,
-			"the rehash failed again after restaging: "+verificationNote(data.Cause))
+		// A failed rehash is a staging or node fault that stops no class: keep on failure may keep its Allocation.
+		return p.failEnd(in, alloc, v1alpha1.ReasonVerificationFailed, "the rehash failed again after restaging: "+data.Message,
+			"the rehash failed again after restaging: "+verificationNote(data.Cause), true)
 	case causeError:
 		// One failed engine read (a slow first request, a metrics read) is
 		// not a verdict on the engine: verify again after a worker restart,
@@ -434,7 +435,8 @@ func (p *pass) becomeReady(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) er
 	if first {
 		p.r.Recorder.Event(in, nil, eventReady, v1alpha1.EventReasonReady, "verified, qualified and warmed up; the front routes to it")
 	}
-	return nil
+	// A retry on an Allocation kept after a failure is ready: the mark is cleared (HBEP-7, Keep on failure, The mark).
+	return p.clearKeptMark(alloc)
 }
 
 // firstOnAllocation reports whether the Instance is the first created on its

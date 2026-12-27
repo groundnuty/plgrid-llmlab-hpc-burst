@@ -1,0 +1,208 @@
+package lifecycle
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"time"
+
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+)
+
+// Keep on failure (beta; HBEP-7, Keep on failure; open question 19; #844). On a Provider with keepOnFailure, an Instance
+// that fails while its Allocation's job still runs, for a reason that is not the spec's fault, leaves the Allocation kept
+// as warm capacity for a retry on it, when warm placement could place the deployment's next Instance there. The retry
+// needs no new path: warm placement takes it. The mark, written before the failed Instance's end and keyed by UID, bounds
+// the retries; retention bounds the idle time; the hard end bounds the rest.
+
+// keptMark is the kept-after-failure mark's value on an Allocation: the failure's reason, the time of its first kept
+// failure, and the UID of each failed Instance on it, the failed retries being the UIDs after the first.
+type keptMark struct {
+	Reason string      `json:"reason"`
+	Since  time.Time   `json:"since"`
+	UIDs   []types.UID `json:"uids"`
+}
+
+// keptMarkOf reads the Allocation's mark; ok is false when it has none, or one that does not parse (which then holds
+// nothing: the Allocation follows the rules it would without one).
+func keptMarkOf(a *v1alpha1.Allocation) (keptMark, bool) {
+	if a == nil {
+		return keptMark{}, false
+	}
+	raw := a.Annotations[v1alpha1.AnnotationKeptAfterFailure]
+	if raw == "" {
+		return keptMark{}, false
+	}
+	var m keptMark
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || m.Since.IsZero() || len(m.UIDs) == 0 {
+		return keptMark{}, false
+	}
+	return m, true
+}
+
+func (m keptMark) encode() string {
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// keepSettings is a Provider's keepOnFailure with its defaults applied; ok is false when it has none, or one whose idle
+// limit can't be read (no keep).
+func keepSettings(pv *providerView) (idle time.Duration, maxRetries int32, ok bool) {
+	if pv == nil || pv.prov == nil || pv.prov.Spec.KeepOnFailure == nil {
+		return 0, 0, false
+	}
+	k := pv.prov.Spec.KeepOnFailure
+	idle, maxRetries = v1alpha1.DefaultKeepIdleLimit, v1alpha1.DefaultKeepMaxRetries
+	if k.IdleLimit != nil {
+		d, err := k.IdleLimit.AsDuration()
+		if err != nil || d <= 0 {
+			return 0, 0, false
+		}
+		idle = d
+	}
+	if k.MaxRetries != nil {
+		if *k.MaxRetries < 1 {
+			return 0, 0, false
+		}
+		maxRetries = *k.MaxRetries
+	}
+	return idle, maxRetries, true
+}
+
+// keepableReason reports whether a failure's reason is one keep on failure keeps (HBEP-7, Keep on failure, What is
+// kept): a start that fails qualification, times out (its tunnel up or down) or spends its ladder, and a failed rehash of
+// the checkpoint (rehash), a staging or node fault that stops no class. Never a VerificationFailed that stops its class, a
+// RegistrationTimeout, a Requeued, or an Allocation failure: those never reach here as keepable.
+func keepableReason(reason string, rehash bool) bool {
+	switch reason {
+	case v1alpha1.ReasonQualificationFailed, v1alpha1.ReasonStartTimeout, v1alpha1.ReasonTunnelNotConnected, v1alpha1.ReasonRestartLoop:
+		return true
+	case v1alpha1.ReasonVerificationFailed:
+		return rehash
+	}
+	return false
+}
+
+// The release causes at keep on failure's bounds (HBEP-7, Keep on failure, The bounds).
+func keptRetriesCause(provider string, maxRetries int32) string {
+	return fmt.Sprintf("keepOnFailure's maxRetries (%d) on %s", maxRetries, provider)
+}
+
+func keptIdleCause(provider string, idle time.Duration) string {
+	return fmt.Sprintf("keepOnFailure's idleLimit (%s) on %s", idle, provider)
+}
+
+// keptEventAction is the KeptAfterFailure event's action.
+const keptEventAction = eventDegraded
+
+// keepDecision is the failure end's decision on the Allocation: keep it (with the mark to write), or release it, with
+// the cause when a bound released it ("" for today's cause).
+type keepDecision struct {
+	keep  bool
+	mark  keptMark
+	cause string
+}
+
+// decideKeep decides whether the failed Instance's Allocation is kept (HBEP-7, Keep on failure). It is kept when its
+// Provider has keepOnFailure, the reason is keepable, the job still runs, the Instance is the Allocation's last live one,
+// the retries are within maxRetries, and the retry could be placed on it: its lease left above warm placement's need
+// (warmLeaseNeed) and, for a failed replacement, its drain start later than its primary's by the lead (drainsAfter,
+// judged against the primary, never the failed Instance); a no-overlap successor whose predecessor has drained needs no
+// lead.
+func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason string, rehash bool) keepDecision {
+	pv := p.pvOf(in.Labels)
+	_, maxRetries, ok := keepSettings(pv)
+	if !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
+		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) {
+		return keepDecision{}
+	}
+	for _, o := range p.liveOn(alloc.Name) {
+		if o.UID != in.UID {
+			return keepDecision{} // a shared Allocation: kept only when the failed Instance was its last (HBEP-259)
+		}
+	}
+	m, marked := keptMarkOf(alloc)
+	if marked {
+		var before int
+		for _, u := range m.UIDs {
+			if u != in.UID {
+				before++
+			}
+		}
+		// before is the first failure and the earlier failed retries; this failure is a retry's. Once maxRetries retries
+		// have failed, the Allocation is released at once.
+		if int32(before) >= maxRetries {
+			return keepDecision{cause: keptRetriesCause(pv.name, maxRetries)}
+		}
+	} else {
+		m = keptMark{Reason: reason, Since: p.now.UTC().Truncate(time.Second)}
+	}
+	if !slices.Contains(m.UIDs, in.UID) {
+		m.UIDs = append(m.UIDs, in.UID)
+	}
+	he := alloc.Status.AtProvider.HardEnd
+	if pv == nil || pv.profile == nil || !pv.hasClass || he == nil || leaseTooShort(he.Time, p.now, warmLeaseNeed(pv, p.md)) {
+		return keepDecision{}
+	}
+	if pred := in.Annotations[v1alpha1.AnnotationPredecessor]; pred != "" {
+		if primary := p.instanceNamed(pred); primary != nil && !ended(primary) && !p.drainsAfter(pv, alloc, primary) {
+			return keepDecision{}
+		}
+	}
+	return keepDecision{keep: true, mark: m}
+}
+
+// markKept writes the mark on the Allocation, then on the failed Instance, before its end: written first and keyed by UID,
+// a crash between the writes counts no failure twice and misses none (HBEP-7, Keep on failure, The mark).
+func (p *pass) markKept(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, m keptMark) error {
+	if v := m.encode(); alloc.Annotations[v1alpha1.AnnotationKeptAfterFailure] != v {
+		next := alloc.DeepCopy()
+		if next.Annotations == nil {
+			next.Annotations = map[string]string{}
+		}
+		next.Annotations[v1alpha1.AnnotationKeptAfterFailure] = v
+		if err := p.r.Client.Update(p.ctx, next, owner); err != nil {
+			return fmt.Errorf("mark Allocation %s kept after the failure of %s: %w", alloc.Name, in.Name, err)
+		}
+		*alloc = *next
+	}
+	if in.Annotations[v1alpha1.AnnotationKeptAfterFailure] != alloc.Name {
+		if err := p.setMeta(in, func(n *v1alpha1.Instance) {
+			if n.Annotations == nil {
+				n.Annotations = map[string]string{}
+			}
+			n.Annotations[v1alpha1.AnnotationKeptAfterFailure] = alloc.Name
+		}); err != nil {
+			return fmt.Errorf("mark Instance %s as kept after its failure on %s: %w", in.Name, alloc.Name, err)
+		}
+	}
+	return nil
+}
+
+// clearKeptMark clears the Allocation's mark when an Instance on it becomes ready: it is an ordinary Allocation again.
+// The failed Instances keep theirs, so their tombstones never release it (HBEP-7, Keep on failure, The mark).
+func (p *pass) clearKeptMark(alloc *v1alpha1.Allocation) error {
+	if alloc == nil || alloc.Annotations[v1alpha1.AnnotationKeptAfterFailure] == "" {
+		return nil
+	}
+	next := alloc.DeepCopy()
+	delete(next.Annotations, v1alpha1.AnnotationKeptAfterFailure)
+	if err := p.r.Client.Update(p.ctx, next, owner); err != nil {
+		return fmt.Errorf("clear the kept-after-failure mark of Allocation %s: %w", alloc.Name, err)
+	}
+	*alloc = *next
+	return nil
+}
+
+// keptEvent raises the KeptAfterFailure event on the deployment.
+func (p *pass) keptEvent(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, m keptMark) {
+	if p.md == nil {
+		return
+	}
+	idle, maxRetries, _ := keepSettings(p.pvOf(in.Labels))
+	p.r.Recorder.Event(p.md, in, keptEventAction, v1alpha1.EventReasonKeptAfterFailure, fmt.Sprintf(
+		"Allocation %s is kept after Instance %s failed with %s, for a retry on it: %d of %d retries failed so far; released %s after its first kept failure (%s) with nothing placed, or at its hard end",
+		alloc.Name, in.Name, m.Reason, len(m.UIDs)-1, maxRetries, idle, m.Since.Format(time.RFC3339)))
+}
