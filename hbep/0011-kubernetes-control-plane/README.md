@@ -314,7 +314,7 @@ The study operator's own runbook of December 2026 shows the need: an `idle` targ
 - **shut down**, with its reason: held (`spec.instances` 0), ended (past its `endTime`, or, in beta, with its end recorded in `status.ended` whatever `endTime` says; HBEP-7, The recorded end; amended 2026-12-27), being deleted, or managed (HBEP-5; it submits no job);
 - **windowed**: not shut down, with an `endTime` ahead; it can submit until then, and the command prints the time;
 - **able to submit**: not shut down, with no `endTime`. A spec the controller refuses for now counts here, since fixing it lets it submit.
-A stopped controller submits nothing while stopped, and submits again once restarted, so the classification reads the specs, not the controller's state.
+A stopped controller submits nothing while stopped, and submits again once restarted, so the classification reads the specs, not the controller's state, except, in beta, the recorded end (`status.ended`), which outlasts a restart, and a reopen annotation naming it, which a restarted controller acts on (HBEP-7, The recorded end; amended 2026-12-27).
 
 **Live objects.**
 - **An Instance** is live until its phase is `ended`.
