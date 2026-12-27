@@ -148,6 +148,9 @@ func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, rea
 	if pv == nil || pv.profile == nil || !pv.hasClass || he == nil || leaseTooShort(he.Time, p.now, warmLeaseNeed(pv, p.md)) {
 		return keepDecision{}
 	}
+	// A failed replacement is judged against the primary it was to replace (drainsAfter), never against itself; one whose
+	// predecessor is gone or drained (a no-overlap successor) needs no lead. A failed retry is judged as its first failure
+	// was: drainsAfter follows the mark to the Instance that one was to replace.
 	if pred := in.Annotations[v1alpha1.AnnotationPredecessor]; pred != "" {
 		if primary := p.instanceNamed(pred); primary != nil && !ended(primary) && !p.drainsAfter(pv, alloc, primary) {
 			return keepDecision{}

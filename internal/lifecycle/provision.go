@@ -278,6 +278,17 @@ func (p *pass) drainsAfter(pv *providerView, warm *v1alpha1.Allocation, pred *v1
 	if pred == nil {
 		return true
 	}
+	// The retry of an Instance that failed on this very Allocation, kept after its failure: it is judged against the
+	// Instance the failed one was to replace, never against the failed one, whose lease is the kept Allocation's; with
+	// that one gone or drained (a no-overlap successor's retry) nothing is left to drain with it, so no lead applies
+	// (HBEP-7, Keep on failure, Only where the retry can go).
+	if warm != nil && pred.Annotations[v1alpha1.AnnotationKeptAfterFailure] == warm.Name {
+		orig := p.instanceNamed(pred.Annotations[v1alpha1.AnnotationPredecessor])
+		if orig == nil || ended(orig) {
+			return true
+		}
+		pred = orig
+	}
 	ps, ok := p.drainStart(pred, p.pvOf(pred.Labels))
 	if !ok {
 		return true
