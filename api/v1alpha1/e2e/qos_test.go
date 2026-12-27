@@ -256,14 +256,4 @@ func TestProviderFairShare(t *testing.T) {
 	bad := newProvider(uniq("prov"))
 	bad.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 8, OthersWaitAfter: "an hour"}
 	requireRefused(t, c.Create(bg(), bad), "othersWaitAfter")
-	// A zero duration matches the duration pattern; only the positive rule refuses it: a zero wait would cap whenever
-	// anyone pends, and a zero window would never let a primary drain early.
-	zeroWait := newProvider(uniq("prov"))
-	zeroWait.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 8, OthersWaitAfter: "0s"}
-	requireRefused(t, c.Create(bg(), zeroWait), "othersWaitAfter must be a positive duration")
-	zeroWindow := newProvider(uniq("prov"))
-	zeroWindow.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 8, OthersWaitAfter: "60m", EarlyHandoverWithin: ptrDuration("0s")}
-	requireRefused(t, c.Create(bg(), zeroWindow), "earlyHandoverWithin must be a positive duration")
 }
-
-func ptrDuration(d v1alpha1.Duration) *v1alpha1.Duration { return &d }

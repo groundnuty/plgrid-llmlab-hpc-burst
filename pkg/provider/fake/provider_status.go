@@ -72,13 +72,13 @@ func (c *Controller) setContention(ctx context.Context, prov *v1alpha1.Provider,
 			Reason: reason, Message: msg, ObservedGeneration: prov.Generation, LastTransitionTime: *mt(p.now)})
 	}
 	if prov.Spec.FairShare == nil {
-		c.contLast, c.contErr = time.Time{}, nil
+		c.contLast, c.contErr, c.contOK = time.Time{}, nil, false
 		apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
 		st.Contention = nil
 		return
 	}
 	if reason, msg := provider.ContentionUnknowable(v1alpha1.PlatformProfileSpec{PrivateData: c.PrivateData}); reason != "" {
-		c.contLast, c.contErr = time.Time{}, nil
+		c.contLast, c.contErr, c.contOK = time.Time{}, nil, false
 		set(reason, msg)
 		st.Contention = nil
 		return
@@ -92,14 +92,18 @@ func (c *Controller) setContention(ctx context.Context, prov *v1alpha1.Provider,
 		w, err := c.Batch.ReadWaiting(ctx)
 		c.contErr = err
 		if err == nil {
-			st.Contention, _ = provider.NextContention(st.Contention, w, p.now)
+			c.contOK, c.contWaiting, c.contAt = true, w, p.now
 		}
 	}
 	if c.contErr != nil {
 		set(v1alpha1.ReasonReadFailed, "the last pending-queue read failed: "+c.contErr.Error()+"; contention is unknown and the fair-share cap is not applied")
 		return
 	}
+	if !c.contOK {
+		return
+	}
 	apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
+	st.Contention, _ = provider.NextContention(st.Contention, c.contWaiting, c.contAt)
 }
 
 // setReadiness is HBEP-4's Operational readiness 1, the rule of docs/

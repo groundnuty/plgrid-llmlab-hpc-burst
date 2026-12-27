@@ -305,9 +305,13 @@ type Controller struct {
 	// ContentionInterval is how often the pending queue is read; zero means 30 s, the real controller's default poll.
 	ContentionInterval time.Duration
 
-	// cont is the pending-queue read's memory: when it was last tried, and its error.
-	contLast time.Time
-	contErr  error
+	// cont is the pending-queue read's memory: when it was last tried, its error, and the last good read (applied at
+	// every pass until the next one, as the real controller does).
+	contLast    time.Time
+	contErr     error
+	contOK      bool
+	contWaiting provider.Waiting
+	contAt      time.Time
 }
 
 const (

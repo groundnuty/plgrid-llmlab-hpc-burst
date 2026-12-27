@@ -97,13 +97,16 @@ func (sh *shell) squeue(args []string) int {
 		return sh.fail(1, "squeue: error: %v", err)
 	}
 	var f squeueFilter
-	if v, ok := p.get("states"); ok && !strings.EqualFold(v, "all") { // "all" lists every state, as squeue's does
+	// Slurm 23.11's --json branch skips the client-side filter (_filter_job), --states and --partition with it, as it
+	// skips the state filter (HBEP-4, The Slurm dialect; Athena's NotListed mode models 23.11): the reader filters on its side.
+	clientFilters := !(p.has("json") && sh.p.cfg.NotListed == NotListedAthena)
+	if v, ok := p.get("states"); ok && clientFilters && !strings.EqualFold(v, "all") { // "all" lists every state, as squeue's does
 		f.states = map[string]bool{}
 		for _, st := range splitList(v) {
 			f.states[strings.ToUpper(st)] = true
 		}
 	}
-	if v, ok := p.get("partition"); ok {
+	if v, ok := p.get("partition"); ok && clientFilters {
 		f.partition = v
 	}
 	rows, ok := sh.p.squeueRows(sh.s.user, p.has("me"), ids, sh.now, f)

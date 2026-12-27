@@ -116,6 +116,21 @@ func (r *ProfileReader) Read(ctx context.Context, name string) (Validated, error
 			bad("provider.spec.qos", "%v", err)
 		}
 	}
+	if fs := prov.Spec.FairShare; fs != nil {
+		// The API refuses these (a CEL rule each); a Provider written past it is refused here, so no pending-queue read is
+		// made for a cap that can't be read (HBEP-4, Provider settings).
+		if d, err := fs.OthersWaitAfter.AsDuration(); err != nil || d <= 0 {
+			bad("provider.spec.fairShare.othersWaitAfter", "must be a positive duration that fits Go's time.Duration; it is %q", fs.OthersWaitAfter)
+		}
+		if fs.EarlyHandoverWithin != nil {
+			if d, err := fs.EarlyHandoverWithin.AsDuration(); err != nil || d <= 0 {
+				bad("provider.spec.fairShare.earlyHandoverWithin", "must be a positive duration that fits Go's time.Duration; it is %q", *fs.EarlyHandoverWithin)
+			}
+		}
+		if fs.MaxGPUsWhileOthersWait < 1 {
+			bad("provider.spec.fairShare.maxGPUsWhileOthersWait", "must be at least 1; it is %d", fs.MaxGPUsWhileOthersWait)
+		}
+	}
 
 	if profileFound {
 		v.Profile = provider.Profile{Name: pp.Name, Spec: pp.Spec}

@@ -175,8 +175,8 @@ platformprofiles:$.spec.transport.loginHostBudget#1|^TestLoginHostBudgetBounds$
 platformprofiles:$.spec.unknownBound#0|^TestDurationsArePositiveAndFit$
 providers:$#0|^TestProviderNamesAreDNS1123Labels$
 providers:$.spec.credentialsRef#0|^TestProviderCredentialsReferenceNamesExactlyOneSource$
-providers:$.spec.fairShare.earlyHandoverWithin#0|^TestProviderFairShare$
-providers:$.spec.fairShare.othersWaitAfter#0|^TestProviderFairShare$
+providers:$.spec.fairShare.earlyHandoverWithin#0|^TestDurationsArePositiveAndFit$
+providers:$.spec.fairShare.othersWaitAfter#0|^TestDurationsArePositiveAndFit$
 providers:$.spec.stagingDir#0|^TestProviderStagingDirRefusesDotDotSegments$
 workloads:$#0|^TestWorkloadNameIsADNS1123Label$
 workloads:$.spec#0|^TestWorkloadManagedFirstNeedsManagedSessions$

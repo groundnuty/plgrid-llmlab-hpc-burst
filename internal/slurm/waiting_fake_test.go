@@ -27,12 +27,15 @@ type waitRig struct {
 }
 
 func newWaitRig(t *testing.T, privateData []string) *waitRig {
+	return newWaitRigWith(t, fakeslurm.Config{PrivateData: privateData})
+}
+
+// newWaitRigWith is newWaitRig over a fake configured as cfg (its two partitions set here).
+func newWaitRigWith(t *testing.T, cfg fakeslurm.Config) *waitRig {
 	t.Helper()
 	clock := fake.NewClock(fakeStart)
-	plat := fakeslurm.New(clock, fakeslurm.Config{
-		Partitions:  []fakeslurm.Partition{{Name: fakePart}, {Name: otherPart}},
-		PrivateData: privateData,
-	})
+	cfg.Partitions = []fakeslurm.Partition{{Name: fakePart}, {Name: otherPart}}
+	plat := fakeslurm.New(clock, cfg)
 	us := plat.Login(fakeslurm.Login{User: "example-user", Env: map[string]string{"HOME": fakeHome, "SCRATCH": fakeScratch}})
 	settings := provider.Settings{Provider: "example", Account: "example-account", Partition: fakePart}
 	batch := slurm.NewBatch(us, exampleProfile(""), settings, slurm.Options{Clock: clock, Login: "example-user"})
@@ -130,5 +133,57 @@ func TestReadWaitingFailureLeavesTheListingHealthAlone(t *testing.T) {
 	}
 	if h := r.batch.Health(); h.ListingFailed || h.ReadFailures != 0 {
 		t.Errorf("health after a failed pending-queue read: %+v, want the listing untouched", h)
+	}
+}
+
+// On Slurm 23.11 (the fake's Athena mode) squeue --json applies neither --states nor --partition: the read filters on its
+// side, so another partition's waiter is still not counted.
+func TestReadWaitingFiltersOnOurSideWhereSqueueDoesNot(t *testing.T) {
+	r := newWaitRigWith(t, fakeslurm.Config{PrivateData: []string{"none"}, NotListed: fakeslurm.NotListedAthena})
+	oldest := r.clock.Now()
+	r.submit(t, "other-a", fakePart, 1, "Priority")
+	r.submit(t, "other-e", otherPart, 1, "Priority") // listed by 23.11's --json, dropped by the read
+	r.clock.Advance(61 * time.Minute)
+	w, err := r.batch.ReadWaiting(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Others != 1 || w.OldestSince == nil || !w.OldestSince.Equal(oldest) {
+		t.Errorf("read %+v, want other-a alone, since %v: another partition's job is filtered on our side", w, oldest)
+	}
+}
+
+// replyRunner answers every command with one fixed squeue reply.
+type replyRunner struct{ out []byte }
+
+func (r replyRunner) Run(context.Context, slurm.Command) (slurm.Result, error) {
+	return slurm.Result{Stdout: r.out}, nil
+}
+func (r replyRunner) Generation() uint64 { return 1 }
+
+// A reply whose jobs a 23.11 squeue left unfiltered: one waiter that counts, a job that has left PENDING (cancelled,
+// still listed until MinJobAge) whose reason still reads Priority, a held job whose reason reads Priority, and one of
+// another partition. Only the first counts.
+func TestReadWaitingDropsJobsThatAreNotPendingHeldOrElsewhere(t *testing.T) {
+	job := func(id int, user, state, partition string, hold bool, prio int64) string {
+		return `{"job_id":` + strconv.Itoa(id) + `,"name":"x","user_name":"` + user + `","job_state":["` + state + `"],"state_reason":"Priority",` +
+			`"hold":` + strconv.FormatBool(hold) + `,"priority":{"set":true,"infinite":false,"number":` + strconv.FormatInt(prio, 10) + `},` +
+			`"partition":"` + partition + `","tres_req_str":"cpu=1,gres/gpu=1","submit_time":{"set":true,"infinite":false,"number":` +
+			strconv.FormatInt(fakeStart.Add(-time.Duration(id)*time.Minute).Unix(), 10) + `}}`
+	}
+	reply := `{"jobs":[` + strings.Join([]string{
+		job(10, "other-a", "PENDING", fakePart, false, 1000),
+		job(500, "other-b", "CANCELLED", fakePart, false, 1000),
+		job(400, "other-c", "PENDING", fakePart, true, 0),
+		job(300, "other-d", "PENDING", otherPart, false, 1000),
+	}, ",") + `],"meta":{"plugin":{"data_parser":"data_parser/v0.0.42"}},"errors":[]}`
+	settings := provider.Settings{Provider: "example", Account: "example-account", Partition: fakePart}
+	b := slurm.NewBatch(replyRunner{out: []byte(reply)}, exampleProfile(""), settings, slurm.Options{Clock: fake.NewClock(fakeStart), Login: "example-user"})
+	w, err := b.ReadWaiting(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fakeStart.Add(-10 * time.Minute); w.Others != 1 || w.OldestSince == nil || !w.OldestSince.Equal(want) {
+		t.Errorf("read %+v, want other-a alone, since %v", w, want)
 	}
 }
