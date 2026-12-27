@@ -40,7 +40,9 @@ func SSHPlatform(o SSHPlatformOptions) PlatformFactory {
 		if err != nil {
 			return nil, nil, fmt.Errorf("the ssh transport: %w", err)
 		}
-		b := slurm.NewBatch(t, v.Profile, v.Settings, slurm.Options{Clock: o.Clock, PollInterval: o.PollInterval, BusyInterval: o.BusyInterval})
+		// Login is the user the ssh configuration names: the pending-queue read compares each job's login with it, in
+		// memory only (slurm.Batch.ReadWaiting).
+		b := slurm.NewBatch(t, v.Profile, v.Settings, slurm.Options{Clock: o.Clock, PollInterval: o.PollInterval, BusyInterval: o.BusyInterval, Login: v.SSH.User})
 		return b, t, nil
 	}
 }
