@@ -106,6 +106,37 @@ spec:
                 x-kubernetes-validations:
                 - message: name exactly one of file and secretRef
                   rule: has(self.file) != has(self.secretRef)
+              fairShare:
+                description: |-
+                  FairShare is our account's courtesy cap on this cluster (beta; HBEP-4, Provider settings; HBEP-7, Fair yielding):
+                  while another user's GPU job has waited longer than othersWaitAfter, the lifecycle controller keeps our running
+                  GPUs on this Provider at or below maxGPUsWhileOthersWait, one step at a time. Absent, there is no cap and the
+                  Provider's controller makes no pending-queue read.
+                properties:
+                  earlyHandoverWithin:
+                    description: |-
+                      EarlyHandoverWithin bounds how much of a primary's lease an early handover gives up: only a primary whose natural
+                      drain start is within it drains early. Unset means 24 h; the controller applies the default, so the stored object
+                      keeps what was written.
+                    maxLength: 63
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                    type: string
+                  maxGPUsWhileOthersWait:
+                    description: MaxGPUsWhileOthersWait is how many of our GPUs may
+                      run on the Provider while another user waits.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  othersWaitAfter:
+                    description: OthersWaitAfter is how long another user's GPU job
+                      must have pended before the cap is in force.
+                    maxLength: 63
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                    type: string
+                required:
+                - maxGPUsWhileOthersWait
+                - othersWaitAfter
+                type: object
               grant:
                 description: Grant names the grant the account belongs to.
                 maxLength: 253
@@ -290,6 +321,31 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              contention:
+                description: |-
+                  Contention is the last good pending-queue read's aggregates, for a Provider with fairShare whose platform does not
+                  hide other users' jobs (beta; HBEP-4, Provider status). It stays as last read when a read fails; the condition
+                  ContentionUnknown says so.
+                properties:
+                  oldestWaitingSince:
+                    description: OldestWaitingSince is the oldest such job's submission
+                      time; absent when none waits or none gave one.
+                    format: date-time
+                    type: string
+                  othersWaiting:
+                    description: OthersWaiting is how many such jobs the read found.
+                    format: int32
+                    type: integer
+                  readTime:
+                    description: |-
+                      ReadTime is when the last good read was made. The lifecycle controller judges a stale read from it: one older
+                      than three poll intervals is unknown contention (HBEP-7, Fair yielding, Unknown).
+                    format: date-time
+                    type: string
+                required:
+                - othersWaiting
+                - readTime
+                type: object
               lastCatalogRead:
                 description: |-
                   LastCatalogRead is when the managed Provider's controller last read the

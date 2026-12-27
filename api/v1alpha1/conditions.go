@@ -369,6 +369,12 @@ const (
 	// writes the rest of the status. The name is a contracts decision, which
 	// `@hpc-burst-science-agent` confirmed (31 Oct 2026).
 	ConditionDialHomeUnreachable = "DialHomeUnreachable"
+
+	// ConditionContentionUnknown: the Provider has fairShare, and its controller can't tell whether another user waits
+	// (HBEP-4, Provider status; HBEP-7, Fair yielding, Unknown): the platform's privateData is absent (not measured) or
+	// lists jobs (other users' jobs are hidden, and a hidden queue reads like an empty one), or the last pending-queue
+	// read failed. True names the cause. Unknown contention never applies the cap.
+	ConditionContentionUnknown = "ContentionUnknown"
 )
 
 // ReasonAgentRegistered: ConditionDialHomeUnreachable is False, because an

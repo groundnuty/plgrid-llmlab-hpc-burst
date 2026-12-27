@@ -82,6 +82,53 @@ type ProviderSpec struct {
 	//
 	// +optional
 	CredentialsRef *CredentialsReference `json:"credentialsRef,omitempty"`
+
+	// FairShare is our account's courtesy cap on this cluster (beta; HBEP-4, Provider settings; HBEP-7, Fair yielding):
+	// while another user's GPU job has waited longer than othersWaitAfter, the lifecycle controller keeps our running
+	// GPUs on this Provider at or below maxGPUsWhileOthersWait, one step at a time. Absent, there is no cap and the
+	// Provider's controller makes no pending-queue read.
+	//
+	// +optional
+	FairShare *FairShare `json:"fairShare,omitempty"`
+}
+
+// FairShare is a Provider's fair-share cap (HBEP-4, Provider settings; HBEP-7, Fair yielding). The hand-run's 8 GPUs
+// and 60 min are examples, never defaults: the first two fields are required.
+type FairShare struct {
+	// MaxGPUsWhileOthersWait is how many of our GPUs may run on the Provider while another user waits.
+	//
+	// +kubebuilder:validation:Minimum=1
+	MaxGPUsWhileOthersWait int32 `json:"maxGPUsWhileOthersWait"`
+
+	// OthersWaitAfter is how long another user's GPU job must have pended before the cap is in force.
+	OthersWaitAfter Duration `json:"othersWaitAfter"`
+
+	// EarlyHandoverWithin bounds how much of a primary's lease an early handover gives up: only a primary whose natural
+	// drain start is within it drains early. Unset means 24 h; the controller applies the default, so the stored object
+	// keeps what was written.
+	//
+	// +optional
+	EarlyHandoverWithin *Duration `json:"earlyHandoverWithin,omitempty"`
+}
+
+// DefaultEarlyHandoverWithin is FairShare.EarlyHandoverWithin when unset (HBEP-7, open question 17 (5)).
+const DefaultEarlyHandoverWithin = 24 * time.Hour
+
+// Contention is the Provider's pending-queue aggregates (HBEP-4, Provider status, contention): how many jobs of
+// another login request a GPU and pend with reason Priority or Resources, the oldest such job's submission time, and
+// when the read was made. Only counts and times: no user name, job ID or job name.
+type Contention struct {
+	// OthersWaiting is how many such jobs the read found.
+	OthersWaiting int32 `json:"othersWaiting"`
+
+	// OldestWaitingSince is the oldest such job's submission time; absent when none waits or none gave one.
+	//
+	// +optional
+	OldestWaitingSince *metav1.Time `json:"oldestWaitingSince,omitempty"`
+
+	// ReadTime is when the last good read was made. The lifecycle controller judges a stale read from it: one older
+	// than three poll intervals is unknown contention (HBEP-7, Fair yielding, Unknown).
+	ReadTime metav1.Time `json:"readTime"`
 }
 
 // QueueWait is one recorded job's wait in the queue: from its submission to its
@@ -173,6 +220,13 @@ type ProviderStatus struct {
 	//
 	// +optional
 	LastCatalogRead *metav1.Time `json:"lastCatalogRead,omitempty"`
+
+	// Contention is the last good pending-queue read's aggregates, for a Provider with fairShare whose platform does not
+	// hide other users' jobs (beta; HBEP-4, Provider status). It stays as last read when a read fails; the condition
+	// ContentionUnknown says so.
+	//
+	// +optional
+	Contention *Contention `json:"contention,omitempty"`
 
 	// Conditions of the provider, for example a credentials file that others
 	// can read, or an unreachable platform. The Provider's controller writes
