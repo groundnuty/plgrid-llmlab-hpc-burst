@@ -240,6 +240,12 @@ const CrashLoopHoldRecordPrefix = "crash-loop-hold-"
 // of the held deployment ID. A value naming no unlifted record lifts nothing (HBEP-7, The crash-loop hold).
 const AnnotationLiftCrashLoopHold = Group + "/lift-crash-loop-hold"
 
+// AnnotationFairShareStep marks the Allocation of a fair-share cap's step, and the Instance of an early handover, with
+// the Provider and the time (beta; HBEP-7, Fair yielding, The step mark). A step is in progress while a marked
+// Allocation's job is still Running, deleted or not, and no other step is taken on that Provider meanwhile. A marked
+// Allocation is never warm capacity. The lifecycle controller writes it before it drains or releases anything.
+const AnnotationFairShareStep = Group + "/fair-share-step"
+
 // AnnotationCrashLoopHoldLifted, on a crash-loop hold record, marks it lifted, with the cause and the time: a ControllerRevision's data
 // never changes (HBEP-11), so the lift is metadata. The lifecycle controller writes it (HBEP-7, The crash-loop hold).
 const AnnotationCrashLoopHoldLifted = Group + "/crash-loop-hold-lifted"

@@ -101,6 +101,8 @@ type FairShare struct {
 	MaxGPUsWhileOthersWait int32 `json:"maxGPUsWhileOthersWait"`
 
 	// OthersWaitAfter is how long another user's GPU job must have pended before the cap is in force.
+	//
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="othersWaitAfter must be a positive duration that fits Go's time.Duration (at most 2562047h)"
 	OthersWaitAfter Duration `json:"othersWaitAfter"`
 
 	// EarlyHandoverWithin bounds how much of a primary's lease an early handover gives up: only a primary whose natural
@@ -108,6 +110,7 @@ type FairShare struct {
 	// keeps what was written.
 	//
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="earlyHandoverWithin must be a positive duration that fits Go's time.Duration (at most 2562047h)"
 	EarlyHandoverWithin *Duration `json:"earlyHandoverWithin,omitempty"`
 }
 

@@ -172,7 +172,7 @@ The API refuses a new event without `action` or `reason`, with either over 128 c
 |---|---|---|---|
 | `started` | `AgentRegistered` | Instance | lifecycle controller |
 | `ready` | `Ready`; `ShapesFit`, `CrashLoopHoldLifted` | Instance; ModelDeployment | lifecycle controller |
-| `degraded` | `ReplacementLate`, `RestartLoop`, `CrashLoopHeld`, `IdentityUnresolved`, `ReferenceSuspect` | ModelDeployment | lifecycle controller |
+| `degraded` | `ReplacementLate`, `RestartLoop`, `CrashLoopHeld`, `IdentityUnresolved`, `ReferenceSuspect`, `FairShareStale`, `FairShareUnfreeable` | ModelDeployment | lifecycle controller |
 | `degraded` | `VerificationFailed`, `CapacityDropped` | ModelDeployment, else the Instance once the ModelDeployment is gone | lifecycle controller |
 | `degraded` | `CapacityDropped`, `CountsDrift` | ModelDeployment | front |
 | `degraded` | `DrainWindowShort` | PlatformProfile | front |
@@ -186,6 +186,7 @@ The API refuses a new event without `action` or `reason`, with either over 128 c
 | `failing` | `UsageWriteFailed` | the front's `Lease` | front |
 | `failing` | `OperationPartlyFailed` | Operation | lifecycle controller |
 | `replaced` | `HandedOver`, `HedgeLost`, `RankedOut` | Instance | lifecycle controller |
+| `replaced` | `EarlyHandover` (beta; HBEP-7, Fair yielding) | ModelDeployment | lifecycle controller |
 | `started` | `JobSubmitted`, `JobAdopted`, `HoldLifted` | Allocation | Provider controller |
 | `ready` | `JobStarted`, `JobReappeared` | Allocation | Provider controller |
 | `degraded` | `AdminHold`, `JobCompleting` | Allocation | Provider controller |

@@ -121,6 +121,11 @@ func (p *pass) extraChecks(pv *providerView, exclude *v1alpha1.Instance, gpus in
 	if !p.extraBoundWithout(pv, exclude) {
 		return extraAsk{}, false
 	}
+	// While a Provider's fair-share cap is in force, no extra is created on it (HBEP-7, Fair yielding, Stated limits); a
+	// running extra counts, and leaves by its own ranking.
+	if _, inForce, _ := fairShareOf(pv, p.now); inForce {
+		return extraAsk{}, false
+	}
 	ask = extraAsk{deployment: p.key.Namespace + "/" + p.key.Name, headroom: p.headroomOf(pv),
 		sizing: p.sizingUnderLock(pv.name)}
 	if rv, err := pv.forGPUs(gpus); err == nil && rv.scope != nil {
