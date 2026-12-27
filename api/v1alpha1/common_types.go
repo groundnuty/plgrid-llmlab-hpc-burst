@@ -175,6 +175,16 @@ type RetentionPolicy struct {
 	//
 	// +optional
 	ReleaseWhenUnusable bool `json:"releaseWhenUnusable,omitempty"`
+
+	// ReleaseForFairShare lets a Provider's fair-share cap release this deployment's Allocations: an empty warm one,
+	// or the Allocation of a primary it drained early, once its Instance has ended, whatever its lease (beta; HBEP-7,
+	// Fair yielding, The cap's release). It goes with either mode. Opt-in, since open question 8 requires approval for
+	// a release while a retention policy says keep; without it, a deployment under Keep is never a step of the cap,
+	// which reports the GPUs it holds instead. The lifecycle controller reads it from the ModelDeployment's current
+	// spec, as releaseWhenUnusable. It is not a deployment-ID input.
+	//
+	// +optional
+	ReleaseForFairShare bool `json:"releaseForFairShare,omitempty"`
 }
 
 // EffectiveMode returns the mode that applies: Keep when none is set. A nil

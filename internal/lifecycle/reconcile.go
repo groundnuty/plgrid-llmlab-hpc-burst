@@ -278,6 +278,9 @@ func (p *pass) run() error {
 		// back retention and the status write.
 		instErr = errors.Join(instErr, errors.Join(p.overlapErrs...))
 	}
+	// In beta, a Provider's fair-share cap (HBEP-7, Fair yielding): after placement, a shutdown or held pass included, and
+	// before retention, which releases the Allocation it marks. Its failure does not hold back retention or the status.
+	instErr = errors.Join(instErr, p.fairShare())
 	if err := p.retention(); err != nil {
 		return errors.Join(instErr, err)
 	}
@@ -364,6 +367,9 @@ func (p *pass) referencedProviders() []string {
 	}
 	for _, a := range p.allocs {
 		out = append(out, a.Labels[v1alpha1.LabelProvider])
+		if ref := a.Spec.ProviderConfigReference; ref != nil && ref.Name != "" {
+			out = append(out, ref.Name) // the fair-share cap matches Allocations by it (fairshare.go)
+		}
 	}
 	return out
 }

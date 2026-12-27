@@ -128,6 +128,12 @@ type fateView struct {
 	// opTargeted: an unfinished Operation (Executing, or PartlyFailed while retried) has the Allocation, or an
 	// Instance on it, among its committed targets: the releaseWhenUnusable rule leaves it alone until it finishes.
 	opTargeted bool
+	// fairShareStep names the Provider of the fair-share cap's step mark on the Allocation, "" when it has none; with
+	// fairShareRelease (the deployment's current retention sets releaseForFairShare) the marked Allocation is released once
+	// it is empty, whatever its lease (HBEP-7, Fair yielding, The cap's release). Only the pass's own view sets them, so a
+	// plan's effects are unchanged.
+	fairShareStep    string
+	fairShareRelease bool
 }
 
 // unusableCause is the release cause of an Allocation released under releaseWhenUnusable (HBEP-7, Retention,
@@ -152,6 +158,10 @@ func (p *pass) retentionView(a *v1alpha1.Allocation) fateView {
 	pv := p.pvOf(a.Labels)
 	if pv != nil && pv.profile != nil {
 		v.maxIdle = pv.settings.maxIdle
+	}
+	if a.Annotations[v1alpha1.AnnotationFairShareStep] != "" && a.Spec.ProviderConfigReference != nil {
+		v.fairShareStep = a.Spec.ProviderConfigReference.Name
+		v.fairShareRelease = releaseForFairShareOf(p.md)
 	}
 	if v.releaseWhenUnusable = releaseWhenUnusableOf(p.md); v.releaseWhenUnusable {
 		if pv != nil && pv.profile != nil && pv.hasClass {
@@ -379,6 +389,11 @@ func retentionFate(a *v1alpha1.Allocation, v fateView, now time.Time, emptiedAt 
 		} else {
 			later(t)
 		}
+	}
+	if v.fairShareStep != "" && v.fairShareRelease && !keptWarm(a) {
+		// The fair-share cap's step, under releaseForFairShare: the controller's own release under the agreed spec, which
+		// needs no approval, whatever the lease (HBEP-7, Fair yielding, The cap's release).
+		return true, at, fairShareCause(v.fairShareStep), false
 	}
 	if (keptWarm(a) || v.markPending) && !v.approvedRelease {
 		// Kept warm and started (a marked, pending one was released above, since its queued cancel was approved): the profile's

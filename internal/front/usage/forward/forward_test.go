@@ -18,6 +18,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -362,19 +363,69 @@ func TestTheFilesAreReadOnlyUpToWhatTheSinkSyncedAndOffersNeverDuplicate(t *test
 	}
 }
 
-// Many writers while the log is up and the queue is tiny: batches are dropped and the forwarder
-// moves between the channel and the files again and again. Each counter must still reach the log
-// once, with the files' own bytes, whichever path took it. The safety-net poll is set far off, so a
-// dropped batch comes back only by the behind mark: without it the test would wait for a poll that
-// never comes. The drops are asserted, so a run that dropped nothing cannot pass.
+// The queue is tiny and the log is up: a batch is dropped and the forwarder moves from the channel to
+// the files, first once, forced, then again and again under many writers. Each counter must still reach
+// the log once, with the files' own bytes, whichever path took it. The safety-net poll is set far off,
+// so a dropped batch comes back only by the behind mark: without it the test would wait for a poll that
+// never comes. The drop is forced and asserted, so a run that dropped nothing cannot pass, and a slow
+// writer (under -race) cannot make the move not happen.
 func TestTheChannelAndTheFilesNeverDuplicateOrLoseARecord(t *testing.T) {
 	d := nodetest.NewDir(t, logPorts, bigCaps)
 	d.Start(t).Ready()
-	h := startHost(t, d, t.TempDir(), func(o *Options) { o.QueueBatches, o.MaxLines, o.PollEvery = 2, 40, time.Hour }, nil)
+	// The move between the two sources is forced, not left to the writers' speed (under -race the writers never outran the
+	// forwarder, so no batch was dropped): the publisher is held at beforePublish while the sink offers batches, so the
+	// 2-batch channel fills and the next batch is dropped. The sink offers a batch before the Write that made it returns
+	// (usage.Sink.flush), and one writer's Writes are one batch each, so every step below is ordered by the Writes alone.
+	var armed atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	h := startHost(t, d, t.TempDir(), func(o *Options) { o.QueueBatches, o.MaxLines, o.PollEvery = 2, 40, time.Hour }, func(f *Forwarder) {
+		f.beforePublish = func(_, _ uint64) {
+			if armed.CompareAndSwap(true, false) {
+				close(entered)
+				<-release
+			}
+		}
+	})
+	var released sync.Once
+	open := func() { released.Do(func() { close(release) }) }
+	t.Cleanup(open) // before the host's own cleanup, which stops a forwarder that must not be left held
 	h.awaitConnected()
-	h.write(1200, 16)
-	h.awaitCaughtUp(1200)
-	usagetest.CheckStream(t, d, h.usageDir, usagetest.Range(1, 1200))
+	// The session's first catch-up from the files has run (Connected comes before it): a record offered earlier could be
+	// published from the files, not the channel.
+	h.awaitServing(1)
+
+	// One record through the channel: nothing has been dropped, so the forwarder publishes it from the channel.
+	_, last := h.write(1, 1)
+	h.awaitLogged(last)
+	if s := h.fwd.Stats(); s.FromChannel != 1 || s.Dropped != 0 {
+		t.Fatalf("after one record: %d messages from the channel and %d batches dropped, want 1 and 0", s.FromChannel, s.Dropped)
+	}
+
+	// The next record's publish is held: the forwarder took it from the channel, so the channel is empty and nothing
+	// empties it until the hold ends.
+	armed.Store(true)
+	h.write(1, 1)
+	select {
+	case <-entered:
+	case <-time.After(waitFor):
+		t.Fatalf("the forwarder did not reach the held publish within %s", waitFor)
+	}
+	h.write(2, 1) // fills the channel: two batches
+	_, last = h.write(1, 1)
+	if s := h.fwd.Stats(); s.Dropped != 1 {
+		t.Fatalf("with the channel full, %d batches were dropped, want 1", s.Dropped)
+	}
+	// Released, the forwarder is behind: it empties the channel and reads the files from the stream's last counter.
+	open()
+	h.awaitCaughtUp(last)
+	if s := h.fwd.Stats(); s.FromFiles == 0 {
+		t.Fatalf("after the dropped batch, %d messages from the files, want the records the channel lost", s.FromFiles)
+	}
+
+	// Then many writers at once, as before: the sources may change again, and nothing may be lost or published twice.
+	_, last = h.write(1200, 16)
+	h.awaitCaughtUp(last)
+	usagetest.CheckStream(t, d, h.usageDir, usagetest.Range(1, last))
 	if s := h.fwd.Stats(); s.Failures != 0 {
 		t.Errorf("%d failures with the log up", s.Failures)
 	} else if s.Dropped == 0 || s.FromFiles == 0 || s.FromChannel == 0 {

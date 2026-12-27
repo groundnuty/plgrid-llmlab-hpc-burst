@@ -187,13 +187,10 @@ func TestFrpPassthroughRefusesEverythingElse(t *testing.T) {
 // TestFrpPassthroughAnswers502WithoutFrps: with nothing on frps's bind port
 // the upgrade gets 502, before the connection is taken over.
 func TestFrpPassthroughAnswers502WithoutFrps(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := ln.Addr().String()
-	ln.Close()
-	addr, _ := serveDialHomePlain(t, gone)
+	// frps is down: refusedAddr, a port no test can bind. A closed listener's address would not do: the kernel hands a port it has just
+	// freed to the next listener asking for one, here the dial-home listener serveDialHomePlain starts, so the upgrade reached the front
+	// itself and timed out instead of meeting a refusal.
+	addr, _ := serveDialHomePlain(t, refusedAddr)
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)

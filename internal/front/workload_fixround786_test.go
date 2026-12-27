@@ -165,12 +165,17 @@ func TestAFreedSlotGoesToTheOlderFifoWhenTheOrderWentStaleThroughACancel(t *test
 	fifoWaitState(t, f, 2)
 
 	var once sync.Once
+	// A wake pass reads afterSort under passMu (workload_route.go, wakePass), and the pass that matters here runs in the holder's handler,
+	// which cutHolder wakes through its connection: that orders nothing for the race detector, so a plain write here raced the pass's read.
+	// Written under passMu, the hook (and everything it captures) comes before every pass's read. No pass is held up: passMu is free here.
+	f.router.passMu.Lock()
 	f.router.afterSort = func() {
 		once.Do(func() {
 			cutA1() // A1 gives up after the order was taken
 			errWaitFor(t, "A1 to leave alpha's FIFO", func() bool { return alpha.waiting.Load() == 1 })
 		})
 	}
+	f.router.passMu.Unlock()
 	cutHolder() // a-0 frees: the pass orders alpha (A1) before beta (B2)
 	r2Sessions(t, f, "ns/a-0", "r2-holder", "r2-b2")
 	if got := alpha.waiting.Load(); got != 1 {

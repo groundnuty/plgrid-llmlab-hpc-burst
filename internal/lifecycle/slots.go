@@ -89,6 +89,15 @@ const listTimeout = 30 * time.Second
 // deployment, its own included (its slot check and its caps check), are one unit set read under the lock from those
 // same reads, with no read of its own (extra_units.go, extraUnits; reservedAndReadsFrom).
 //
+// In beta, a Provider's fair-share cap (fairshare.go; HBEP-7, Fair yielding) takes the same lock, with no other lock of
+// this package held, only for a Provider whose cap is in force by its status, and reads in this order, under one context
+// bounded by listTimeout: ONE snapshot (readSlotSnapshot: the Allocations of every namespace FIRST, the Instances SECOND),
+// then one Get of each ModelDeployment an Allocation on the Provider names, then one List of the Operations of every
+// namespace. Its decision is a pure function of those reads, so every pass that takes the lock picks the same step. The
+// step's owner then writes the step mark under the lock (an Update of the step's Allocation and, for an early handover,
+// of its Instance), so the next pass to take the lock reads it in its snapshot; the drain or the release itself is made
+// after the lock is let go.
+//
 // The extra's admission headroom (extra.go, headroomOf; #616 PR 4) adds reads under the same lock, by slotAsk.headroom,
 // for an extra's reservation alone, made after the snapshot: one List of the Providers and one of the ModelDeployments of
 // every namespace, through the uncached Reader, and, for each other deployment that allows the Provider, its Instances and
