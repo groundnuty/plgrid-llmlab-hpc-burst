@@ -111,3 +111,32 @@ var errWrite = &writeError{}
 type writeError struct{}
 
 func (*writeError) Error() string { return "write failed" }
+
+// A deployment whose end is recorded shows the recorded end and the reopen, not the end time it ignores; a window's end
+// shows that it is final (HBEP-7, The recorded end: "ended at T (reopen with …)", "window ended at T (final)"). The
+// expected lines are written by hand.
+func TestTheTextShowsARecordedEnd(t *testing.T) {
+	inv := inventory.Inventory{ObservedAt: "2026-12-27T15:00:00Z", Scope: inventory.Scope{Namespace: "team"}, ModelDeployments: []inventory.DeploymentRow{
+		{Namespace: "team", Name: "md-ended", Owner: inventory.Text("example-alice"), Purpose: inventory.Text("study"), Instances: 1,
+			ReadyInstances: inventory.Count(0), EndTime: "2026-12-27T15:02:00Z", Providers: []string{},
+			Ended: &inventory.EndedFact{Time: "2026-12-27T14:00:00Z", Reason: "EndTime"}},
+		{Namespace: "team", Name: "md-window", Owner: inventory.Text("example-alice"), Purpose: inventory.Text("study"), Instances: 1,
+			ReadyInstances: inventory.Count(0), Providers: []string{},
+			Ended: &inventory.EndedFact{Time: "2026-12-27T13:00:00Z", Reason: "ServingWindow"}},
+	}}
+	var b bytes.Buffer
+	if err := inventory.WriteText(&b, &inv); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"    instances 1 (ready 0), ended at 2026-12-27T14:00:00Z (reopen with hpcburst.groundnuty.github.io/reopen=2026-12-27T14:00:00Z), no Provider\n",
+		"    instances 1 (ready 0), window ended at 2026-12-27T13:00:00Z (final), no Provider\n",
+	} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("the text lacks %q:\n%s", want, b.String())
+		}
+	}
+	if strings.Contains(b.String(), "ends 2026-12-27T15:02:00Z") {
+		t.Errorf("the text shows the ignored end time:\n%s", b.String())
+	}
+}

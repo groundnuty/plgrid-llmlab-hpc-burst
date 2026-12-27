@@ -170,7 +170,7 @@ An `unknown` is a fact the framework should hold and the API does not show yet. 
 
 | Row | Shows |
 |---|---|
-| ModelDeployment | namespace and name; owner and purpose, from its annotations; `spec.instances`; the number of ready Instances, the controller's own count in `status.readyInstances`; `spec.endTime`; the Providers it uses |
+| ModelDeployment | namespace and name; owner and purpose, from its annotations; `spec.instances`; the number of ready Instances, the controller's own count in `status.readyInstances`; `spec.endTime`, or, when the end is recorded, `ended at T (reopen with …)` or for a window `window ended at T (final)` (HBEP-7, The recorded end); the Providers it uses |
 | Allocation | namespace and name; its ModelDeployment, by `spec.modelDeploymentRef`; owner and purpose from its OWN annotations; the phase; the Provider, by `spec.providerConfigRef`; the hard end, `status.atProvider.hardEnd`; the retention; the idle anchor; the marker `kept, no Instance` |
 | Instance | namespace and name; owner and purpose from its own annotations; the phase; its Allocation, by `spec.allocationRef` |
 | Provider | name; `status.lastSuccessfulStatusRead` and its age |
@@ -202,6 +202,7 @@ Times are RFC 3339 in UTC and durations are Go duration strings, as above. A val
 | `instances` | `spec.instances` |
 | `readyInstances` | the number of ready Instances; `{"unknown": "the controller has not reported on the ModelDeployment yet"}` before the controller's first status write |
 | `endTime` | `spec.endTime`, left out when the deployment has none |
+| `ended` | the recorded end, `{"time", "reason"}` from `status.ended` (`reason` `EndTime` or `ServingWindow`), left out when none is recorded |
 | `providers` | the names of the Providers it uses, sorted, each once |
 
 **allocations**
