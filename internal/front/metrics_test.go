@@ -277,19 +277,15 @@ func TestMetricCutsMoveWithCutBy(t *testing.T) {
 	f.waitRecord(resp.Header.Get("hpcburst-request-id"))
 
 	// A request that waits at the front for the one slot, then meets the
-	// front's deadline.
-	hold := make(chan struct{})
-	defer close(hold)
+	// front's deadline. The slot is held by a reservation taken from the
+	// deployment's group (holdTheOneSlot), not by a first request: see there.
 	f.retarget(f.uids[0], f.engines[0].Addr())
-	f.engines[0].Set(enginetest.Behaviour{Hold: hold})
-	first := scGo(f.harness, errChatBody(scModel, false, "first"))
-	errWaitFor(t, "the first request to hold the slot", func() bool { return f.engines[0].Open() == 1 })
+	holdTheOneSlot(t, f.harness)
 	second := scGo(f.harness, errChatBody(scModel, false, "second"))
 	errWaitFor(t, "the second request to wait", func() bool { return f.router.Status().Waiting == 1 })
 	f.clk.Advance(5 * time.Second)
 	resp, _ = second.wait(t)
 	f.waitRecord(resp.Header.Get("hpcburst-request-id"))
-	_ = first
 
 	ss = scrape(t, f.metrics)
 	wantSample(t, ss, 1, mCuts, "cut_by", "upstream", "provider", "helios-a", "model_deployment", "ns/md", "workload", "")
