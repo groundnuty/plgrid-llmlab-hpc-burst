@@ -425,6 +425,15 @@ const ReasonFairShareUnfreeable = "FairShareUnfreeable"
 // its recorded end (beta; HBEP-7, The recorded end).
 const EventReasonReopened = "Reopened"
 
+// EventReasonWindowStarted is the ready event the lifecycle controller raises on a ModelDeployment when its one-off
+// serving window starts, at the first ready Instance, naming the effective end (beta; HBEP-7, The one-off serving
+// window). The window's end raises an event of reason ReasonWindowEnded, and an hour before it ReasonWindowEnding.
+const EventReasonWindowStarted = "WindowStarted"
+
+// ReasonWindowEnding is the ending-soon event raised on a ModelDeployment an hour before its serving window's effective
+// end, in place of the lease-keyed NoReplacementReady (beta; HBEP-7, The one-off serving window).
+const ReasonWindowEnding = "WindowEnding"
+
 // EventReasonKeptAfterFailure is the event the lifecycle controller raises on a ModelDeployment when it keeps a failed
 // Instance's Allocation for a retry (beta; HBEP-7, Keep on failure, The surface): it names the Allocation, the
 // failure's reason and the bounds.

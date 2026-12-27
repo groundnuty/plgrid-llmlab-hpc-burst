@@ -153,8 +153,8 @@ func (p *pass) hedgeFrozen(g hedgeGroup) bool {
 // yet, is read with now as its submission, and a missing primary whose Provider's waits exceed the margin gets its
 // second member in the same pass.
 func (p *pass) growHedges() error {
-	if p.md == nil || p.shutdown || p.md.Spec.Source.Served == nil {
-		return nil
+	if p.md == nil || p.shutdown || p.md.Spec.Source.Served == nil || windowed(p.md) {
+		return nil // a windowed deployment makes no hedge member, whatever hedgeWidth says
 	}
 	width := int(p.md.Spec.HedgeWidthCount())
 	// Only a need grows: a chosen primary's hedge, and a chosen primary's replacement hedge (selectPrimaries, through

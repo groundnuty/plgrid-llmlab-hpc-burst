@@ -31,6 +31,9 @@ func TestNamesForTheLifecycleControllerAndTheFront(t *testing.T) {
 		ReasonEndTimeIgnored: "EndTimeIgnored",
 		ReasonReopenRefused:  "ReopenRefused",
 		EventReasonReopened:  "Reopened",
+		// HBEP-7, The one-off serving window: the window's two events (its end's event shares ReasonWindowEnded).
+		EventReasonWindowStarted: "WindowStarted",
+		ReasonWindowEnding:       "WindowEnding",
 		// HBEP-7, The throughput gate: the gate's four verdicts, written on Instances and start-up outcomes.
 		GatePassed:     "Passed",
 		GateMissed:     "Missed",

@@ -95,6 +95,19 @@ var specChangeFixtures = map[string]func(*v1alpha1.ModelDeployment){
 	"leaseLimit": func(md *v1alpha1.ModelDeployment) { md.Spec.LeaseLimit = ptr.To(v1alpha1.Duration("4h")) },
 	"workload":   func(md *v1alpha1.ModelDeployment) { md.Spec.Workload.TargetSessions = 16 },
 	"routing":    func(md *v1alpha1.ModelDeployment) { md.Spec.Routing.InstanceCap = ptr.To[int32](64) },
+	// A shorter one-off serving window ends the deployment earlier, a release the guard keeps from agents (HBEP-7, The
+	// one-off serving window). Its presence is fixed at creation, so the deployment is created with one
+	// (specCreateSetups) and the change is of its value.
+	"servingWindow": func(md *v1alpha1.ModelDeployment) { md.Spec.ServingWindow = ptr.To(v1alpha1.Duration("1h")) },
+}
+
+// specCreateSetups prepare the deployment a change fixture needs, when the CRD allows the change only on such a
+// deployment: servingWindow's value changes only on a deployment created with one, which has instances 0 or 1.
+var specCreateSetups = map[string]func(*v1alpha1.ModelDeployment){
+	"servingWindow": func(md *v1alpha1.ModelDeployment) {
+		md.Spec.Instances = 1
+		md.Spec.ServingWindow = ptr.To(v1alpha1.Duration("10h"))
+	},
 }
 
 var sourceChangeFixtures = map[string]func(*v1alpha1.ModelDeployment){
@@ -148,9 +161,13 @@ func TestEveryModelDeploymentSpecPropertyOutsideTheAllowlistIsRefusedForAnAgent(
 	requireEnforced(t)
 	ns := newNamespace(t)
 	person := personWriter(t)
-	run := func(label string, fix func(*v1alpha1.ModelDeployment), msg string) {
+	run := func(label string, setup, fix func(*v1alpha1.ModelDeployment), msg string) {
 		t.Run(label, func(t *testing.T) {
-			stored := createMD(t, a, agentMD(a, ns, uniq("md")))
+			md := agentMD(a, ns, uniq("md"))
+			if setup != nil {
+				setup(md)
+			}
+			stored := createMD(t, a, md)
 			requireAgentIdentity(t, a)
 			err := agentWriter(a).update(stored, fix)
 			requireDenied(t, "A's change of "+label, err, capacityGuard, msg)
@@ -161,12 +178,12 @@ func TestEveryModelDeploymentSpecPropertyOutsideTheAllowlistIsRefusedForAnAgent(
 	}
 	for _, n := range specProps {
 		if fix := specChangeFixtures[n]; fix != nil && !slices.Contains(allowlistedSpecProperties, n) {
-			run("spec."+n, fix, "may change only spec.instances")
+			run("spec."+n, specCreateSetups[n], fix, "may change only spec.instances")
 		}
 	}
 	for _, n := range sourceProps {
 		if fix := sourceChangeFixtures[n]; fix != nil && !slices.Contains(allowlistedSourceProperties, n) {
-			run("spec.source."+n, fix, "edit spec.source.served only")
+			run("spec.source."+n, nil, fix, "edit spec.source.served only")
 		}
 	}
 }

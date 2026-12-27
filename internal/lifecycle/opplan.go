@@ -153,7 +153,7 @@ func (b *planBuilder) scale(n int32) string {
 	for _, t := range victims {
 		effect := scaleEffectOf(t, staysReady)
 		trim := planCause(t) == causeOverAllocation
-		v := b.view(t.allocation, fateView{endTime: endTimeOf(md)})
+		v := b.view(t.allocation, fateView{endTime: p.endTimeOf()})
 		needs, rule := instanceNeeds(effect, t.allocation, v, false)
 		if trim {
 			needs, rule = false, ruleOverAllocation
@@ -174,7 +174,7 @@ func (b *planBuilder) scale(n int32) string {
 		if !b.emptiedBy(a, taken) {
 			continue
 		}
-		b.addFate(a, fateView{endTime: endTimeOf(md)}, trimmed[name])
+		b.addFate(a, fateView{endTime: p.endTimeOf()}, trimmed[name])
 	}
 	return ""
 }

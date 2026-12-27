@@ -16,7 +16,7 @@ import (
 // sites.
 var raisedByLifecycle = map[string][]string{
 	eventStarted: {v1alpha1.ReasonAgentRegistered},
-	eventReady:   {v1alpha1.EventReasonReady, v1alpha1.EventReasonShapesFit, v1alpha1.EventReasonCrashLoopHoldLifted, v1alpha1.EventReasonReopened},
+	eventReady:   {v1alpha1.EventReasonReady, v1alpha1.EventReasonShapesFit, v1alpha1.EventReasonCrashLoopHoldLifted, v1alpha1.EventReasonReopened, v1alpha1.EventReasonWindowStarted},
 	eventDegraded: {
 		v1alpha1.ReasonReplacementLate, v1alpha1.ReasonRestartLoop, v1alpha1.ReasonCrashLoopHeld, v1alpha1.ReasonIdentityUnresolved,
 		v1alpha1.ReasonVerificationFailed, v1alpha1.ReasonCapacityDropped, v1alpha1.EventReasonTunnelOrphaned,
@@ -38,7 +38,8 @@ var raisedByLifecycle = map[string][]string{
 		v1alpha1.ReasonAllocationEndedEarly, reasonHeartbeatMissed, v1alpha1.ReasonOperationPartlyFailed,
 	},
 	eventReplaced:   {v1alpha1.EventReasonHandedOver, v1alpha1.ReasonHedgeLost, v1alpha1.ReasonRankedOut, v1alpha1.EventReasonEarlyHandover},
-	eventEndingSoon: {v1alpha1.EventReasonNoReplacementReady},
+	eventEndingSoon: {v1alpha1.EventReasonNoReplacementReady, v1alpha1.ReasonWindowEnding},
+	eventEnded:      {v1alpha1.ReasonWindowEnded},
 }
 
 // RaisedEvents returns the series the lifecycle controller can raise, each
@@ -46,7 +47,7 @@ var raisedByLifecycle = map[string][]string{
 // and failing, Normal for the others.
 func RaisedEvents() []eventcount.Series {
 	var out []eventcount.Series
-	for _, action := range []string{eventStarted, eventReady, eventDegraded, eventFailing, eventReplaced, eventEndingSoon} {
+	for _, action := range []string{eventStarted, eventReady, eventDegraded, eventFailing, eventReplaced, eventEndingSoon, eventEnded} {
 		typ := provider.EventKindOrdinary
 		if warningType(action) {
 			typ = provider.EventKindWarning

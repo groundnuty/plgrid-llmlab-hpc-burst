@@ -171,7 +171,7 @@ The API refuses a new event without `action` or `reason`, with either over 128 c
 | Type | Reasons | Regarding | Emitter |
 |---|---|---|---|
 | `started` | `AgentRegistered` | Instance | lifecycle controller |
-| `ready` | `Ready`; `ShapesFit`, `CrashLoopHoldLifted`, `Reopened` | Instance; ModelDeployment | lifecycle controller |
+| `ready` | `Ready`; `ShapesFit`, `CrashLoopHoldLifted`, `Reopened`, `WindowStarted` | Instance; ModelDeployment | lifecycle controller |
 | `degraded` | `ReplacementLate`, `RestartLoop`, `CrashLoopHeld`, `IdentityUnresolved`, `ReferenceSuspect`, `FairShareStale`, `FairShareUnfreeable`, `EndTimeIgnored`, `ReopenRefused`, `KeptAfterFailure` | ModelDeployment | lifecycle controller |
 | `degraded` | `VerificationFailed`, `CapacityDropped` | ModelDeployment, else the Instance once the ModelDeployment is gone | lifecycle controller |
 | `degraded` | `CapacityDropped`, `CountsDrift` | ModelDeployment | front |
@@ -194,6 +194,8 @@ The API refuses a new event without `action` or `reason`, with either over 128 c
 | `ending-soon` | `HardEndNear` | Allocation | Provider controller |
 | `ended` | `JobEnded` | Allocation | Provider controller |
 | `ending-soon` | `NoReplacementReady` | Instance | lifecycle controller |
+| `ending-soon` | `WindowEnding` (beta; HBEP-7, The one-off serving window) | ModelDeployment | lifecycle controller |
+| `ended` | `WindowEnded` (beta; HBEP-7, The one-off serving window) | ModelDeployment | lifecycle controller |
 
 - An event about a deployment caused by one Instance regards the ModelDeployment, with the Instance in `related`. `VerificationFailed`'s `degraded` event and `CapacityDropped`'s regard the Instance instead once the ModelDeployment is gone (`mdObject`, `internal/lifecycle/verify.go`), since nothing else is left to attach them to.
 - The managed catalog controller's events take these types too. Their reasons are the condition reasons it writes: `failing` for `FileRefused` and `NoCredentialsFile` (`CredentialsInvalid`), `KeyRejected` (`CredentialsRejected`), `Expired` (`CredentialsExpiring`) and `ReadsFailing` (`Ready`); `degraded` for `ExpiresWithinADay`, `CatalogEntrySkipped` and `CatalogTruncated`; and `ready` for `FileRead`, `KeyAccepted`, `NotExpiring` and `CatalogRead` when a failing or degraded condition clears.
@@ -896,3 +898,4 @@ Events and accounting replace www-2027's exit-to-wake watchers, its append-only 
 - **2026-11-16: the envelope's time** (The durable log, Streams). An amendment by the science agent's ruling on #625's PR E2. The CloudEvent's `time` is the publishing wrapper's clock, read once per call, and the API's `eventTime` is client-go's own, read microseconds later in the same call, so the two copies match on their fields and agree on their times within 1 s. Before, the text said the envelope's `time` was the event's `eventTime` and that the copies agree, which client-go's recorder can't give without being re-implemented.
 - **2026-11-18: signals per Workload** (Front metrics). An amendment from HBEP-764, R7, revised by its review round (PR #769). The front's request, cut and first-token series gain a `workload` label: the request's resolved Workload name, empty for one that names none or is refused before one resolves, so the label stays bounded by the Workload objects. Three series are added: requests in flight, per route and per Instance; requests waiting; and a speed histogram per completed stream that carried usage. Before, the front's series had no Workload, and there were no in-flight, waiting or speed series.
 - **2026-12-27: the recorded end's events** (Reasons in alpha). With HBEP-7's amendment of the same day (The recorded end; #834): `Reopened` (`ready`), and `EndTimeIgnored` and `ReopenRefused` (`degraded`), each regarding the ModelDeployment and raised by the lifecycle controller, join the table with the code that first emits them.
+- **2026-12-27: the one-off serving window's events** (Reasons in alpha). With HBEP-7's one-off serving window (#838; #834): `WindowStarted` (`ready`), `WindowEnding` (`ending-soon`) and `WindowEnded` (`ended`), each regarding the ModelDeployment and raised by the lifecycle controller, join the table with the code that first emits them.
