@@ -20,19 +20,25 @@ import (
 
 // gatedChild starts a shell, named "sh" by the kernel, that blocks reading a FIFO and then execs the shell again under a link whose name holds
 // a newline, as the batch shell's loop does. It returns the child's PID and release, which opens the gate: the child takes its new name
-// after that, and not before.
+// after that, and not before. It returns only once the child is named "sh": cmd.Start returns earlier than that. Go starts a process with
+// vfork, so its parent runs on as soon as the child's execve lets go of the parent's memory, and the kernel sets the new name (the comm) later
+// in the same execve; a read of /proc/<pid>/comm right after Start can still see this test binary's name. The child therefore first writes
+// to a second FIFO: it runs shell code only once its execve has returned, and so after the kernel named it, and reading that FIFO orders
+// the test after the name, with no sleep and no retry.
 func gatedChild(t *testing.T) (pid int, release func()) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Symlink(jobShell, filepath.Join(dir, newlineName)); err != nil {
 		t.Fatal(err)
 	}
-	gate := filepath.Join(dir, "gate")
-	if err := syscall.Mkfifo(gate, 0o600); err != nil {
-		t.Fatal(err)
+	gate, ready := filepath.Join(dir, "gate"), filepath.Join(dir, "ready")
+	for _, fifo := range []string{gate, ready} {
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	script := `read x < "$1"; n=$(printf "line\\nbreak"); exec "$2/$n" -c "sleep 60"`
-	cmd := exec.Command(jobShell, "-c", script, "gated", gate, dir)
+	script := `echo ready > "$3"; read x < "$1"; n=$(printf "line\\nbreak"); exec "$2/$n" -c "sleep 60"`
+	cmd := exec.Command(jobShell, "-c", script, "gated", gate, dir, ready)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +46,27 @@ func gatedChild(t *testing.T) (pid int, release func()) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
+	// Opening the ready FIFO for reading waits for the child's open for writing, which only its shell code makes. The wait is bounded so a child
+	// that dies first fails the test instead of hanging it.
+	readied := make(chan error, 1)
+	go func() {
+		b, err := os.ReadFile(ready)
+		if err == nil && string(b) != "ready\n" {
+			err = fmt.Errorf("the child wrote %q, want %q", b, "ready\n")
+		}
+		readied <- err
+	}()
+	select {
+	case err := <-readied:
+		if err != nil {
+			t.Fatalf("the child's ready signal: %v", err)
+		}
+	case <-time.After(waitDeadline):
+		t.Fatalf("the child did not signal that it runs within %s", waitDeadline)
+	}
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", cmd.Process.Pid)); err != nil || string(b) != "sh\n" {
+		t.Fatalf("the child runs its shell code and is named %q (%v), want %q", b, err, "sh\n")
+	}
 	// Opening the FIFO for writing waits for the child's open for reading, so the release reaches it whenever it gets there.
 	return cmd.Process.Pid, func() {
 		if err := os.WriteFile(gate, []byte("go\n"), 0); err != nil {
