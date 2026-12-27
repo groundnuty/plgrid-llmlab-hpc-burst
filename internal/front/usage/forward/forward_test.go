@@ -390,6 +390,9 @@ func TestTheChannelAndTheFilesNeverDuplicateOrLoseARecord(t *testing.T) {
 	open := func() { released.Do(func() { close(release) }) }
 	t.Cleanup(open) // before the host's own cleanup, which stops a forwarder that must not be left held
 	h.awaitConnected()
+	// The session's first catch-up from the files has run (Connected comes before it): a record offered earlier could be
+	// published from the files, not the channel.
+	h.awaitServing(1)
 
 	// One record through the channel: nothing has been dropped, so the forwarder publishes it from the channel.
 	_, last := h.write(1, 1)
