@@ -8,6 +8,7 @@ package main
 // ShutsDown, the lifecycle controller's own test; nothing here has a second copy of it.
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -19,10 +20,12 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/accounting"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/agentcli"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
@@ -36,7 +39,8 @@ const canSubmitUsage = `usage: hpcburst can-submit [--state-dir DIR | --kubeconf
 Says whether anything of this host's stack can still submit a job, or still holds one. It reads the API with
 the host's kubeconfig (<state-dir>/kubeconfig), or the one --kubeconfig names (give one flag, never an empty
 one), in every namespace: the
-ModelDeployments, Instances, Allocations and Operations, and the Providers with their PlatformProfiles. For each
+ModelDeployments, Instances, Allocations and Operations, the Providers with their PlatformProfiles, and the
+accounting records. For each
 cluster Provider it reads the queue listing of the calling user's jobs through the Provider's own credentials
 file (read as the controller reads it), so it runs on the control-plane host; a managed Provider has no queue. It
 writes nothing: no API object, and no command on a cluster but the queue listing.
@@ -46,7 +50,9 @@ endTime) or able to submit (no endTime). An Instance is live until its phase is 
 unless it is Ended, Failed, Lost or Refused and no job of it is completing. A job is the stack's when its name is
 exactly the job tag of one of the stack's Allocations, and live unless the scheduler reports a final state and the
 job is not completing. A live job whose name has the shape of a tag but matches none of the stack's Allocations
-is listed and makes the verdict UNKNOWN: it may be this stack's job whose Allocation is gone, or another stack's.
+is another stack's, listed and not counted, when its Allocation name fits no Provider this stack has or has had
+(today's, and those its accounting records name); otherwise it makes the verdict UNKNOWN: it may be this stack's
+job whose Allocation is gone.
 Any other name is not the framework's and is not counted.
 
 Exit codes: 0 SAFE (every deployment shut down, nothing live, every part read), 1 UNSAFE (something can submit
@@ -186,14 +192,27 @@ func cmdCanSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) 
 // agentcli's one loader: by itself (an empty file is an error and never the in-cluster configuration or another
 // kubeconfig), and a fault in it is a fixed message that names the file and never quotes it, since client-go's own
 // text can hold the file's credentials and this error reaches the report.
+// canSubmitScheme is the scheme of can-submit's API client: the framework's types, and the ControllerRevisions that
+// hold the accounting records, whose Provider names are the Providers this stack has had.
+func canSubmitScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	return scheme, nil
+}
+
 func canSubmitClient(kubeconfig string) (client.Client, error) {
 	cfg, err := agentcli.RESTConfigFromKubeconfig(kubeconfig)
 	if err != nil {
 		return nil, err
 	}
 	cfg.Timeout = 30 * time.Second
-	scheme := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
+	scheme, err := canSubmitScheme()
+	if err != nil {
 		return nil, err
 	}
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
@@ -247,6 +266,21 @@ type canSubmitReport struct {
 	// Operations are those confirmed and not finished, information only (HBEP-10): what they change shows in the
 	// deployments' classes.
 	Operations []canSubmitOperation `json:"operations"`
+	// Records says what the accounting records gave: the Providers this stack has had, which tell another stack's
+	// tag-shaped jobs from this stack's.
+	Records canSubmitRecords `json:"records"`
+}
+
+// canSubmitRecords is the read of the accounting records (HBEP-8, Provider accounting), which name the Provider of
+// every ended Allocation and are kept after the Allocation is deleted.
+type canSubmitRecords struct {
+	// Read is true when the records were listed and every one parsed. Only then can a tag-shaped job be another
+	// stack's.
+	Read bool `json:"read"`
+	// Error says why they were not read: the list failed, or a record did not parse.
+	Error string `json:"error,omitempty"`
+	// Providers are the Provider names the records hold, sorted, each once.
+	Providers []string `json:"providers,omitempty"`
 }
 
 type canSubmitReason struct {
@@ -316,8 +350,12 @@ type canSubmitProvider struct {
 	Listed int `json:"listed,omitempty"`
 	// Jobs are the listed jobs whose name is exactly the job tag of one of the stack's Allocations, live or not.
 	Jobs []canSubmitJob `json:"jobs,omitempty"`
-	// Unmatched are the live jobs with a name of the shape of a tag that match none of the stack's Allocations.
+	// Unmatched are the live jobs with a name of the shape of a tag that match none of the stack's Allocations and
+	// may be this stack's: each makes the verdict UNKNOWN.
 	Unmatched []canSubmitJob `json:"unmatched,omitempty"`
+	// Foreign are the live jobs with a name of the shape of a tag that match none of the stack's Allocations and whose
+	// Allocation-name part fits no Provider this stack has or has had: another stack's, listed and not counted.
+	Foreign []canSubmitJob `json:"foreign,omitempty"`
 	// Ignored counts the listed jobs that are neither: another name, or a tag-shaped name no longer live.
 	Ignored int `json:"ignored,omitempty"`
 }
@@ -328,6 +366,8 @@ type canSubmitJob struct {
 	State []string `json:"state"`
 	// Live is true unless the scheduler reports a final state and the job is not completing.
 	Live bool `json:"live"`
+	// ProviderPrefix is, for another stack's job, the start of the Provider name its Allocation name was made from.
+	ProviderPrefix string `json:"providerPrefix,omitempty"`
 	// Allocation is the matched Allocation, namespace/name.
 	Allocation string `json:"allocation,omitempty"`
 }
@@ -366,6 +406,38 @@ func jobIsLive(state []string) bool {
 // digits, '.' and '-'; the name is cut at 40 without trimming, so it may end in '-'), '-', and 12 lowercase hex
 // digits.
 var tagShape = regexp.MustCompile(`^hb-[a-z0-9.-]{1,40}-[0-9a-f]{12}$`)
+
+// allocationNamePart is the Allocation-name part of a name of the shape of a tag: what lies between "hb-" and the
+// final "-" and 12 hex digits.
+func allocationNamePart(tag string) string { return tag[len("hb-") : len(tag)-len("-")-12] }
+
+// fitsProvider says whether n, the Allocation-name part of a tag, can come from an Allocation the lifecycle
+// controller made on Provider p (HBEP-11, Can anything still submit). The controller names every Allocation
+// randomName(p) (internal/lifecycle): p with trailing '-' and '.' trimmed, '-', and 5 characters of [a-z0-9]; and
+// JobTag keeps the name's first 40 characters. So with a = trimmed p + "-", n fits when it has min(40, len(a)+5)
+// characters, begins with the first min(40, len(a)) characters of a, and every character after them is in [a-z0-9].
+func fitsProvider(n, p string) bool {
+	a := strings.TrimRight(p, "-.") + "-"
+	k := min(40, len(a))
+	if len(n) != min(40, len(a)+5) || !strings.HasPrefix(n, a[:k]) {
+		return false
+	}
+	for _, c := range n[k:] {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// providerPrefix is the start of the Provider name an Allocation-name part was made from: the part with its final
+// "-" and 5 characters dropped, or, for a part cut at 40, the part itself (a prefix of the name).
+func providerPrefix(n string) string {
+	if len(n) < 40 && len(n) > 6 && n[len(n)-6] == '-' {
+		return n[:len(n)-6]
+	}
+	return n
+}
 
 // allocationIsLive says whether an Allocation is live: unless its phase is Ended, Failed, Lost or Refused and no
 // job of it is completing. An Allocation with no phase yet, Submitting, SubmissionUnknown, Held, Pending or
@@ -529,7 +601,8 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 	// whose profile is missing, or whose kind cannot be told because the profiles were not read, is read as a
 	// cluster Provider, and its read then fails and says why: never skipped as managed.
 	var provs v1alpha1.ProviderList
-	if err := c.List(ctx, &provs); err != nil {
+	err := c.List(ctx, &provs)
+	if err != nil {
 		notRead("the Providers were not read: %v", err)
 	}
 	r.Seen.Providers = len(provs.Items)
@@ -540,6 +613,58 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 	kinds := map[string]v1alpha1.PlatformKind{}
 	for i := range profiles.Items {
 		kinds[profiles.Items[i].Name] = profiles.Items[i].Spec.ProviderKind
+	}
+
+	// The Providers this stack has had: today's, and those the accounting records name. A tag-shaped job that
+	// matches no Allocation is another stack's only when both reads are whole and its name part fits none of them.
+	// A record that does not parse might name a Provider, so it counts as the records not read. These reads alone
+	// never make the verdict UNKNOWN: they only decide whether such a job can be called another stack's.
+	providersRead := err == nil
+	known := map[string]string{} // Provider name -> how this stack had it: "current" or "recorded"
+	for i := range provs.Items {
+		known[provs.Items[i].Name] = "current"
+	}
+	var revs appsv1.ControllerRevisionList
+	if lerr := c.List(ctx, &revs, client.MatchingLabels{v1alpha1.LabelRecord: v1alpha1.RecordAccounting}); lerr != nil {
+		r.Records.Error = "the accounting records were not listed: " + lerr.Error()
+	} else {
+		r.Records.Read = true
+		recorded := map[string]bool{}
+		for _, cr := range revs.Items {
+			rec, perr := accounting.ParseRecord(cr)
+			if perr != nil || rec.Data.Provider == "" {
+				r.Records.Read = false
+				r.Records.Error = fmt.Sprintf("the accounting record %s/%s could not be read", cr.Namespace, cr.Name)
+				continue
+			}
+			recorded[rec.Data.Provider] = true
+			if _, ok := known[rec.Data.Provider]; !ok {
+				known[rec.Data.Provider] = "recorded"
+			}
+		}
+		for name := range recorded {
+			r.Records.Providers = append(r.Records.Providers, name)
+		}
+		sort.Strings(r.Records.Providers)
+	}
+	// fitting is the first of this stack's Providers that a name part fits, current ones before recorded ones.
+	fitting := func(n string) (string, string) {
+		names := make([]string, 0, len(known))
+		for name := range known {
+			names = append(names, name)
+		}
+		sort.Slice(names, func(i, j int) bool {
+			if known[names[i]] != known[names[j]] {
+				return known[names[i]] == "current"
+			}
+			return names[i] < names[j]
+		})
+		for _, name := range names {
+			if fitsProvider(n, name) {
+				return name, known[name]
+			}
+		}
+		return "", ""
 	}
 	sort.Slice(provs.Items, func(i, j int) bool { return provs.Items[i].Name < provs.Items[j].Name })
 	for i := range provs.Items {
@@ -569,14 +694,34 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 				continue
 			}
 			if tagShape.MatchString(j.Name) && cj.Live {
-				cp.Unmatched = append(cp.Unmatched, cj)
-				notRead("job %s on Provider %s is live, named like a job tag (%s) and matches none of the stack's Allocations: it may be this stack's job whose Allocation is gone, or another stack's", j.ID, p.Name, j.Name)
+				n := allocationNamePart(j.Name)
+				prov, how := fitting(n)
+				switch {
+				case !providersRead || !r.Records.Read:
+					cp.Unmatched = append(cp.Unmatched, cj)
+					why := r.Records.Error
+					if !providersRead {
+						why = "the Providers were not read"
+					}
+					notRead("job %s on Provider %s is live, named like a job tag (%s) and matches none of the stack's Allocations, and whether it is another stack's cannot be told: %s", j.ID, p.Name, j.Name, why)
+				case prov != "":
+					cp.Unmatched = append(cp.Unmatched, cj)
+					had := "a Provider of this stack"
+					if how == "recorded" {
+						had = "a Provider this stack had (an accounting record names it)"
+					}
+					notRead("job %s on Provider %s is live, named like a job tag (%s) whose Allocation name fits %s, %s, and matches none of the stack's Allocations: it may be this stack's job whose Allocation is gone", j.ID, p.Name, j.Name, prov, had)
+				default:
+					cj.ProviderPrefix = providerPrefix(n)
+					cp.Foreign = append(cp.Foreign, cj)
+				}
 				continue
 			}
 			cp.Ignored++
 		}
 		sortJobs(cp.Jobs)
 		sortJobs(cp.Unmatched)
+		sortJobs(cp.Foreign)
 		r.Providers = append(r.Providers, cp)
 	}
 	return finishCanSubmit(r, unknown)
@@ -692,15 +837,23 @@ func printCanSubmit(w io.Writer, r *canSubmitReport) {
 					live++
 				}
 			}
-			fmt.Fprintf(w, "  %s (cluster): queue read, %d job(s) listed, %d of the stack (%d live), %d tag-shaped live and unmatched, %d ignored\n",
-				p.Name, p.Listed, len(p.Jobs), live, len(p.Unmatched), p.Ignored)
+			fmt.Fprintf(w, "  %s (cluster): queue read, %d job(s) listed, %d of the stack (%d live), %d tag-shaped live and unmatched, %d of another stack, %d ignored\n",
+				p.Name, p.Listed, len(p.Jobs), live, len(p.Unmatched), len(p.Foreign), p.Ignored)
 			for _, j := range p.Jobs {
 				fmt.Fprintf(w, "    job %s %s: %s, %s (Allocation %s)\n", j.ID, j.Name, strings.Join(j.State, ","), liveText(j.Live), j.Allocation)
 			}
 			for _, j := range p.Unmatched {
 				fmt.Fprintf(w, "    UNMATCHED job %s %s: %s\n", j.ID, j.Name, strings.Join(j.State, ","))
 			}
+			for _, j := range p.Foreign {
+				fmt.Fprintf(w, "    another stack's job %s %s: %s (its Allocation name fits no Provider of this stack: Provider %s…, not counted)\n", j.ID, j.Name, strings.Join(j.State, ","), j.ProviderPrefix)
+			}
 		}
+	}
+	if r.Records.Read {
+		fmt.Fprintf(w, "accounting records: read; Providers this stack has had: %s\n", cmp.Or(strings.Join(r.Records.Providers, ", "), "none recorded"))
+	} else {
+		fmt.Fprintf(w, "accounting records: NOT read (%s): no tag-shaped job is called another stack's\n", r.Records.Error)
 	}
 	if len(r.Operations) > 0 {
 		fmt.Fprintf(w, "Operations confirmed and not finished (information): %d\n", len(r.Operations))
