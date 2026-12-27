@@ -475,13 +475,19 @@ func fitsProvider(n, p string) bool {
 	return true
 }
 
-// providerPrefix is the start of the Provider name an Allocation-name part was made from: the part with its final
-// "-" and 5 characters dropped, or, for a part cut at 40, the part itself (a prefix of the name).
+// providerPrefix is the start of the Provider name an Allocation-name part was made from (HBEP-11, Can anything still
+// submit): the part less a final "-" and 5 characters of [a-z0-9] when it is shorter than 40 characters and ends so, else
+// the part itself, a start of a Provider name.
 func providerPrefix(n string) string {
-	if len(n) < 40 && len(n) > 6 && n[len(n)-6] == '-' {
-		return n[:len(n)-6]
+	if len(n) >= 40 || len(n) < 7 || n[len(n)-6] != '-' {
+		return n
 	}
-	return n
+	for _, c := range n[len(n)-5:] {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return n
+		}
+	}
+	return n[:len(n)-6]
 }
 
 // allocationIsLive says whether an Allocation is live: unless its phase is Ended, Failed, Lost or Refused and no

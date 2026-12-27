@@ -71,11 +71,13 @@ type csRunner struct {
 	*fakeslurm.Session
 	t      *testing.T
 	states map[string][]string
+	// noSubmit names jobs whose submit time the listing leaves out, as a listing that gives none.
+	noSubmit map[string]bool
 }
 
 func (r *csRunner) Run(ctx context.Context, cmd slurm.Command) (slurm.Result, error) {
 	res, err := r.Session.Run(ctx, cmd)
-	if err != nil || len(r.states) == 0 || !strings.HasPrefix(cmd.Line, "squeue ") {
+	if err != nil || (len(r.states) == 0 && len(r.noSubmit) == 0) || !strings.HasPrefix(cmd.Line, "squeue ") {
 		return res, err
 	}
 	var doc map[string]any
@@ -91,6 +93,9 @@ func (r *csRunner) Run(ctx context.Context, cmd slurm.Command) (slurm.Result, er
 				l[i] = s
 			}
 			job["job_state"] = l
+		}
+		if r.noSubmit[job["name"].(string)] {
+			delete(job, "submit_time")
 		}
 	}
 	out, err := json.Marshal(doc)
@@ -1573,6 +1578,7 @@ func TestCanSubmitAfterARestore(t *testing.T) {
 		{"one submitted within the skew margin after it is UNKNOWN", at(-5 * time.Minute), nil, true, 3, verdictUnknown, "the store was restored at"},
 		{"one submitted after the restore and its margin is another stack's: SAFE", at(-time.Hour), nil, true, 0, verdictSafe, ""},
 		{"an unreadable restore record keeps it UNKNOWN", nil, errors.New("the restore record does not parse"), true, 3, verdictUnknown, "whether a restore could have orphaned it cannot be told"},
+		{"one whose submit time the listing does not give is UNKNOWN, even long after the restore", at(-24 * time.Hour), nil, true, 3, verdictUnknown, "its submit time is unknown"},
 		{"a restore alone, with no such job, leaves SAFE", at(time.Hour), nil, false, 0, verdictSafe, ""},
 	}
 	for _, c := range cases {
@@ -1581,6 +1587,12 @@ func TestCanSubmitAfterARestore(t *testing.T) {
 			w.restore, w.restoreErr = c.restore, c.restoreErr
 			if c.withJob {
 				w.submit(csMain, foreign, jobRunning)
+			}
+			if strings.Contains(c.reason, "submit time is unknown") {
+				if w.runners[csMain].noSubmit == nil {
+					w.runners[csMain].noSubmit = map[string]bool{}
+				}
+				w.runners[csMain].noSubmit[foreign] = true
 			}
 			r := w.run()
 			r.wantExit(t, c.exit, c.verdict)
@@ -1652,6 +1664,27 @@ func TestCanSubmitReadsTheRestoreRecord(t *testing.T) {
 		}
 		if rec, err := restoreOf(dir); rec != nil || err == nil {
 			t.Errorf("%s: %v, %v; want an error", bad, rec, err)
+		}
+	}
+}
+
+// The Provider prefix of another stack's job is its Allocation-name part less a final "-" and 5 characters of [a-z0-9],
+// when the part is shorter than 40 characters and ends so; else the part itself (HBEP-11, Can anything still submit).
+func TestProviderPrefix(t *testing.T) {
+	forty := strings.Repeat("q", 34) + "-ab12c"
+	for n, want := range map[string]string{
+		"sano-a100-a16dq": "sano-a100", // the controller's naming
+		"elsewhere":       "elsewhere", // no final "-" and 5
+		"abc-de.fg":       "abc-de.fg", // a "." among the 5: not the controller's suffix
+		"abc-de-fg":       "abc-de-fg", // a "-" among the 5
+		"abc-AB12C":       "abc-AB12C", // not [a-z0-9]
+		"x-ab12c":         "x",         // the shortest that ends so
+		forty:             forty,       // 40 characters: cut, so the part itself
+		forty[:39]:        forty[:39],  // 39, but its final 6 are not "-" and 5
+		"p-main-x2-abcde": "p-main-x2",
+	} {
+		if got := providerPrefix(n); got != want {
+			t.Errorf("providerPrefix(%q) = %q, want %q", n, got, want)
 		}
 	}
 }
