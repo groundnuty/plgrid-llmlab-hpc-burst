@@ -811,6 +811,19 @@ type ModelDeploymentStatus struct {
 	// +optional
 	Retention *RetentionStatus `json:"retention,omitempty"`
 
+	// Ended is the deployment's recorded end (beta; HBEP-7, The recorded end): written by the lifecycle controller in
+	// the first pass that finds spec.endTime past, before that pass acts, and never cleared by the controller itself.
+	// While it is recorded the deployment stays shut down whatever spec.endTime says, until a named reopen.
+	//
+	// +optional
+	Ended *EndRecord `json:"ended,omitempty"`
+
+	// LastReopen is the recorded end's time that the last named reopen cleared: a new end is always recorded later,
+	// so the same reopen annotation never acts twice (HBEP-7, The recorded end).
+	//
+	// +optional
+	LastReopen *metav1.Time `json:"lastReopen,omitempty"`
+
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -848,3 +861,28 @@ type ModelDeploymentList struct {
 }
 
 func init() { SchemeBuilder.Register(&ModelDeployment{}, &ModelDeploymentList{}) }
+
+// EndRecord is a ModelDeployment's recorded end (beta; HBEP-7, The recorded end).
+type EndRecord struct {
+	// Time is when the end was recorded, in UTC to the second (RFC 3339). A named reopen names it exactly.
+	Time metav1.Time `json:"time"`
+
+	// Reason is what ended the deployment: EndTime, its end time passed; or ServingWindow, its one-off serving
+	// window ended, which is final.
+	//
+	// +kubebuilder:validation:Enum=EndTime;ServingWindow
+	Reason string `json:"reason"`
+
+	// EndTime is the spec.endTime that ended it, when one did.
+	//
+	// +optional
+	EndTime *metav1.Time `json:"endTime,omitempty"`
+}
+
+// The reasons of a recorded end (HBEP-7, The recorded end).
+const (
+	// EndRecordEndTime: the deployment's spec.endTime passed. A named reopen clears it.
+	EndRecordEndTime = "EndTime"
+	// EndRecordServingWindow: the deployment's one-off serving window ended. It is final: no reopen clears it.
+	EndRecordServingWindow = "ServingWindow"
+)

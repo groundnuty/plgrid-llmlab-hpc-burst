@@ -151,10 +151,7 @@ func (p *pass) retentionView(a *v1alpha1.Allocation) fateView {
 	v.heldByKeptWarm = p.md != nil && !p.md.DeletionTimestamp.IsZero() && controllerutil.ContainsFinalizer(p.md, v1alpha1.FinalizerKeptWarm)
 	v.approvedRelease = p.approvedRelease(a)
 	v.markPending = p.markPending(a)
-	if p.md != nil && p.md.Spec.EndTime != nil {
-		t := p.md.Spec.EndTime.Time
-		v.endTime = &t
-	}
+	v.endTime = endTimeOf(p.md) // the recorded end's time while one is recorded (HBEP-7, The recorded end)
 	pv := p.pvOf(a.Labels)
 	if pv != nil && pv.profile != nil {
 		v.maxIdle = pv.settings.maxIdle
