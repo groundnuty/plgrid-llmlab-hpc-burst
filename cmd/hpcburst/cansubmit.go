@@ -601,7 +601,9 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 	// Allocations, and the tags of all of them: a job is matched against every Allocation of the stack, whichever
 	// Provider the Allocation names, since a tag is unique to its Allocation.
 	var allocs v1alpha1.AllocationList
+	allocsRead := true
 	if err := c.List(ctx, &allocs); err != nil {
+		allocsRead = false
 		notRead("the Allocations were not read: %v", err)
 	}
 	r.Seen.Allocations = len(allocs.Items)
@@ -755,10 +757,15 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 				n := allocationNamePart(j.Name)
 				prov, how := fitting(n)
 				switch {
-				case !providersRead || !r.Records.Read:
+				case !allocsRead || !providersRead || !r.Records.Read:
+					// Another stack's needs a job shown to match none of the stack's Allocations, and to fit none of its
+					// Providers: with the Allocations, the Providers or the records not read whole, neither is shown.
 					cp.Unmatched = append(cp.Unmatched, cj)
 					why := r.Records.Error
-					if !providersRead {
+					switch {
+					case !allocsRead:
+						why = "the Allocations were not read"
+					case !providersRead:
 						why = "the Providers were not read"
 					}
 					notRead("job %s on Provider %s is live, named like a job tag (%s) and matches none of the stack's Allocations, and whether it is another stack's cannot be told: %s", j.ID, p.Name, j.Name, why)

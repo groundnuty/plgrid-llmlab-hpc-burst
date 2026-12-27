@@ -1517,16 +1517,7 @@ func TestFitsProviderIsTheControllersNaming(t *testing.T) {
 		if !fitsProvider(real, p) {
 			t.Errorf("Provider %q (%d): its real name part %q does not fit", p, len(p), real)
 		}
-		var off []string
-		if len(real) < 40 {
-			off = append(off, real+"x")                             // a character longer
-			off = append(off, real[:len(real)-1])                   // a character shorter
-			off = append(off, named(p, "a1-2c"), named(p, "a1.2c")) // a '-' or '.' in the 5-character tail
-		}
-		if len(real) == 40 && len(strings.TrimRight(p, "-.")) < 39 {
-			off = append(off, named(p, "a1-2c")) // the tail kept by the cut holds the '-'
-		}
-		off = append(off, "z"+real[1:]) // the first character changed
+		off := fitBoundaryOffs(p, real)
 		for _, n := range off {
 			if n != real && fitsProvider(n, p) {
 				t.Errorf("Provider %q (%d): %q fits, and the controller cannot make it", p, len(p), n)
@@ -1540,6 +1531,79 @@ func TestFitsProviderIsTheControllersNaming(t *testing.T) {
 	// A proper-prefix Provider name: this stack's sano against another stack's sano-a100.
 	if fitsProvider(named("sano-a100", "a16dq"), "sano") {
 		t.Error("sano-a100's Allocation name fits sano")
+	}
+}
+
+// fitBoundaryOffs are the name parts a character off the real one that the controller cannot make on p (HBEP-11's test plan): one a
+// character longer (only below 40: a longer one has no tag's shape), one a character shorter, one with a '-' and one with a '.' in the
+// 5-character tail where the cut at 40 keeps at least 3 of its characters, and one with its first character changed.
+func fitBoundaryOffs(p, real string) []string {
+	var off []string
+	if len(real) < 40 {
+		off = append(off, real+"x")
+	}
+	off = append(off, real[:len(real)-1])
+	if kept := 40 - (len(strings.TrimRight(p, "-.")) + 1); kept >= 3 {
+		n := func(suffix string) string { // as the controller would name it, with suffix in place of its 5 characters
+			x := strings.TrimRight(p, "-.") + "-" + suffix
+			return x[:min(40, len(x))]
+		}
+		off = append(off, n("a1-2c"), n("a1.2c"))
+	}
+	return append(off, "z"+real[1:])
+}
+
+// HBEP-11's fit boundaries through the command, on a population: a Provider of 4, 34, 35, 39, 40 and 45 characters that the
+// stack had (an accounting record names it). A tag-shaped live job with the real name part fits it, so it may be this stack's:
+// UNKNOWN. Each name part a character off fits no Provider of the stack: another stack's, and the population stays SAFE.
+func TestCanSubmitFitBoundariesThroughTheCommand(t *testing.T) {
+	q := func(k int) string { return strings.Repeat("q", k) }
+	for _, p := range []string{"sano", q(34), q(35), q(39), q(40), q(45)} {
+		real := (p + "-a1b2c")[:min(40, len(p)+6)]
+		run := func(t *testing.T, n string) csResult {
+			w, _ := csBase(t, jobEnded)
+			w.add(acctRecord(csNs2, "acct-boundary", recJSON(p, csPart, 60, "")))
+			w.submit(csMain, v1alpha1.JobTag("their-ns", n, "uid-boundary"), jobRunning)
+			return w.run()
+		}
+		t.Run(fmt.Sprintf("%d characters, the real name part", len(p)), func(t *testing.T) {
+			r := run(t, real)
+			r.wantExit(t, 3, verdictUnknown)
+			if k := r.reasons(verdictUnknown); len(k) != 1 || !strings.Contains(k[0], "fits "+p+", a Provider this stack had") {
+				t.Errorf("unknown reasons %q, want one saying it fits %s", k, p)
+			}
+		})
+		for _, n := range fitBoundaryOffs(p, real) {
+			t.Run(fmt.Sprintf("%d characters, %q", len(p), n), func(t *testing.T) {
+				r := run(t, n)
+				r.wantExit(t, 0, verdictSafe)
+				if f := r.provider(csMain).Foreign; len(f) != 1 {
+					t.Errorf("foreign %+v, want the job a character off as another stack's", f)
+				}
+			})
+		}
+	}
+}
+
+// With the Allocations not read, no job is shown to match none of them, so none is another stack's: the foreign job stays unmatched,
+// and the verdict is UNKNOWN.
+func TestCanSubmitWithTheAllocationsUnreadNoJobIsAnotherStacks(t *testing.T) {
+	foreign := v1alpha1.JobTag("their-ns", "sano-a100-a16dq", "uid-theirs")
+	w, _ := csBase(t, jobEnded)
+	w.listFail["AllocationList"] = errors.New("the API refuses the list")
+	w.submit(csMain, foreign, jobRunning)
+	r := w.run()
+	r.wantExit(t, 3, verdictUnknown)
+	p := r.provider(csMain)
+	if len(p.Foreign) != 0 || len(p.Unmatched) != 1 || p.Unmatched[0].Name != foreign {
+		t.Errorf("foreign %+v, unmatched %+v; want the job unmatched", p.Foreign, p.Unmatched)
+	}
+	found := false
+	for _, k := range r.reasons(verdictUnknown) {
+		found = found || (strings.Contains(k, foreign) && strings.Contains(k, "the Allocations were not read"))
+	}
+	if !found {
+		t.Errorf("unknown reasons %q, want one naming %s and the Allocations not read", r.reasons(verdictUnknown), foreign)
 	}
 }
 
