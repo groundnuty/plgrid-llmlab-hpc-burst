@@ -404,6 +404,23 @@ const EventReasonShapesFit = "ShapesFit"
 // hold lifts, saying what lifted it (HBEP-7, Health and restarts, The crash-loop hold).
 const EventReasonCrashLoopHoldLifted = "CrashLoopHoldLifted"
 
+// EventReasonEarlyHandover is the replaced event the lifecycle controller raises on a ModelDeployment when a Provider's
+// fair-share cap drains a primary early, its replacement ready: it names the Provider, our running GPUs there, the cap
+// and the oldest wait (beta; HBEP-7, Fair yielding, The surface).
+const EventReasonEarlyHandover = "EarlyHandover"
+
+// ReasonFairShareStale is the degraded event raised on a ModelDeployment with an Allocation on a Provider whose
+// fair-share cap stands aside because the last good pending-queue read, which shows another user waiting long enough,
+// is older than three poll intervals: contention is unknown, which never applies the cap (HBEP-7, Fair yielding,
+// Unknown).
+const ReasonFairShareStale = "FairShareStale"
+
+// ReasonFairShareUnfreeable is the degraded event raised on a ModelDeployment that holds running GPUs on a Provider
+// whose fair-share cap is in force and over, but which the cap may not free: its retention sets neither
+// releaseForFairShare nor ReleaseWhenIdle (HBEP-7, Fair yielding, The cap's release). It names the GPUs it holds and how
+// many the cap is over by; an approved Release Operation may still release them.
+const ReasonFairShareUnfreeable = "FairShareUnfreeable"
+
 // EventReasonReopened is the ready event the lifecycle controller raises on a ModelDeployment when a named reopen clears
 // its recorded end (beta; HBEP-7, The recorded end).
 const EventReasonReopened = "Reopened"

@@ -159,6 +159,18 @@ var guideNames = map[string]string{
 	"Keep":            string(v1alpha1.RetentionKeep),
 	"ReleaseWhenIdle": string(v1alpha1.RetentionReleaseWhenIdle),
 
+	// The fair-share cap (beta; HBEP-4, The pending queue; HBEP-7, Fair yielding).
+	"ContentionUnknown":   v1alpha1.ConditionContentionUnknown,
+	"PrivateDataUnknown":  v1alpha1.ReasonPrivateDataUnknown,
+	"JobsHidden":          v1alpha1.ReasonJobsHidden,
+	"ReadFailed":          v1alpha1.ReasonReadFailed,
+	"FairShareStale":      v1alpha1.ReasonFairShareStale,
+	"FairShareUnfreeable": v1alpha1.ReasonFairShareUnfreeable,
+	"EarlyHandover":       v1alpha1.EventReasonEarlyHandover,
+	"Release":             string(v1alpha1.OperationActionRelease),
+	"Priority":            provider.PendReasonPriority,
+	"Resources":           provider.PendReasonResources,
+
 	// The event the durable log's publisher raises when the log did not take an event (HBEP-8, The
 	// durable log, When it is down).
 	"EventsNotLogged": eventcount.ReasonEventsNotLogged,

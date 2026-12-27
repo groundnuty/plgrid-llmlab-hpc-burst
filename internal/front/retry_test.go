@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/balancer"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/enginetest"
 )
 
@@ -348,10 +349,13 @@ func TestARetryWaitingInTheFIFOIsNotCutByTheFirstAttemptsIdleTimer(t *testing.T)
 		cfg:  func(c *Config) { c.IdleTimeout = Duration(idle); c.QueueTimeout = Duration(30 * time.Second) },
 		inst: func(i int, o *instanceOpts) { o.maxNumSeqs = 1 },
 	})
-	hold := make(chan struct{})
-	f.engines[1].Set(enginetest.Behaviour{Hold: hold})
-	busy := scGo(f.harness, errChatBody(scModel, false, "busy"), "x-session-id", scKeys(t, f.names, walk[1], 1)[0])
-	waitState(t, "the other Instance at its cap", func() bool { return f.engines[1].Open() == 1 })
+	// The other Instance's one slot is held by a reservation, not by a request: a request's own idle timer would fall due in the
+	// advance below, free the slot, and hand it to the retry, whose new idle timer could then fall due in the same advance (the same
+	// race as holdTheOneSlot's). A reservation has no timer.
+	other, err := f.scGroup(scDep).TryPick("", func(m string, _ balancer.Attrs) bool { return m == walk[1] })
+	if err != nil {
+		t.Fatalf("take the other Instance's one slot: %v", err)
+	}
 	f.engines[0].Set(enginetest.Behaviour{CloseBeforeHeaders: true})
 	call := scGo(f.harness, errChatBody(scModel, false, "hi"), "x-session-id", key)
 	waitState(t, "the retry waiting in the FIFO", func() bool { return len(f.engines[0].Requests()) == 1 && f.router.Status().Waiting == 1 })
@@ -359,9 +363,7 @@ func TestARetryWaitingInTheFIFOIsNotCutByTheFirstAttemptsIdleTimer(t *testing.T)
 	if doneNow(call) {
 		t.Fatal("the retry was cut while it waited in the FIFO: the first attempt's idle timer ran on")
 	}
-	f.engines[1].Set(enginetest.Behaviour{})
-	close(hold)
-	busy.wait(t)
+	other.Release()
 	resp, body := call.wait(t)
 	wantWhole(t, resp, body, walk[1])
 }

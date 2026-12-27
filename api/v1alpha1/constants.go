@@ -240,6 +240,12 @@ const CrashLoopHoldRecordPrefix = "crash-loop-hold-"
 // of the held deployment ID. A value naming no unlifted record lifts nothing (HBEP-7, The crash-loop hold).
 const AnnotationLiftCrashLoopHold = Group + "/lift-crash-loop-hold"
 
+// AnnotationFairShareStep marks the Allocation of a fair-share cap's step, and the Instance of an early handover, with
+// the Provider and the time (beta; HBEP-7, Fair yielding, The step mark). A step is in progress while a marked
+// Allocation's job is still Running, deleted or not, and no other step is taken on that Provider meanwhile. A marked
+// Allocation is never warm capacity. The lifecycle controller writes it before it drains or releases anything.
+const AnnotationFairShareStep = Group + "/fair-share-step"
+
 // AnnotationReopen, on a ModelDeployment, is the operator's named reopen of a recorded end: its value is the record's
 // time exactly (status.ended.time, RFC 3339). A value naming no recorded end, or the end the last reopen cleared, does
 // nothing; a recorded end with reason ServingWindow is final (beta; HBEP-7, The recorded end).
