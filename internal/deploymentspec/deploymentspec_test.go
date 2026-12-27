@@ -131,35 +131,3 @@ func TestServingSpecCarriesEverySourceField(t *testing.T) {
 		t.Errorf("ServingSpec:\n got %+v\nwant %+v", got, want)
 	}
 }
-
-// A windowed deployment past its window's end, as its status shows it, is shut down (ended) before the controller has
-// recorded the end, so hpcburst can-submit agrees with the controller while it is stopped (HBEP-7, The one-off serving
-// window): start + servingWindow passed, or the latest reachable end passed. Before the start it is not.
-func TestShutsDownReadsTheServingWindow(t *testing.T) {
-	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
-	at := func(t time.Time) *metav1.Time { m := metav1.NewTime(t); return &m }
-	md := func(start, latest *metav1.Time) *v1alpha1.ModelDeployment {
-		w := v1alpha1.Duration("2h")
-		m := &v1alpha1.ModelDeployment{Spec: v1alpha1.ModelDeploymentSpec{Instances: 1, ServingWindow: &w, Source: v1alpha1.ModelSource{Served: &v1alpha1.ServingSpec{}}}}
-		m.Status.ServingWindow = &v1alpha1.ServingWindowStatus{Start: start, LatestEnd: latest}
-		return m
-	}
-	cases := []struct {
-		name   string
-		md     *v1alpha1.ModelDeployment
-		down   bool
-		reason string
-	}{
-		{"before the start", md(nil, nil), false, ""},
-		{"inside the window", md(at(now.Add(-time.Hour)), nil), false, ""},
-		{"at start + window", md(at(now.Add(-2*time.Hour)), nil), true, ReasonEnded},
-		{"past the latest reachable end, inside the window", md(at(now.Add(-time.Hour)), at(now.Add(-time.Minute))), true, ReasonEnded},
-		{"the latest end ahead", md(at(now.Add(-time.Hour)), at(now.Add(time.Minute))), false, ""},
-	}
-	for _, c := range cases {
-		down, reason := ShutsDown(c.md, now)
-		if down != c.down || reason != c.reason {
-			t.Errorf("%s: ShutsDown = %t, %q; want %t, %q", c.name, down, reason, c.down, c.reason)
-		}
-	}
-}

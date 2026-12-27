@@ -10,6 +10,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 	afake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi/fake"
 	pfake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider/fake"
 )
@@ -184,6 +185,7 @@ func TestWindowNothingAfterTheEndAndTheAllocationIsGivenBack(t *testing.T) {
 	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
 	w.until(3*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
 	rec := windowEnded(rg)
+	endShown := rg.md("md").Status.ServingWindow.End
 	w.until(time.Hour, 30*time.Second, "the Allocation released", func() bool { return len(rg.allocations("md")) == 0 })
 	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) {
 		ten := v1alpha1.Duration("10h")
@@ -194,6 +196,9 @@ func TestWindowNothingAfterTheEndAndTheAllocationIsGivenBack(t *testing.T) {
 	w.run(time.Hour, time.Minute)
 	if got := windowEnded(rg); got == nil || !got.Time.Equal(&rec.Time) || got.Reason != v1alpha1.EndRecordServingWindow {
 		t.Errorf("status.ended %+v, want the first record kept", got)
+	}
+	if got := rg.md("md").Status.ServingWindow.End; got == nil || endShown == nil || !got.Equal(endShown) {
+		t.Errorf("status.servingWindow.end %v after the raise, want the end it showed when the window ended, %v", got, endShown)
 	}
 	if len(w.allocs) != 1 || rg.submissions() != 1 {
 		t.Errorf("%d Allocations, %d jobs; want one of each", len(w.allocs), rg.submissions())
@@ -206,13 +211,33 @@ func TestWindowNothingAfterTheEndAndTheAllocationIsGivenBack(t *testing.T) {
 // Early release: spec.endTime set to now during the window ends it, with reason ServingWindow (a window's end is
 // final, whatever brought it), and the Instance drains and the Allocation is released.
 func TestWindowEarlyRelease(t *testing.T) {
+	var busyFrom, busyTo time.Time
 	rg, w := windowRig(t, "10h", nil, withMaxTime(72*time.Hour))
+	rg.engine = func(string) afake.Engine {
+		return afake.Engine{Health: func(now time.Time, proc afake.Process) agentapi.Health {
+			h := afake.DefaultHealth(now, proc)
+			if !busyFrom.IsZero() && !now.Before(busyFrom) && now.Before(busyTo) {
+				h.RunningRequests, h.GeneratedTokens = agentapi.Int64(4), agentapi.Int64(now.Unix())
+			}
+			return h
+		}}
+	}
 	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
 	w.run(20*time.Minute, time.Minute)
+	busyFrom, busyTo = rg.clock.Now(), rg.clock.Now().Add(10*time.Minute) // requests in flight at the early end
 	setEndTime(rg, rg.clock.Now())
 	w.until(time.Minute, 10*time.Second, "the end", func() bool { return windowEnded(rg) != nil })
 	if rec := windowEnded(rg); rec.Reason != v1alpha1.EndRecordServingWindow {
 		t.Errorf("status.ended %+v, want reason ServingWindow: an early end time ends a window for good", rec)
+	}
+	name := rg.instances("md")[0].Name
+	w.run(5*time.Minute, 10*time.Second)
+	if in := rg.instance(name); in.Status.Phase != v1alpha1.InstanceDraining || len(rg.allocations("md")) != 1 {
+		t.Fatalf("5 min into the requests: Instance %s, %d Allocations; want draining on its Allocation: the requests finish", in.Status.Phase, len(rg.allocations("md")))
+	}
+	w.until(15*time.Minute, 10*time.Second, "the drain finished", func() bool { return rg.instance(name).Status.Phase == v1alpha1.InstanceEnded })
+	if in := rg.instance(name); in.Status.EndReason != v1alpha1.ReasonDrained || in.Status.EndTime.Time.Before(busyTo) {
+		t.Errorf("the Instance ended %s at %s, want Drained once the requests finished at %s", in.Status.EndReason, in.Status.EndTime.Format(time.TimeOnly), busyTo.Format(time.TimeOnly))
 	}
 	w.until(time.Hour, 30*time.Second, "the Allocation released", func() bool { return len(rg.allocations("md")) == 0 })
 	if len(w.allocs) != 1 {
@@ -282,13 +307,17 @@ func TestWindowEventsAndTheRequeue(t *testing.T) {
 		return s != nil && s.Start != nil
 	})
 	end := rg.md("md").Status.ServingWindow.End.Time
-	// The pass asks for its next run no later than WindowEnding's time, an hour before the end.
-	res, err := rg.r.Reconcile(rg.ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rigNS, Name: "md"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if due := end.Add(-time.Hour).Sub(rg.clock.Now()); res.RequeueAfter > due+time.Second {
-		t.Errorf("requeue after %s, want no later than %s, WindowEnding's time", res.RequeueAfter, due)
+	// The pass asks for its next run at WindowEnding's time and at the end, to the second: a few seconds before each,
+	// the requeue is what is left, under maxRequeue's 30 s.
+	for _, at := range []time.Time{end.Add(-time.Hour), end} {
+		w.until(3*time.Hour, 10*time.Second, "15 s before "+at.Format(time.TimeOnly), func() bool { return !rg.clock.Now().Before(at.Add(-15 * time.Second)) })
+		res, err := rg.r.Reconcile(rg.ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rigNS, Name: "md"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if due := at.Sub(rg.clock.Now()); due <= 0 || res.RequeueAfter > due+time.Second {
+			t.Errorf("at %s: requeue after %s, want at most %s, the time left to %s", rg.clock.Now().Format(time.TimeOnly), res.RequeueAfter, due, at.Format(time.TimeOnly))
+		}
 	}
 	w.until(3*time.Hour, time.Minute, "the end", func() bool { return windowEnded(rg) != nil })
 	if n := len(rg.rec.Find(eventReady, v1alpha1.EventReasonWindowStarted)); n != 1 {
@@ -449,5 +478,117 @@ func TestWindowKeepUntilIsTheEffectiveEnd(t *testing.T) {
 	md.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(rigStart.Add(2 * time.Hour)), Reason: v1alpha1.EndRecordServingWindow}
 	if got := endTimeOf(md); got == nil || !got.Equal(rigStart.Add(2*time.Hour)) {
 		t.Errorf("endTimeOf once the end is recorded = %v, want the record's time", got)
+	}
+}
+
+// An Instance of an earlier deployment of the same name, still draining when the deployment is recreated with a
+// window, gives the new one no start and no end: the new deployment's window starts at its own first ready. It fails a
+// window read from the old Instance, which would start the new window at the old ready, or end it at once.
+func TestWindowARecreatedDeploymentTakesNothingFromTheOldInstance(t *testing.T) {
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	w.run(90*time.Minute, time.Minute) // the old window is 30 min from its end
+	old := rg.instances("md")[0]
+	if err := rg.c.Delete(rg.ctx, rg.md("md")); err != nil {
+		t.Fatal(err)
+	}
+	md := mdSpec("md")
+	d := v1alpha1.Duration("2h")
+	md.Spec.ServingWindow = &d
+	rg.create(md) // a new UID, the same name; the old Instance stays, owned by the old UID
+	w.until(time.Hour, 10*time.Second, "the new deployment's first ready", func() bool {
+		for _, in := range rg.instances("md") {
+			if in.Name != old.Name && in.Status.ReadyTime != nil {
+				return true
+			}
+		}
+		return false
+	})
+	var fresh time.Time
+	for _, in := range rg.instances("md") {
+		if in.Name != old.Name && in.Status.ReadyTime != nil {
+			fresh = in.Status.ReadyTime.Time
+		}
+	}
+	if start := windowStartOf(t, rg); !start.Equal(fresh) || start.Equal(old.Status.ReadyTime.Time) {
+		t.Errorf("the new window started at %s, want its own first ready %s, not the old one's %s", start.Format(time.RFC3339), fresh.Format(time.RFC3339), old.Status.ReadyTime.Format(time.RFC3339))
+	}
+	w.run(time.Hour, time.Minute)
+	if rec := windowEnded(rg); rec != nil {
+		t.Errorf("status.ended %+v an hour into the new window, want none", rec)
+	}
+}
+
+// A stale status.servingWindow.latestEnd ends nothing: it is written each pass for display and never read back. With
+// the live drain start days away, a latestEnd set in the past records no end and drains nothing. It fails a latest end
+// read from status, which would end the window at a drain start the hard end has since moved past.
+func TestWindowAStaleLatestEndEndsNothing(t *testing.T) {
+	rg, w := windowRig(t, "10h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	md := rg.md("md")
+	past := metav1.NewTime(rg.clock.Now().Add(-time.Minute))
+	md.Status.ServingWindow.LatestEnd, md.Status.ServingWindow.End = &past, &past
+	if err := rg.c.Status().Update(rg.ctx, md); err != nil {
+		t.Fatal(err)
+	}
+	rg.reconcileAll()
+	if rec := windowEnded(rg); rec != nil {
+		t.Fatalf("status.ended %+v after a stale latestEnd, want none", rec)
+	}
+	if n := rg.readyCount("md"); n != 1 {
+		t.Errorf("%d ready Instances, want the one serving on", n)
+	}
+	if s := rg.md("md").Status.ServingWindow; s.LatestEnd == nil || !s.LatestEnd.After(rg.clock.Now().Add(24*time.Hour)) {
+		t.Errorf("status.servingWindow.latestEnd %v, want the live drain start, days away", s.LatestEnd)
+	}
+}
+
+// A hard end that moves earlier and is reached between two passes (the job ended at it): the pass records the window's
+// end from the Allocation's hard end before step 5 ends the Instance, so step 7 creates nothing. It fails a latest end
+// read from the Instance's lease end before copyLeaseEnd, which records nothing and lets step 7 replace the drained
+// Instance.
+func TestWindowAHardEndReachedBetweenPassesEndsTheWindowFirst(t *testing.T) {
+	rg, w := windowRig(t, "10h", nil, withMaxTime(72*time.Hour))
+	w.until(time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	w.run(10*time.Minute, time.Minute)
+	a := rg.allocations("md")[0]
+	he := metav1.NewTime(rg.clock.Now().Add(-time.Minute))
+	a.Status.AtProvider.HardEnd = &he
+	a.Status.AtProvider.Phase = v1alpha1.AllocationEnded
+	if err := rg.c.Status().Update(rg.ctx, &a); err != nil {
+		t.Fatal(err)
+	}
+	rg.reconcileAll() // no Provider sync: the pass sees the moved hard end and the ended job
+	rec := windowEnded(rg)
+	if rec == nil || rec.Reason != v1alpha1.EndRecordServingWindow {
+		t.Fatalf("status.ended %+v, want the window's end recorded", rec)
+	}
+	if n := len(rg.allocations("md")); n != 1 || rg.submissions() != 1 {
+		t.Errorf("%d Allocations, %d jobs after the pass; want one of each: nothing replaces the drained Instance", n, rg.submissions())
+	}
+}
+
+// The remainder is held to the measured start-to-ready time after the first Instance is gone: with a 40 min start
+// (measured over 30 min, the default), the first job fails early and is replaced; the replacement fails 33 min before
+// the end, after the first Instance's record was deleted (restart.window), and is not replaced. It fails a remainder
+// held to the default once the first Instance is gone.
+func TestWindowTheRemainderUsesTheMeasuredTimeAfterATombstone(t *testing.T) {
+	f1, f2 := time.Hour, 3*time.Hour+7*time.Minute
+	rg, w := windowRig(t, "4h", nil, withMaxTime(72*time.Hour))
+	rg.engine = func(string) afake.Engine { return afake.Engine{StartDelay: 40 * time.Minute} }
+	rg.batch.Enqueue(pfake.Script{FailAfter: &f1}, pfake.Script{FailAfter: &f2})
+	w.until(2*time.Hour, 30*time.Second, "the first ready", func() bool { return rg.readyCount("md") >= 1 })
+	first := rg.instances("md")[0]
+	if s2r := startToReady(rg.md("md"), v1alpha1.AcceleratorClass{GPUModel: rigGPU, CPUArch: rigArch}); s2r <= 35*time.Minute {
+		t.Fatalf("the measured start-to-ready time is %s, want over 35 min for the case to hold", s2r)
+	}
+	w.until(5*time.Hour, time.Minute, "the window's end", func() bool { return windowEnded(rg) != nil })
+	for _, in := range rg.instances("md") {
+		if in.Name == first.Name {
+			t.Fatalf("the first Instance's record still exists: the case needs it deleted")
+		}
+	}
+	if len(w.allocs) != 2 || rg.submissions() != 2 {
+		t.Errorf("%d Allocations, %d jobs; want two of each: the replacement's failure 33 min before the end, under a 40 min start, is not replaced", len(w.allocs), rg.submissions())
 	}
 }
