@@ -2148,6 +2148,11 @@ func (in *PlatformProfileSpec) DeepCopyInto(out *PlatformProfileSpec) {
 		*out = new(bool)
 		**out = **in
 	}
+	if in.PrivateData != nil {
+		in, out := &in.PrivateData, &out.PrivateData
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.DrainWindow != nil {
 		in, out := &in.DrainWindow, &out.DrainWindow
 		*out = new(Duration)

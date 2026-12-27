@@ -1,48 +1,98 @@
 package providerctl
 
 import (
+	"context"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
 
-// The pending queue's cadence (HBEP-4, The Slurm dialect, The pending queue; Provider status, contention). The status
-// loop runs more often than once per poll interval (keeper wake-ups, SyncStatus), so the read keeps its own clock: one
-// read per poll interval. The status's contention is rewritten when the aggregates change, and otherwise its read time
-// at most once per v1alpha1.ProviderPollInterval, as lastSuccessfulStatusRead is (statusRefresh): a reader judges a
-// read stale only after three of those (HBEP-7, Fair yielding, Unknown), so a read time up to one interval old never
-// looks stale, and a Provider that reads but finds nothing new is not rewritten at every pass.
+// The pending-queue read in the status loop (HBEP-4, The Slurm dialect, The pending queue; Provider status,
+// contention). Only a Provider with fairShare reads, and only on a platform whose privateData is measured and does
+// not list jobs; the read keeps its own clock, one per poll interval. Only counts and times reach the status, and
+// nothing of the read is logged.
 
-// contentionReadDue reports whether the pending-queue read is due at now, the last one having been tried at last
-// (zero before the first): one per interval.
-func contentionReadDue(last, now time.Time, interval time.Duration) bool {
-	return last.IsZero() || now.Sub(last) >= interval
+// contentionMode is what a pass does with the status's contention and ContentionUnknown.
+type contentionMode int
+
+const (
+	// contentionLeave: the profile could not be read, so nothing is known about the setting: the status stays.
+	contentionLeave contentionMode = iota
+	// contentionOff: the Provider has no fairShare: no read, no contention, no condition.
+	contentionOff
+	// contentionUnknown: no good read can be trusted (ContentionUnknown, with reason and message).
+	contentionUnknown
+	// contentionKnown: the last read was good; read says whether this pass made one (waiting, at).
+	contentionKnown
+)
+
+type contentionPass struct {
+	mode            contentionMode
+	reason, message string
+	read            bool
+	waiting         provider.Waiting
+	at              time.Time
 }
 
-// nextContention is the status's contention after a good read that found w at now, given what the status holds
-// (prev, nil before the first good read); changed says whether it differs from prev. A read that found the same
-// aggregates moves the read time only once it is a ProviderPollInterval old.
-func nextContention(prev *v1alpha1.Contention, w provider.Waiting, now time.Time) (*v1alpha1.Contention, bool) {
-	next := &v1alpha1.Contention{OthersWaiting: w.Others, ReadTime: metav1.NewTime(now.UTC().Truncate(time.Second))}
-	if w.OldestSince != nil {
-		t := metav1.NewTime(w.OldestSince.UTC().Truncate(time.Second))
-		next.OldestWaitingSince = &t
-	}
-	if prev == nil || prev.OthersWaiting != next.OthersWaiting || !sameTime(prev.OldestWaitingSince, next.OldestWaitingSince) {
-		return next, true
-	}
-	if now.Sub(prev.ReadTime.Time) >= v1alpha1.ProviderPollInterval {
-		return next, true
-	}
-	return prev, false
+// contentionState is the status loop's memory of the read: when it was last tried, and its error.
+type contentionState struct {
+	last time.Time
+	err  error
 }
 
-func sameTime(a, b *metav1.Time) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
+// readContention decides this pass's contention, making the read when it is due. v and p are the pass's validated
+// settings and Platform; cfgErr is the profile's error.
+func (l *statusLoop) readContention(ctx context.Context, v slurm.Validated, p Platform, cfgErr error) contentionPass {
+	if cfgErr != nil || p == nil {
+		return contentionPass{mode: contentionLeave}
 	}
-	return a.Equal(b)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if v.Settings.FairShare == nil {
+		l.cont = contentionState{}
+		return contentionPass{mode: contentionOff}
+	}
+	if reason, msg := provider.ContentionUnknowable(v.Profile.Spec); reason != "" {
+		l.cont = contentionState{} // a platform that becomes readable is read at once
+		return contentionPass{mode: contentionUnknown, reason: reason, message: msg}
+	}
+	now := l.s.o.Clock.Now()
+	cp := contentionPass{mode: contentionKnown}
+	if provider.ContentionReadDue(l.cont.last, now, l.s.o.PollInterval) {
+		l.cont.last = now
+		w, err := p.ReadWaiting(ctx)
+		l.cont.err = err
+		if err == nil {
+			cp.read, cp.waiting, cp.at = true, w, now
+		}
+	}
+	if l.cont.err != nil {
+		return contentionPass{mode: contentionUnknown, reason: v1alpha1.ReasonReadFailed,
+			message: "the last pending-queue read failed: " + truncate(l.cont.err.Error()) + "; contention is unknown and the fair-share cap is not applied"}
+	}
+	return cp
+}
+
+// applyContention writes cp into the status: the contention and the ContentionUnknown condition.
+func applyContention(st *v1alpha1.ProviderStatus, cp contentionPass, set func(string, metav1.ConditionStatus, string, string)) {
+	switch cp.mode {
+	case contentionOff:
+		apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
+		st.Contention = nil
+	case contentionUnknown:
+		set(v1alpha1.ConditionContentionUnknown, metav1.ConditionTrue, cp.reason, cp.message)
+		if cp.reason != v1alpha1.ReasonReadFailed {
+			st.Contention = nil // no read is made: nothing of an earlier read stands
+		}
+	case contentionKnown:
+		apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
+		if cp.read {
+			st.Contention, _ = provider.NextContention(st.Contention, cp.waiting, cp.at)
+		}
+	}
 }

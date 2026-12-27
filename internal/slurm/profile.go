@@ -95,7 +95,7 @@ func (r *ProfileReader) Read(ctx context.Context, name string) (Validated, error
 
 	v := Validated{Settings: provider.Settings{
 		Provider: prov.Name, Account: prov.Spec.Account, Grant: prov.Spec.Grant, QOS: prov.Spec.QOS, StagingDir: prov.Spec.StagingDir,
-		Labels: prov.Labels,
+		Labels: prov.Labels, FairShare: prov.Spec.FairShare.DeepCopy(),
 	}}
 	if ref := prov.Spec.CredentialsRef; ref != nil {
 		v.Settings.CredentialsFile = ref.File

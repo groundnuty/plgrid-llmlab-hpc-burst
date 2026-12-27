@@ -684,6 +684,23 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              privateData:
+                description: |-
+                  PrivateData is the platform's Slurm PrivateData, as `scontrol show config` prints it: a list of the kinds of
+                  data hidden from users who are not operators, or ["none"] when nothing is (HBEP-4, Platform profile schema; HBEP-7,
+                  Fair yielding). Absent means not measured. A Provider with fairShare reads its partition's pending queue only when
+                  this is present and does not list jobs: absent, or listing jobs, other users' jobs may be hidden from us, a
+                  hidden queue reads exactly like an empty one, and contention is unknown (the condition ContentionUnknown, with
+                  reason PrivateDataUnknown or JobsHidden), which never applies the cap.
+                items:
+                  maxLength: 32
+                  minLength: 1
+                  pattern: ^[a-z]+$
+                  type: string
+                maxItems: 16
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
               profile:
                 description: |-
                   Profile is the rest of the profile, untyped: the facts that are not typed

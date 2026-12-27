@@ -236,3 +236,24 @@ func TestProviderQOS(t *testing.T) {
 	long.Spec.QOS = strings.Repeat("q", 65)
 	requireRefused(t, c.Create(bg(), long), "qos")
 }
+
+// A Provider's fairShare (HBEP-4, Provider settings): maxGPUsWhileOthersWait at least 1, othersWaitAfter a duration,
+// earlyHandoverWithin optional, with no schema default (the controller applies 24 h), so the stored object keeps what
+// was written.
+func TestProviderFairShare(t *testing.T) {
+	p := newProvider(uniq("prov"))
+	p.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 8, OthersWaitAfter: "60m"}
+	must(t, c.Create(bg(), p), "create a Provider with fairShare")
+	cleanup(t, p)
+	var got v1alpha1.Provider
+	must(t, c.Get(bg(), client.ObjectKeyFromObject(p), &got), "read back")
+	if got.Spec.FairShare == nil || got.Spec.FairShare.MaxGPUsWhileOthersWait != 8 || got.Spec.FairShare.OthersWaitAfter != "60m" || got.Spec.FairShare.EarlyHandoverWithin != nil {
+		t.Errorf("fairShare read back as %+v, want 8 GPUs, 60m and no earlyHandoverWithin", got.Spec.FairShare)
+	}
+	zero := newProvider(uniq("prov"))
+	zero.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 0, OthersWaitAfter: "60m"}
+	requireRefused(t, c.Create(bg(), zero), "maxGPUsWhileOthersWait")
+	bad := newProvider(uniq("prov"))
+	bad.Spec.FairShare = &v1alpha1.FairShare{MaxGPUsWhileOthersWait: 8, OthersWaitAfter: "an hour"}
+	requireRefused(t, c.Create(bg(), bad), "othersWaitAfter")
+}

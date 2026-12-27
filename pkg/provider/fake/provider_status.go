@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
 
 // The fakes write as the Provider's controller does, under its field manager
@@ -57,7 +58,48 @@ func (c *Controller) syncProvider(ctx context.Context, p *pass) error {
 	prov.Status.ObservedGeneration = prov.Generation
 	prov.Status.LastReconcileTime = mt(p.now)
 	c.setReadiness(&prov, p)
+	c.setContention(ctx, &prov, p)
 	return writeProviderStatus(ctx, c.Client, old, &prov)
+}
+
+// setContention reads the pending queue, when the Provider has fairShare, its platform's privateData allows it and a
+// read is due, and writes contention and ContentionUnknown as the real Provider's controller does (HBEP-4, Provider
+// status; internal/providerctl/contention.go), through the same shared rules.
+func (c *Controller) setContention(ctx context.Context, prov *v1alpha1.Provider, p *pass) {
+	st := &prov.Status
+	set := func(reason, msg string) {
+		apimeta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: v1alpha1.ConditionContentionUnknown, Status: metav1.ConditionTrue,
+			Reason: reason, Message: msg, ObservedGeneration: prov.Generation, LastTransitionTime: *mt(p.now)})
+	}
+	if prov.Spec.FairShare == nil {
+		c.contLast, c.contErr = time.Time{}, nil
+		apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
+		st.Contention = nil
+		return
+	}
+	if reason, msg := provider.ContentionUnknowable(v1alpha1.PlatformProfileSpec{PrivateData: c.PrivateData}); reason != "" {
+		c.contLast, c.contErr = time.Time{}, nil
+		set(reason, msg)
+		st.Contention = nil
+		return
+	}
+	interval := c.ContentionInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	if provider.ContentionReadDue(c.contLast, p.now, interval) {
+		c.contLast = p.now
+		w, err := c.Batch.ReadWaiting(ctx)
+		c.contErr = err
+		if err == nil {
+			st.Contention, _ = provider.NextContention(st.Contention, w, p.now)
+		}
+	}
+	if c.contErr != nil {
+		set(v1alpha1.ReasonReadFailed, "the last pending-queue read failed: "+c.contErr.Error()+"; contention is unknown and the fair-share cap is not applied")
+		return
+	}
+	apimeta.RemoveStatusCondition(&st.Conditions, v1alpha1.ConditionContentionUnknown)
 }
 
 // setReadiness is HBEP-4's Operational readiness 1, the rule of docs/
