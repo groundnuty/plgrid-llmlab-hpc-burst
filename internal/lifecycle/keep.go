@@ -98,14 +98,32 @@ func keptIdleCause(provider string, idle time.Duration) string {
 // keptEventAction is the KeptAfterFailure event's action.
 const keptEventAction = eventDegraded
 
-// keptMarkSuperseded reports whether an Instance on the Allocation that the mark does not list became ready at or after
-// the mark's first failure: a retry that succeeded, read from the persisted ReadyTime (the Instances stay while their
-// Allocation exists), so a clear that failed before the retry left ready still counts (HBEP-7, Keep on failure, The
-// mark: cleared when a retry becomes ready). A superseded mark holds nothing and counts no retry.
+// keptMarkSuperseded reports whether a retry on the Allocation became ready since the mark was written: an Instance the
+// mark does not list, with a ReadyTime, that is either live (the mark is only written for the Allocation's last live
+// Instance, so any live Instance on it came after) or ended, created after every listed Instance it can see (the API
+// server's clock) and ready strictly after the mark's first failure. Read from the persisted status (the Instances stay
+// while their Allocation exists), so a clear that failed before the retry left ready still counts, and an Instance that
+// was ready on the Allocation before the failure never does (HBEP-7, Keep on failure, The mark: cleared when a retry
+// becomes ready). A superseded mark holds nothing and counts no retry.
 func (p *pass) keptMarkSuperseded(a *v1alpha1.Allocation, m keptMark) bool {
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == a.Name && !slices.Contains(m.UIDs, in.UID) && in.Status.ReadyTime != nil &&
-			!in.Status.ReadyTime.Time.Before(m.Since) {
+		if in.Spec.AllocationRef.Name != a.Name || slices.Contains(m.UIDs, in.UID) || in.Status.ReadyTime == nil {
+			continue
+		}
+		if !ended(in) {
+			return true
+		}
+		if !in.Status.ReadyTime.Time.After(m.Since) {
+			continue
+		}
+		after := true
+		for _, f := range p.insts {
+			if slices.Contains(m.UIDs, f.UID) && !in.CreationTimestamp.Time.After(f.CreationTimestamp.Time) {
+				after = false
+				break
+			}
+		}
+		if after {
 			return true
 		}
 	}
@@ -116,6 +134,19 @@ func (p *pass) keptMarkSuperseded(a *v1alpha1.Allocation, m keptMark) bool {
 func (p *pass) activeKeptMark(a *v1alpha1.Allocation) (keptMark, bool) {
 	m, ok := keptMarkOf(a)
 	if !ok || p.keptMarkSuperseded(a, m) {
+		return keptMark{}, false
+	}
+	// A listed Instance that ended cleanly was never a kept failure, whether or not clearKeptMarks has dropped it yet
+	// (it may have ended later in this very pass): it counts for nothing.
+	m.UIDs = slices.DeleteFunc(slices.Clone(m.UIDs), func(u types.UID) bool {
+		for _, in := range p.insts {
+			if in.UID == u {
+				return ended(in) && cleanEnd(in.Status.EndReason)
+			}
+		}
+		return false
+	})
+	if len(m.UIDs) == 0 {
 		return keptMark{}, false
 	}
 	return m, true
@@ -149,35 +180,64 @@ func (p *pass) dropFromKeptMark(in *v1alpha1.Instance, alloc *v1alpha1.Allocatio
 }
 
 // failureReleaseCause is the cause a failed Instance's tombstone releases its Allocation with, when the end's own release
-// failed or was cut short: the cause already written, if any (deleteAllocation writes it before the delete), else
-// keepOnFailure's maxRetries bound when the mark shows the failed retries reached it, else the failure's.
-func (p *pass) failureReleaseCause(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) string {
+// failed or was cut short: the cause already written, if any (a bound of keep on failure writes its cause before the end,
+// writeReleaseCause; deleteAllocation writes any cause before the delete), else the failure's.
+func failureReleaseCause(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) string {
 	if c := alloc.Annotations[v1alpha1.AnnotationReleaseCause]; c != "" {
 		return c
-	}
-	pv := p.pvOf(in.Labels)
-	if _, maxRetries, ok := keepSettings(pv); ok && keepableReason(in.Status.EndReason, true) {
-		if m, ok := p.activeKeptMark(alloc); ok && !slices.Contains(m.UIDs, in.UID) && int32(len(m.UIDs)) >= maxRetries {
-			return keptRetriesCause(pv.name, maxRetries)
-		}
 	}
 	return endCause(in, in.Status.EndReason, "")
 }
 
-// keepWindowExcluded reports whether the one-off serving window rules out a retry: a windowed deployment whose window has
-// started, with less of it left than the start-to-ready time its replacement would need, gets no replacement, so no retry
-// is planned and keep on failure doesn't hold the failed Allocation (HBEP-7, The one-off serving window, During the
-// window, as amended by #874). It reads the window as step 7 does (windowStart, windowEnd, windowStartToReady), so the two
-// agree. Before the window starts a failed primary is replaced, so the keep applies.
-func (p *pass) keepWindowExcluded() bool {
+// writeReleaseCause records the release cause on the Allocation before anything else of the release is written, so a
+// release cut short and retried by the tombstone keeps it (HBEP-7, Keep on failure, The bounds: its cause, naming the
+// bound, is recorded on the Allocation before the delete).
+func (p *pass) writeReleaseCause(a *v1alpha1.Allocation, why string) error {
+	cause := releaseCause(why)
+	if a.Annotations[v1alpha1.AnnotationReleaseCause] == cause {
+		return nil
+	}
+	next := a.DeepCopy()
+	if next.Annotations == nil {
+		next.Annotations = map[string]string{}
+	}
+	next.Annotations[v1alpha1.AnnotationReleaseCause] = cause
+	if err := p.r.Client.Update(p.ctx, next, owner); err != nil {
+		return fmt.Errorf("write the release cause of Allocation %s (%s): %w", a.Name, cause, err)
+	}
+	*a = *next
+	return nil
+}
+
+// keepWindowExcluded reports whether the one-off serving window rules out a retry for the failing Instance: no
+// replacement will be made, so no retry is planned and keep on failure doesn't hold the failed Allocation (HBEP-7, The one-off
+// serving window, During the window, as amended by #874). It is windowAllowsPrimary's answer as step 7 will give it once
+// this Instance has ended: another live Instance makes no primary; before the start one is made; during the window only
+// while the remainder, up to spec.endTime or start + servingWindow (the failing Instance's own drain start no longer bounds
+// it, since it ends), is at least windowStartToReady.
+func (p *pass) keepWindowExcluded(failing *v1alpha1.Instance) bool {
 	if !windowed(p.md) {
 		return false
 	}
-	if _, started := p.windowStart(); !started {
+	for _, o := range p.insts {
+		if o.UID != failing.UID && !p.stale[o.UID] && !ended(o) {
+			return true
+		}
+	}
+	start, started := p.windowStart()
+	if !started {
 		return false
 	}
-	end, ok := p.windowEnd()
-	return ok && end.Sub(p.now) < p.windowStartToReady()
+	var end time.Time
+	if et := p.md.Spec.EndTime; et != nil {
+		end = et.Time
+	}
+	if d, err := p.md.Spec.ServingWindow.AsDuration(); err == nil {
+		if t := start.Add(d); end.IsZero() || t.Before(end) {
+			end = t
+		}
+	}
+	return !end.IsZero() && end.Sub(p.now) < p.windowStartToReady()
 }
 
 // keepDecision is the failure end's decision on the Allocation: keep it (with the mark to write), or release it, with
@@ -198,7 +258,7 @@ func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, rea
 	pv := p.pvOf(in.Labels)
 	_, maxRetries, ok := keepSettings(pv)
 	// A deployment that is gone or shutting down places nothing more, so nothing is kept for it.
-	if p.md == nil || p.shutdown || p.keepWindowExcluded() || !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
+	if p.md == nil || p.shutdown || p.keepWindowExcluded(in) || !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
 		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) {
 		return keepDecision{}
 	}
