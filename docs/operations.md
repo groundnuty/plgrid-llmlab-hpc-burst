@@ -709,6 +709,24 @@ A ModelDeployment that allows two or more batch Providers hedges: when a missing
 - **What to read.** While a hedge has no winner, `Progressing` names its Providers ("hedge <first member> spans Providers A, B"). Each loser raises a `replaced` event with reason `HedgeLost` regarding it, with the winner in `related`, and a cancelled loser's Allocation carries the release cause `Instance <loser> ended: hedge lost to <winner>, on Provider <Provider> (hedge <first member>)`. A hedge sets no `Degraded` reason of its own, and a Provider it passes over (not `Ready`, too short, its class paused, its per-user caps or submit slots full) sets none either.
 - **A kept loser is reused.** A kept hedge loser or a ranked-out Allocation takes the deployment's next missing primary before any new submission, and a replacement when it drains at least an Instance's lead (the drain window plus `handoverMargin` plus `health.startTimeout`) after the Instance it replaces ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Provisioning, Where).
 
+### The fair-share cap (beta)
+
+A Provider may set `fairShare`, a courtesy cap on a shared cluster: while another user's GPU job has waited longer than `othersWaitAfter`, the controller keeps our running GPUs on that Provider at or below `maxGPUsWhileOthersWait`, one step at a time ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Fair yielding). Absent, nothing here applies.
+
+- **Turn it on** on the Provider, and opt the deployments in. The cap frees only what a deployment lets it: `retentionPolicy.releaseForFairShare: true` lets it release an empty warm Allocation and drain a primary early; under `ReleaseWhenIdle` without the field it may drain early, and the deployment's own idle limit releases the Allocation. `releaseForFairShare` is read live from the deployment; mode, until and idleLimit from the Allocation's copy at creation.
+
+  ```
+  hbk patch provider <provider> --type=merge -p '{"spec":{"fairShare":{"maxGPUsWhileOthersWait":8,"othersWaitAfter":"60m"}}}'
+  hbk patch modeldeployment <name> --type=merge -p '{"spec":{"retentionPolicy":{"releaseForFairShare":true}}}'
+  ```
+
+  `earlyHandoverWithin` (24 h unset) bounds how much lease an early handover gives up: only a primary whose natural drain start is within it drains early, and only once its replacement is ready.
+- **Who waits.** The Provider's controller reads its partition's pending queue once per poll and keeps only counts and a time in `status.contention` (`othersWaiting`, `oldestWaitingSince`, `readTime`): jobs of another login that request a GPU and pend with reason `Priority` or `Resources`. A job of our own login never counts, ours or not.
+- **Unknown never caps.** The Provider's `ContentionUnknown` is true with `PrivateDataUnknown` when its PlatformProfile's `privateData` is absent (not measured), `JobsHidden` when it lists `jobs` (other users' jobs are hidden), and `ReadFailed` when the last read failed. A read older than 3 minutes is unknown too; the deployment's `degraded` event `FairShareStale` says the cap stands aside.
+- **The steps.** Over the cap, the controller releases an empty warm Allocation of an opted-in deployment, the one idle longest; otherwise it drains early the primary with a ready replacement whose natural drain start is nearest, and raises a `replaced` event `EarlyHandover` on its deployment. The step's Allocation is marked `fair-share-step` until its job has left `Running`, so no second step comes meanwhile; its release cause reads "the fair-share cap on <provider>". No extra is made on the Provider while the cap is in force. A queued job of ours is never held or cancelled.
+- **What it can't free.** A deployment under `Keep` without `releaseForFairShare` is never a step; a `degraded` event `FairShareUnfreeable` on it names the GPUs it holds. Release them, if you must, by an approved `Release` Operation.
+- **Look at it:** `hbk describe provider <provider>` shows `contention` and any `ContentionUnknown`.
+
 ### Workloads (beta)
 
 A Workload is one class of a study's requests, declared once as a namespaced object in the study's namespace: its `spec.model`, its `spec.shape`, its expected `spec.sessions`, its `spec.routeOrder`, its `spec.managedSessions`, and its `spec.sessionAffinity` with `spec.pinTTL` and `spec.maxPins`. A ModelDeployment lists the Workloads it serves in `spec.workloads`. The kind is installed and inert: a request that names no Workload is routed exactly as before ([HBEP-5](../hbep/0005-llmlab-compatible-front/README.md), Workloads; [HBEP-764](../hbep/0764-single-study-workloads/README.md)).
