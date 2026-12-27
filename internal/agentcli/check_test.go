@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -606,11 +607,8 @@ func TestCheckToolAndKVFlags(t *testing.T) {
 
 // The front is unreachable: every request has no HTTP response, so every check that needs a reply is unknown, none fails, and the API's own checks still judge.
 func TestCheckAnUnreachableFrontIsUnknown(t *testing.T) {
-	gone := httptest.NewServer(nil)
-	url := gone.URL
-	gone.Close()
 	w := newCheckWorld(t, modelchecktest.Opts{})
-	w.rig.FrontURL = url
+	w.rig.FrontURL = refusedURL(t) // a front that is not there, on a port no other server in the test can be handed
 	code, r := w.json()
 	if code != exitUnknown || r.Check.Verdict != "unknown" {
 		t.Fatalf("exit %d, verdict %s, %q", code, r.Check.Verdict, r.Check.Reasons)
@@ -742,6 +740,32 @@ func TestCheckTheDocsTableNamesTheChecksAsTheCommandEmitsThem(t *testing.T) {
 	}
 }
 
+// refusedURL is the URL of an API server that is not there: a loopback port bound for the test's lifetime and never listened on, so a
+// connection to it is refused, as one to a server that has gone. A closed server's port does not do: the kernel hands a port it has just freed
+// to the next listener asking for one, so a "gone" URL reached the next server the test started: in TestCheckExitCodesOfTheCredential the
+// stand-in for a controller's credential, and in TestCheckAnUnreachableFrontIsUnknown the rig's own front, which then passed. A port that
+// stays bound is handed to no one.
+func refusedURL(t *testing.T) string {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Close(fd) })
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	sa, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in4, ok := sa.(*syscall.SockaddrInet4)
+	if !ok || in4.Port == 0 {
+		t.Fatalf("the reserved address is %v, want a loopback port", sa)
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", in4.Port)
+}
+
 // Connecting is the command's own: a SelfSubjectReview that failed is an API read that failed (exit 3), and everything else about the credential is a usage error (exit 2),
 // because exit 1 means a check failed here. The real credential path (loadCaller) is run against a stand-in API server for each.
 func TestCheckExitCodesOfTheCredential(t *testing.T) {
@@ -759,9 +783,7 @@ func TestCheckExitCodesOfTheCredential(t *testing.T) {
 		code := rt.run(context.Background(), append([]string{"check", modelchecktest.DeploymentName, "--front", "http://127.0.0.1:1", "--key-file", key}, args...), strings.NewReader(""), &out, &errs)
 		return code, errs.String()
 	}
-	gone := httptest.NewServer(nil)
-	goneURL := gone.URL
-	gone.Close()
+	goneURL := refusedURL(t)
 	controller := newAPIServer(t, "system:serviceaccount:hpcburst-system:controller", []string{"system:serviceaccounts:hpcburst-system"})
 	empty := newAPIServer(t, "", nil)
 	for _, c := range []struct {

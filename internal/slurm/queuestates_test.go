@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/fakeslurm"
@@ -99,9 +100,10 @@ func TestQueueStatesSurvivesAJobQueueCannotRead(t *testing.T) {
 			if err != nil {
 				t.Fatalf("QueueStates: %v", err)
 			}
+			submitted := fakeStart.Truncate(time.Second)
 			want := []slurm.QueueState{
-				{ID: "1001", Name: "hb-example-0123456789ab", State: []string{"RUNNING"}},
-				{ID: "1002", Name: "somebody-elses", State: []string{}},
+				{ID: "1001", Name: "hb-example-0123456789ab", State: []string{"RUNNING"}, SubmitTime: &submitted},
+				{ID: "1002", Name: "somebody-elses", State: []string{}, SubmitTime: &submitted},
 			}
 			for _, s := range st {
 				want[1].State = append(want[1].State, strings.ToUpper(s))
@@ -135,7 +137,8 @@ func TestQueueStatesAgreesWithQueueOnAReadableListing(t *testing.T) {
 		t.Fatalf("%d jobs and %d states, want 2 each", len(jobs), len(states))
 	}
 	for i := range jobs {
-		if jobs[i].ID != states[i].ID || jobs[i].Name != states[i].Name || !reflect.DeepEqual(jobs[i].State, states[i].State) {
+		if jobs[i].ID != states[i].ID || jobs[i].Name != states[i].Name || !reflect.DeepEqual(jobs[i].State, states[i].State) ||
+			states[i].SubmitTime == nil || !states[i].SubmitTime.Equal(jobs[i].SubmitTime) {
 			t.Errorf("job %d: Queue %+v, QueueStates %+v", i, jobs[i], states[i])
 		}
 	}
@@ -150,5 +153,18 @@ func TestQueueStatesFailsOnTheListing(t *testing.T) {
 	r.plat.FailNext(1, slurm.ErrTransport)
 	if _, err := r.batch.QueueStates(context.Background()); !errors.Is(err, slurm.ErrTransport) {
 		t.Errorf("QueueStates = %v, want the transport error", err)
+	}
+}
+
+// QueueStates carries each job's submit time as the listing gives it (can-submit's restore rule reads it: HBEP-11, Can
+// anything still submit). The fake stamps a job's submit time from its clock, which reads fakeStart.
+func TestQueueStatesCarriesTheSubmitTime(t *testing.T) {
+	r := newStateRig(t, "hb-example-aaaaa-0123456789ab")
+	got, err := r.batch.QueueStates(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].SubmitTime == nil || !got[0].SubmitTime.Equal(fakeStart.Truncate(time.Second)) {
+		t.Fatalf("QueueStates %+v, want one job submitted at %s", got, fakeStart)
 	}
 }

@@ -34,6 +34,7 @@ import (
 	"time"
 
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
+	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/fakeslurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
@@ -55,8 +57,11 @@ const (
 	csNs1  = "ns-one"
 	csNs2  = "ns-two"
 	// csMain is the cluster Provider whose queue is read; the Provider kinds below are named for what they are.
-	csMain    = "p-main"
-	csManaged = "p-managed"
+	csMain = "p-main"
+	// csMaybeOurs is an Allocation-name part that fits the Provider p-main, as the controller names its Allocations
+	// (p-main, '-', 5 of [a-z0-9]): a tag-shaped job with it that matches no Allocation may be this stack's (UNKNOWN).
+	csMaybeOurs = "p-main-zz9zz"
+	csManaged   = "p-managed"
 )
 
 // csRunner is the fake Slurm's session, except that a job whose name is in states is listed in the state the test
@@ -66,11 +71,13 @@ type csRunner struct {
 	*fakeslurm.Session
 	t      *testing.T
 	states map[string][]string
+	// noSubmit names jobs whose submit time the listing leaves out, as a listing that gives none.
+	noSubmit map[string]bool
 }
 
 func (r *csRunner) Run(ctx context.Context, cmd slurm.Command) (slurm.Result, error) {
 	res, err := r.Session.Run(ctx, cmd)
-	if err != nil || len(r.states) == 0 || !strings.HasPrefix(cmd.Line, "squeue ") {
+	if err != nil || (len(r.states) == 0 && len(r.noSubmit) == 0) || !strings.HasPrefix(cmd.Line, "squeue ") {
 		return res, err
 	}
 	var doc map[string]any
@@ -86,6 +93,9 @@ func (r *csRunner) Run(ctx context.Context, cmd slurm.Command) (slurm.Result, er
 				l[i] = s
 			}
 			job["job_state"] = l
+		}
+		if r.noSubmit[job["name"].(string)] {
+			delete(job, "submit_time")
 		}
 	}
 	out, err := json.Marshal(doc)
@@ -107,8 +117,11 @@ type csWorld struct {
 	runners   map[string]*csRunner
 	listFail  map[string]error // by list kind: "ModelDeploymentList"
 	clientErr error
-	writes    int
-	onWrite   func(what string) // nil: a write fails the test
+	// restore and restoreErr are the state directory's restore record as the command would read it.
+	restore    *launcher.RestoreRecord
+	restoreErr error
+	writes     int
+	onWrite    func(what string) // nil: a write fails the test
 	// ran holds, per Provider, the calls the fake cluster logged DURING the last run of the command; the test's own
 	// setup (the sbatch of each job) is not among them.
 	ran map[string][]fakeslurm.Call
@@ -332,7 +345,7 @@ func (w *csWorld) input() canSubmitInput {
 		fresh := slurm.Options{Clock: w.clock, PollInterval: time.Nanosecond, BusyInterval: time.Nanosecond}
 		return slurm.NewBatch(r, v.Profile, v.Settings, fresh), nopCloser{}, nil
 	}
-	in := canSubmitInput{Client: c, Open: open, Now: csNow, ClientErr: w.clientErr}
+	in := canSubmitInput{Client: c, Open: open, Now: csNow, ClientErr: w.clientErr, Restore: w.restore, RestoreErr: w.restoreErr}
 	return in
 }
 
@@ -750,9 +763,11 @@ func TestCanSubmitMatchesByExactTag(t *testing.T) {
 	})
 	t.Run("the same Allocation name under another UID is unmatched", func(t *testing.T) {
 		w, tagJ := csBase(t, jobEnded)
-		stranger := v1alpha1.JobTag(csNs1, "alloc-job", "uid-another-stack")
-		if stranger == tagJ || stranger[:len(stranger)-12] != tagJ[:len(tagJ)-12] {
-			t.Fatalf("the stranger %s must differ from %s only in its hash", stranger, tagJ)
+		// An Allocation named as the controller names one on p-main, and a stranger of the same name under another UID.
+		same := w.alloc(csNs1, "p-main-sam3e", "uid-same", csMain, "md-held", v1alpha1.AllocationEnded, false)
+		stranger := v1alpha1.JobTag(csNs1, "p-main-sam3e", "uid-another-stack")
+		if stranger == same || stranger[:len(stranger)-12] != same[:len(same)-12] {
+			t.Fatalf("the stranger %s must differ from %s only in its hash", stranger, same)
 		}
 		w.submit(csMain, stranger, jobRunning)
 		r := w.run()
@@ -783,8 +798,10 @@ func TestCanSubmitTagCutAt40CharactersEndingInADash(t *testing.T) {
 	if u := r.reasons(verdictUnsafe); len(u) != 1 || !strings.Contains(u[0], tag) || !strings.Contains(u[0], csNs1+"/"+name) {
 		t.Errorf("unsafe reasons %q, want one for the job %s of Allocation %s", u, tag, name)
 	}
-	// The same name of a stranger (another UID) is tag-shaped, whatever its dash.
+	// The same name of a stranger (another UID) is tag-shaped, whatever its dash; it fits the 39-character Provider that
+	// an accounting record names (its Allocation names cut at 40 end in the dash), so it may be this stack's.
 	w2, _ := csBase(t, jobEnded)
+	w2.add(acctRecord(csNs1, "acct-long", recJSON(strings.Repeat("a", 39), csPart, 60, "")))
 	w2.submit(csMain, v1alpha1.JobTag(csNs1, name, "uid-other"), jobPending)
 	r2 := w2.run()
 	r2.wantExit(t, 3, verdictUnknown)
@@ -827,7 +844,7 @@ func TestCanSubmitAStrangerWithATagShapeIsUnknown(t *testing.T) {
 	}{{"running", jobRunning}, {"pending", jobPending}, {"held", jobHeld}, {"requeued", jobRequeuedRunning}, {"completing", jobCompleting}} {
 		t.Run(c.name, func(t *testing.T) {
 			w, _ := csBase(t, jobEnded)
-			stranger := v1alpha1.JobTag(csNs2, "not-ours", "uid-not-ours")
+			stranger := v1alpha1.JobTag(csNs2, csMaybeOurs, "uid-not-ours")
 			w.submit(csMain, stranger, c.how)
 			r := w.run()
 			r.wantExit(t, 3, verdictUnknown)
@@ -927,7 +944,7 @@ func TestCanSubmitUnsafeWinsOverUnknown(t *testing.T) {
 		}},
 		{"a live Instance and an unmatched tag-shaped job", func(w *csWorld) {
 			w.add(csInstance(csNs1, "inst-live", "alloc-ended", v1alpha1.InstanceReady))
-			w.submit(csMain, v1alpha1.JobTag(csNs2, "not-ours", "uid-not-ours"), jobRunning)
+			w.submit(csMain, v1alpha1.JobTag(csNs2, csMaybeOurs, "uid-not-ours"), jobRunning)
 		}},
 		{"a live Instance and a Provider whose profile is missing", func(w *csWorld) {
 			w.add(csInstance(csNs1, "inst-live", "alloc-ended", v1alpha1.InstancePending))
@@ -987,7 +1004,7 @@ func TestCanSubmitThePopulationOfTheTestPlan(t *testing.T) {
 	w.submit(csMain, tagEnded, jobEnded)
 	w.submit(csMain, tagLong, jobPending)
 	w.submit(csMain, "somebody-elses-notebook", jobRunning)
-	stranger := v1alpha1.JobTag(csNs1, "alloc-job-live", "uid-other-stack")
+	stranger := v1alpha1.JobTag(csNs1, csMaybeOurs, "uid-other-stack")
 	w.submit(csMain, stranger, jobRunning)
 	// A second cluster Provider whose queue cannot be read.
 	w.plats["p-down"].FailNext(1, slurm.ErrTransport)
@@ -1269,7 +1286,7 @@ func TestCanSubmitAJobInAnUnknownStateDoesNotHideTheListing(t *testing.T) {
 		})
 		t.Run("a tag-shaped stranger in "+name+" is UNKNOWN", func(t *testing.T) {
 			w, _ := csBase(t, jobEnded)
-			stranger := v1alpha1.JobTag(csNs2, "not-ours", "uid-not-ours")
+			stranger := v1alpha1.JobTag(csNs2, csMaybeOurs, "uid-not-ours")
 			w.submit(csMain, stranger, jobRunning)
 			w.rewrite(csMain, stranger, st...)
 			r := w.run()
@@ -1387,6 +1404,351 @@ func TestCanSubmitRefusesAnEmptyFlagAndAnEmptyKubeconfig(t *testing.T) {
 		code, out, errs := runInProcess(t, append([]string{"can-submit"}, args...)...)
 		if code != exitUnknown || !strings.Contains(out, "holds no configuration") || strings.Contains(out+errs, "in-cluster") {
 			t.Errorf("%v: exit %d, stdout %q, stderr %q; want UNKNOWN (3), the file holding no configuration, and no in-cluster try", args, code, out, errs)
+		}
+	}
+}
+
+// HBEP-11, Can anything still submit, on a login shared with another framework stack: a live tag-shaped job that matches
+// none of the stack's Allocations is another stack's (listed, not counted) only when its Allocation-name part fits no
+// Provider this stack has, current or named by an accounting record, and both were read whole. Otherwise it is UNKNOWN.
+// The accounting records decide only that: with no such job, their read does not change the verdict.
+func TestCanSubmitOnALoginSharedWithAnotherStack(t *testing.T) {
+	// Another stack's job, of Provider "sano-a100" (its Allocation name sano-a100-a16dq), live on the same login.
+	foreign := v1alpha1.JobTag("their-ns", "sano-a100-a16dq", "uid-theirs")
+	// A foreign Provider whose name has this stack's p-main as a proper prefix: p-main-x2's Allocation p-main-x2-abcde.
+	prefixed := v1alpha1.JobTag("their-ns", "p-main-x2-abcde", "uid-theirs-2")
+	t.Run("another stack's job keeps a SAFE population SAFE, listed apart with its Provider prefix", func(t *testing.T) {
+		w, _ := csBase(t, jobEnded)
+		w.submit(csMain, foreign, jobRunning)
+		w.submit(csMain, prefixed, jobPending)
+		r := w.run()
+		r.wantExit(t, 0, verdictSafe)
+		p := r.provider(csMain)
+		if len(p.Unmatched) != 0 || len(p.Foreign) != 2 {
+			t.Fatalf("unmatched %+v, foreign %+v; want none unmatched and both foreign", p.Unmatched, p.Foreign)
+		}
+		prefixes := map[string]string{}
+		for _, j := range p.Foreign {
+			prefixes[j.Name] = j.ProviderPrefix
+		}
+		if prefixes[foreign] != "sano-a100" || prefixes[prefixed] != "p-main-x2" {
+			t.Errorf("Provider prefixes %v, want sano-a100 and p-main-x2", prefixes)
+		}
+		if !r.rep.Records.Read || len(r.rep.Reasons) != 0 {
+			t.Errorf("records %+v, reasons %v; want the records read and no reason", r.rep.Records, r.rep.Reasons)
+		}
+		var out bytes.Buffer
+		if code := runCanSubmit(context.Background(), w.input(), false, &out); code != exitOK {
+			t.Errorf("text mode: exit %d, want 0", code)
+		}
+		for _, want := range []string{"2 of another stack", "another stack's job ", foreign, "Provider sano-a100…, not counted", "accounting records: read"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("the text lacks %q:\n%s", want, out.String())
+			}
+		}
+	})
+	cases := []struct {
+		name    string
+		setup   func(w *csWorld)
+		stray   string // the unmatched job's tag
+		exit    int
+		verdict string
+		reason  string // a substring of the one unknown reason; empty for SAFE
+	}{
+		{"one that fits a current cluster Provider is UNKNOWN", nil,
+			v1alpha1.JobTag(csNs2, csMaybeOurs, "uid-x"), 3, verdictUnknown, "fits p-main, a Provider of this stack"},
+		{"one that fits a current managed Provider is UNKNOWN", nil,
+			v1alpha1.JobTag(csNs2, "p-managed-ab12c", "uid-x"), 3, verdictUnknown, "fits p-managed, a Provider of this stack"},
+		{"one that fits a Provider known only from an accounting record is UNKNOWN",
+			func(w *csWorld) { w.add(acctRecord(csNs2, "acct-gone", recJSON("p-gone", csPart, 60, ""))) },
+			v1alpha1.JobTag(csNs2, "p-gone-ab12c", "uid-x"), 3, verdictUnknown, "fits p-gone, a Provider this stack had (an accounting record names it)"},
+		{"another stack's job with the accounting records not listed is UNKNOWN, never SAFE",
+			func(w *csWorld) { w.listFail["ControllerRevisionList"] = errors.New("the API refuses the list") },
+			foreign, 3, verdictUnknown, "the accounting records were not listed"},
+		{"another stack's job with one record that does not parse is UNKNOWN, never SAFE",
+			func(w *csWorld) { w.add(acctRecord(csNs2, "acct-broken", `[1]`)) }, // JSON, but not a record
+			foreign, 3, verdictUnknown, "the accounting record " + csNs2 + "/acct-broken could not be read"},
+		{"another stack's job with one record that names no Provider is UNKNOWN, never SAFE",
+			func(w *csWorld) { w.add(acctRecord(csNs2, "acct-noprov", recJSON("", csPart, 60, ""))) },
+			foreign, 3, verdictUnknown, "the accounting record " + csNs2 + "/acct-noprov could not be read"},
+		{"with no unmatched tag-shaped job, the accounting records not listed leave SAFE",
+			func(w *csWorld) { w.listFail["ControllerRevisionList"] = errors.New("the API refuses the list") },
+			"", 0, verdictSafe, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w, _ := csBase(t, jobEnded)
+			if c.setup != nil {
+				c.setup(w)
+			}
+			if c.stray != "" {
+				w.submit(csMain, c.stray, jobRunning)
+			}
+			r := w.run()
+			r.wantExit(t, c.exit, c.verdict)
+			p := r.provider(csMain)
+			if c.reason == "" {
+				if len(r.rep.Reasons) != 0 || len(p.Unmatched) != 0 {
+					t.Errorf("reasons %v, unmatched %+v; want none", r.rep.Reasons, p.Unmatched)
+				}
+				return
+			}
+			if len(p.Foreign) != 0 || len(p.Unmatched) != 1 || p.Unmatched[0].Name != c.stray {
+				t.Errorf("foreign %+v, unmatched %+v; want the job unmatched and none foreign", p.Foreign, p.Unmatched)
+			}
+			if k := r.reasons(verdictUnknown); len(k) != 1 || !strings.Contains(k[0], c.reason) || !strings.Contains(k[0], c.stray) {
+				t.Errorf("unknown reasons %q, want one naming %s and saying %q", k, c.stray, c.reason)
+			}
+		})
+	}
+}
+
+// The fit is what the lifecycle controller's naming can make (randomName: the Provider's name with trailing '-' and '.'
+// trimmed, '-', 5 of [a-z0-9]; JobTag keeps 40 characters), at the boundaries the amendment names. The expected name
+// parts are built here from that naming, not from fitsProvider.
+func TestFitsProviderIsTheControllersNaming(t *testing.T) {
+	named := func(p, suffix string) string { // the Allocation name the controller gives on p, cut as JobTag cuts it
+		n := strings.TrimRight(p, "-.") + "-" + suffix
+		return n[:min(40, len(n))]
+	}
+	alpha := func(k int) string { return strings.Repeat("q", k) }
+	for _, p := range []string{"sano", "s." + alpha(32), alpha(34), alpha(35), alpha(39), alpha(40), alpha(45), "p-main.", "ends-in-dash-"} {
+		real := named(p, "a1b2c")
+		if !fitsProvider(real, p) {
+			t.Errorf("Provider %q (%d): its real name part %q does not fit", p, len(p), real)
+		}
+		off := fitBoundaryOffs(p, real)
+		for _, n := range off {
+			if n != real && fitsProvider(n, p) {
+				t.Errorf("Provider %q (%d): %q fits, and the controller cannot make it", p, len(p), n)
+			}
+		}
+	}
+	// The shared-login case of the live run: another stack's sano-a100 Allocation never fits this stack's opcheck-sano.
+	if fitsProvider(named("sano-a100", "a16dq"), "opcheck-sano") || !fitsProvider(named("sano-a100", "a16dq"), "sano-a100") {
+		t.Error("sano-a100's Allocation name must fit sano-a100 and not opcheck-sano")
+	}
+	// A proper-prefix Provider name: this stack's sano against another stack's sano-a100.
+	if fitsProvider(named("sano-a100", "a16dq"), "sano") {
+		t.Error("sano-a100's Allocation name fits sano")
+	}
+}
+
+// fitBoundaryOffs are the name parts a character off the real one that the controller cannot make on p (HBEP-11's test plan): one a
+// character longer (only below 40: a longer one has no tag's shape), one a character shorter, one with a '-' and one with a '.' in the
+// 5-character tail where the cut at 40 keeps at least 3 of its characters, and one with its first character changed.
+func fitBoundaryOffs(p, real string) []string {
+	var off []string
+	if len(real) < 40 {
+		off = append(off, real+"x")
+	}
+	off = append(off, real[:len(real)-1])
+	if kept := 40 - (len(strings.TrimRight(p, "-.")) + 1); kept >= 3 {
+		n := func(suffix string) string { // as the controller would name it, with suffix in place of its 5 characters
+			x := strings.TrimRight(p, "-.") + "-" + suffix
+			return x[:min(40, len(x))]
+		}
+		off = append(off, n("a1-2c"), n("a1.2c"))
+	}
+	return append(off, "z"+real[1:])
+}
+
+// HBEP-11's fit boundaries through the command, on a population: a Provider of 4, 34, 35, 39, 40 and 45 characters that the
+// stack had (an accounting record names it). A tag-shaped live job with the real name part fits it, so it may be this stack's:
+// UNKNOWN. Each name part a character off fits no Provider of the stack: another stack's, and the population stays SAFE.
+func TestCanSubmitFitBoundariesThroughTheCommand(t *testing.T) {
+	q := func(k int) string { return strings.Repeat("q", k) }
+	for _, p := range []string{"sano", q(34), q(35), q(39), q(40), q(45)} {
+		real := (p + "-a1b2c")[:min(40, len(p)+6)]
+		run := func(t *testing.T, n string) csResult {
+			w, _ := csBase(t, jobEnded)
+			w.add(acctRecord(csNs2, "acct-boundary", recJSON(p, csPart, 60, "")))
+			w.submit(csMain, v1alpha1.JobTag("their-ns", n, "uid-boundary"), jobRunning)
+			return w.run()
+		}
+		t.Run(fmt.Sprintf("%d characters, the real name part", len(p)), func(t *testing.T) {
+			r := run(t, real)
+			r.wantExit(t, 3, verdictUnknown)
+			if k := r.reasons(verdictUnknown); len(k) != 1 || !strings.Contains(k[0], "fits "+p+", a Provider this stack had") {
+				t.Errorf("unknown reasons %q, want one saying it fits %s", k, p)
+			}
+		})
+		for _, n := range fitBoundaryOffs(p, real) {
+			t.Run(fmt.Sprintf("%d characters, %q", len(p), n), func(t *testing.T) {
+				r := run(t, n)
+				r.wantExit(t, 0, verdictSafe)
+				if f := r.provider(csMain).Foreign; len(f) != 1 {
+					t.Errorf("foreign %+v, want the job a character off as another stack's", f)
+				}
+			})
+		}
+	}
+}
+
+// With the Allocations not read, no job is shown to match none of them, so none is another stack's: the foreign job stays unmatched,
+// and the verdict is UNKNOWN.
+func TestCanSubmitWithTheAllocationsUnreadNoJobIsAnotherStacks(t *testing.T) {
+	foreign := v1alpha1.JobTag("their-ns", "sano-a100-a16dq", "uid-theirs")
+	w, _ := csBase(t, jobEnded)
+	w.listFail["AllocationList"] = errors.New("the API refuses the list")
+	w.submit(csMain, foreign, jobRunning)
+	r := w.run()
+	r.wantExit(t, 3, verdictUnknown)
+	p := r.provider(csMain)
+	if len(p.Foreign) != 0 || len(p.Unmatched) != 1 || p.Unmatched[0].Name != foreign {
+		t.Errorf("foreign %+v, unmatched %+v; want the job unmatched", p.Foreign, p.Unmatched)
+	}
+	found := false
+	for _, k := range r.reasons(verdictUnknown) {
+		found = found || (strings.Contains(k, foreign) && strings.Contains(k, "the Allocations were not read"))
+	}
+	if !found {
+		t.Errorf("unknown reasons %q, want one naming %s and the Allocations not read", r.reasons(verdictUnknown), foreign)
+	}
+}
+
+// The production client's scheme knows the accounting records' kind, or the list the fake client answers in tests would
+// fail in production.
+func TestCanSubmitSchemeKnowsTheAccountingRecords(t *testing.T) {
+	s, err := canSubmitScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Recognizes(appsv1.SchemeGroupVersion.WithKind("ControllerRevisionList")) || !s.Recognizes(v1alpha1.GroupVersion.WithKind("ProviderList")) {
+		t.Error("can-submit's scheme does not know ControllerRevisionList and ProviderList")
+	}
+}
+
+// HBEP-11, Can anything still submit, a job submitted before a restore ((r2'), #856): a restore drops the Providers,
+// Allocations and accounting records made after its backup while their jobs may still run, so while the state directory
+// holds a restore record, an unmatched tag-shaped live job submitted before restoredAt plus the skew margin, or with no
+// submit time, stays UNKNOWN whatever its fit; one submitted after it is judged by the fit. The fake cluster stamps a
+// job's submit time from the test's clock, which reads csNow.
+func TestCanSubmitAfterARestore(t *testing.T) {
+	foreign := v1alpha1.JobTag("their-ns", "sano-a100-a16dq", "uid-theirs")
+	at := func(d time.Duration) *launcher.RestoreRecord {
+		return &launcher.RestoreRecord{RestoredAt: csNow.Add(d), Backup: "/backups/example"}
+	}
+	cases := []struct {
+		name       string
+		restore    *launcher.RestoreRecord
+		restoreErr error
+		withJob    bool
+		exit       int
+		verdict    string
+		reason     string
+	}{
+		{"a foreign job submitted before the restore is UNKNOWN, naming the restore", at(time.Hour), nil, true, 3, verdictUnknown, "the store was restored at"},
+		{"one submitted within the skew margin after it is UNKNOWN", at(-5 * time.Minute), nil, true, 3, verdictUnknown, "the store was restored at"},
+		{"one submitted after the restore and its margin is another stack's: SAFE", at(-time.Hour), nil, true, 0, verdictSafe, ""},
+		{"an unreadable restore record keeps it UNKNOWN", nil, errors.New("the restore record does not parse"), true, 3, verdictUnknown, "whether a restore could have orphaned it cannot be told"},
+		{"one whose submit time the listing does not give is UNKNOWN, even long after the restore", at(-24 * time.Hour), nil, true, 3, verdictUnknown, "its submit time is unknown"},
+		{"a restore alone, with no such job, leaves SAFE", at(time.Hour), nil, false, 0, verdictSafe, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w, _ := csBase(t, jobEnded)
+			w.restore, w.restoreErr = c.restore, c.restoreErr
+			if c.withJob {
+				w.submit(csMain, foreign, jobRunning)
+			}
+			if strings.Contains(c.reason, "submit time is unknown") {
+				if w.runners[csMain].noSubmit == nil {
+					w.runners[csMain].noSubmit = map[string]bool{}
+				}
+				w.runners[csMain].noSubmit[foreign] = true
+			}
+			r := w.run()
+			r.wantExit(t, c.exit, c.verdict)
+			p := r.provider(csMain)
+			if c.reason == "" {
+				if len(r.rep.Reasons) != 0 || len(p.Unmatched) != 0 {
+					t.Errorf("reasons %v, unmatched %+v; want none", r.rep.Reasons, p.Unmatched)
+				}
+				if c.withJob && (len(p.Foreign) != 1 || p.Foreign[0].SubmitTime == nil) {
+					t.Errorf("foreign %+v, want the job, with its submit time", p.Foreign)
+				}
+				return
+			}
+			if len(p.Foreign) != 0 || len(p.Unmatched) != 1 || p.Unmatched[0].Name != foreign {
+				t.Errorf("foreign %+v, unmatched %+v; want the job unmatched", p.Foreign, p.Unmatched)
+			}
+			if k := r.reasons(verdictUnknown); len(k) != 1 || !strings.Contains(k[0], c.reason) || !strings.Contains(k[0], foreign) {
+				t.Errorf("unknown reasons %q, want one naming %s and saying %q", k, foreign, c.reason)
+			}
+			if r.rep.Restore == nil {
+				t.Error("the report says nothing of the restore")
+			}
+		})
+	}
+}
+
+// A job with no submit time is taken as submitted before the restore; with no restore record nothing is.
+func TestSubmittedBeforeRestore(t *testing.T) {
+	rec := &launcher.RestoreRecord{RestoredAt: csNow}
+	before, inMargin, after := csNow.Add(-time.Minute), csNow.Add(restoreSkew-time.Second), csNow.Add(restoreSkew+time.Second)
+	for _, c := range []struct {
+		name string
+		j    slurm.QueueState
+		rec  *launcher.RestoreRecord
+		want bool
+	}{
+		{"before", slurm.QueueState{SubmitTime: &before}, rec, true},
+		{"within the margin", slurm.QueueState{SubmitTime: &inMargin}, rec, true},
+		{"after the margin", slurm.QueueState{SubmitTime: &after}, rec, false},
+		{"no submit time", slurm.QueueState{}, rec, true},
+		{"no restore record", slurm.QueueState{SubmitTime: &before}, nil, false},
+	} {
+		if got := submittedBeforeRestore(c.j, c.rec); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The command reads the restore record from the state directory; with --kubeconfig it reads no state directory, so a
+// restore cannot be ruled out.
+func TestCanSubmitReadsTheRestoreRecord(t *testing.T) {
+	if rec, err := restoreOf(""); rec != nil || err == nil || !strings.Contains(err.Error(), "--kubeconfig") {
+		t.Errorf("--kubeconfig: %v, %v; want no record and an error naming --kubeconfig", rec, err)
+	}
+	dir := t.TempDir()
+	if rec, err := restoreOf(dir); rec != nil || err != nil {
+		t.Errorf("no record: %v, %v; want none and no error", rec, err)
+	}
+	when := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(filepath.Join(dir, launcher.RestoreRecordName), []byte(`{"restoredAt": "`+when.Format(time.RFC3339)+`", "backup": "b"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := restoreOf(dir); err != nil || rec == nil || !rec.RestoredAt.Equal(when) {
+		t.Errorf("a record: %v, %v; want it, restored at %s", rec, err, when)
+	}
+	for _, bad := range []string{`{"restoredAt": `, `{"backup": "b"}`} {
+		if err := os.WriteFile(filepath.Join(dir, launcher.RestoreRecordName), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rec, err := restoreOf(dir); rec != nil || err == nil {
+			t.Errorf("%s: %v, %v; want an error", bad, rec, err)
+		}
+	}
+}
+
+// The Provider prefix of another stack's job is its Allocation-name part less a final "-" and 5 characters of [a-z0-9],
+// when the part is shorter than 40 characters and ends so; else the part itself (HBEP-11, Can anything still submit).
+func TestProviderPrefix(t *testing.T) {
+	forty := strings.Repeat("q", 34) + "-ab12c"
+	for n, want := range map[string]string{
+		"sano-a100-a16dq": "sano-a100", // the controller's naming
+		"elsewhere":       "elsewhere", // no final "-" and 5
+		"abc-de.fg":       "abc-de.fg", // a "." among the 5: not the controller's suffix
+		"abc-de-fg":       "abc-de-fg", // a "-" among the 5
+		"abc-AB12C":       "abc-AB12C", // not [a-z0-9]
+		"x-ab12c":         "x",         // the shortest that ends so
+		forty:             forty,       // 40 characters: cut, so the part itself
+		forty[:39]:        forty[:39],  // 39, but its final 6 are not "-" and 5
+		"p-main-x2-abcde": "p-main-x2",
+	} {
+		if got := providerPrefix(n); got != want {
+			t.Errorf("providerPrefix(%q) = %q, want %q", n, got, want)
 		}
 	}
 }
