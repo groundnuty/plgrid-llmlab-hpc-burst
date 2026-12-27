@@ -410,3 +410,44 @@ func TestWindowMakesNoHedgeMember(t *testing.T) {
 		}
 	}
 }
+
+// A window's end with spec.endTime unset raises no EndTimeIgnored, across passes and a restart: an unset end time was
+// never an end time (#864's warning on an unset end, fixed for a window). An explicit later end time raises one. It
+// fails a warning on every window that ends normally, and again after every restart.
+func TestWindowEndRaisesNoEndTimeIgnoredOnAnUnsetEndTime(t *testing.T) {
+	rg, w := windowRig(t, "2h", nil, withMaxTime(72*time.Hour))
+	w.until(3*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
+	w.run(10*time.Minute, time.Minute)
+	rg.restartController()
+	w.run(10*time.Minute, time.Minute)
+	if n := len(rg.rec.Find(eventDegraded, v1alpha1.ReasonEndTimeIgnored)); n != 0 {
+		t.Fatalf("%d EndTimeIgnored events for a window's end with no end time, want none", n)
+	}
+	setEndTime(rg, rg.clock.Now().Add(24*time.Hour))
+	w.run(time.Minute, 10*time.Second)
+	if n := len(rg.rec.Find(eventDegraded, v1alpha1.ReasonEndTimeIgnored)); n != 1 {
+		t.Errorf("%d EndTimeIgnored events after an explicit later end time, want 1", n)
+	}
+	if len(w.allocs) != 1 {
+		t.Errorf("%d Allocations, want one", len(w.allocs))
+	}
+}
+
+// Retention's default keep-until for a windowed deployment is the window's effective end (HBEP-7, The one-off serving
+// window, At the end), read by endTimeOf, which retention, an Operation's plan and the shutdown plan all ask: during
+// the window, before any end is recorded, an Allocation's fate in a plan names that end, not the hard end. Once the end
+// is recorded, the record's time is what every caller reads. It fails a keep-until that reads only spec.endTime.
+func TestWindowKeepUntilIsTheEffectiveEnd(t *testing.T) {
+	end := metav1.NewTime(rigStart.Add(3 * time.Hour))
+	w := v1alpha1.Duration("2h")
+	md := mdSpec("md")
+	md.Spec.ServingWindow = &w
+	md.Status.ServingWindow = &v1alpha1.ServingWindowStatus{Start: &metav1.Time{Time: rigStart.Add(time.Hour)}, End: &end}
+	if got := endTimeOf(md); got == nil || !got.Equal(end.Time) {
+		t.Errorf("endTimeOf during the window = %v, want the effective end %s", got, end.Time.Format(time.RFC3339))
+	}
+	md.Status.Ended = &v1alpha1.EndRecord{Time: metav1.NewTime(rigStart.Add(2 * time.Hour)), Reason: v1alpha1.EndRecordServingWindow}
+	if got := endTimeOf(md); got == nil || !got.Equal(rigStart.Add(2*time.Hour)) {
+		t.Errorf("endTimeOf once the end is recorded = %v, want the record's time", got)
+	}
+}
