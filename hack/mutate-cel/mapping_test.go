@@ -36,35 +36,79 @@ func TestCheckMappingListsEveryProblemInOnePass(t *testing.T) {
 	}
 }
 
-// The repository's own table: every rule in config/crd has a row naming tests of api/v1alpha1/e2e. This is the check
-// hack/check.sh runs; it is here too, so go test fails on a missing row as well.
+// The repository's own table, through the command hack/check.sh runs: every rule in config/crd has a row naming tests of
+// api/v1alpha1/e2e. So go test fails on a missing row too.
 func TestTheRepositorysTableMapsEveryRule(t *testing.T) {
 	root := filepath.Join("..", "..")
-	crds, err := load(filepath.Join(root, "config", "crd"))
+	crd, script, e2e := filepath.Join(root, "config", "crd"), filepath.Join(root, "hack", "mutate-cel.sh"), filepath.Join(root, "api", "v1alpha1", "e2e")
+	problems, n, err := mappingProblems(crd, script, e2e)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []string
-	for _, r := range rules(crds) {
-		ids = append(ids, r.id)
+	if n == 0 {
+		t.Fatal("read no rules: the check would prove nothing")
 	}
-	script, err := os.ReadFile(filepath.Join(root, "hack", "mutate-cel.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := tableOf(string(script))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tests, err := testsIn(filepath.Join(root, "api", "v1alpha1", "e2e"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ids) == 0 || len(rows) == 0 || len(tests) == 0 {
-		t.Fatalf("read %d rules, %d rows, %d tests: the check would prove nothing", len(ids), len(rows), len(tests))
-	}
-	for _, p := range checkMapping(ids, rows, tests) {
+	for _, p := range problems {
 		t.Error(p)
+	}
+	if err := run([]string{"check-mapping", crd, script, e2e}); err != nil {
+		t.Errorf("mutate-cel check-mapping on the repository: %v", err)
+	}
+}
+
+// The command on fixtures: a table whose rows name tests go test would not run fails, naming each. The e2e directory
+// declares tests the ways go test accepts them (a named or unnamed *testing.T, testing imported under another name) and
+// functions it doesn't run: one in a comment, one in a file a build constraint excludes, a lower-case helper, one with a
+// result.
+func TestCheckMappingOnFixtures(t *testing.T) {
+	crd := writeFixture(t) // widgets:$.spec#0, widgets:$.spec#1, widgets:$.spec.list[]#0
+	e2e := t.TempDir()
+	files := map[string]string{
+		"a_test.go": "package e2e\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\nfunc TestB(*testing.T)  {}\n\n/*\nfunc TestGone(t *testing.T) {}\n*/\n\nfunc Testhelper(t *testing.T) {}\nfunc TestWithResult(t *testing.T) int { return 0 }\n",
+		"b_test.go": "package e2e\n\nimport tst \"testing\"\n\nfunc TestAliased(x *tst.T) {}\n",
+		"c_test.go": "//go:build ignore\n\npackage e2e\n\nimport \"testing\"\n\nfunc TestIgnored(t *testing.T) {}\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(e2e, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests, err := testsIn(e2e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]bool{"TestA": true, "TestB": true, "TestAliased": true}; !reflect.DeepEqual(tests, want) {
+		t.Errorf("tests %v, want %v", tests, want)
+	}
+	write := func(rows ...string) string {
+		path := filepath.Join(t.TempDir(), "mutate-cel.sh")
+		body := "#!/bin/sh\n" + tableStart + "\n" + strings.Join(rows, "\n") + "\n" + tableEnd + "\n)\n"
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	good := write("widgets:$.spec#0|^TestA$", "widgets:$.spec#1|^TestB$|^TestAliased$", "widgets:$.spec.list[]#0|^TestA$")
+	if err := run([]string{"check-mapping", crd, good, e2e}); err != nil {
+		t.Errorf("a correct table: %v", err)
+	}
+	bad := write("widgets:$.spec#0|^TestGone$|^TestIgnored$", "widgets:$.spec#1|^Testhelper$|^TestWithResult$")
+	if err := run([]string{"check-mapping", crd, bad, e2e}); err == nil {
+		t.Error("a table naming tests go test doesn't run: the command passed")
+	}
+	problems, _, err := mappingProblems(crd, bad, e2e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`BAD PATTERN widgets:$.spec#1: "^Testhelper$" is not an anchored test name (^TestName$)`,
+		"UNKNOWN TEST widgets:$.spec#0: TestGone is not a test of api/v1alpha1/e2e",
+		"UNKNOWN TEST widgets:$.spec#0: TestIgnored is not a test of api/v1alpha1/e2e",
+		"UNKNOWN TEST widgets:$.spec#1: TestWithResult is not a test of api/v1alpha1/e2e",
+		"UNMAPPED  widgets:$.spec.list[]#0: no test is named for this rule in hack/mutate-cel.sh",
+	}
+	if !reflect.DeepEqual(problems, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(problems, "\n"), strings.Join(want, "\n"))
 	}
 }
 

@@ -261,6 +261,7 @@ if ! run_suite "$union" "$work/baseline.log"; then
   tail -40 "$work/baseline.log" >&2
   exit 1
 fi
+fail=0
 while read -r name; do
   if ! grep -q -- "^--- PASS: $name " "$work/baseline.log"; then
     echo "BASELINE: $name did not run and pass" >&2

@@ -2,11 +2,16 @@ package main
 
 import (
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // The table check (mutate-cel check-mapping): every CEL rule in the manifests has a row in hack/mutate-cel.sh's table,
@@ -19,12 +24,18 @@ const (
 	tableEnd   = "TABLE"
 )
 
-var (
-	// rowTest is one alternative of a row's pattern: an anchored top-level test name.
-	rowTest = regexp.MustCompile(`^\^(Test[A-Za-z0-9_]+)\$$`)
-	// testFunc is a top-level test of a Go test file.
-	testFunc = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]+)\(t \*testing\.T\)`)
-)
+// isTestName reports whether go test runs a function of that name as a test: "Test", or "Test" followed by a rune that
+// is not a lower-case letter (cmd/go's isTest), and not TestMain.
+func isTestName(name string) bool {
+	if !strings.HasPrefix(name, "Test") || name == "TestMain" {
+		return false
+	}
+	if len(name) == len("Test") {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(name[len("Test"):])
+	return !unicode.IsLower(r)
+}
 
 // tableOf returns the rows of the table in the script's text: "id|pattern" lines between tableStart and tableEnd.
 func tableOf(script string) ([]string, error) {
@@ -53,23 +64,58 @@ func tableOf(script string) ([]string, error) {
 	return nil, fmt.Errorf("the table opened by %q is never closed by a line %q", tableStart, tableEnd)
 }
 
-// testsIn returns the top-level test names of the Go test files in dir.
+// testsIn returns the top-level tests of the package in dir, as go test finds them: the test files go/build selects
+// for this platform and its default build tags (a file a build constraint excludes doesn't count), parsed, so a test in a
+// comment or a string doesn't count either; a function counts when it is a test by name (isTestName), has no receiver,
+// no type parameters, no results and one parameter of type *testing.T, under whatever name the file imports testing as.
 func testsIn(dir string) (map[string]bool, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
+	pkg, err := build.Default.ImportDir(dir, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read the package in %s: %w", dir, err)
 	}
+	files := append(append([]string(nil), pkg.TestGoFiles...), pkg.XTestGoFiles...)
 	if len(files) == 0 {
 		return nil, fmt.Errorf("no test files in %s", dir)
 	}
 	out := map[string]bool{}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
+	fset := token.NewFileSet()
+	for _, name := range files {
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.SkipObjectResolution)
 		if err != nil {
 			return nil, err
 		}
-		for _, m := range testFunc.FindAllStringSubmatch(string(b), -1) {
-			out[m[1]] = true
+		testing := ""
+		for _, imp := range f.Imports {
+			if strings.Trim(imp.Path.Value, `"`) == "testing" {
+				testing = "testing"
+				if imp.Name != nil {
+					testing = imp.Name.Name
+				}
+			}
+		}
+		if testing == "" || testing == "_" {
+			continue
+		}
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Type.TypeParams != nil || fn.Type.Results != nil || !isTestName(fn.Name.Name) {
+				continue
+			}
+			ps := fn.Type.Params.List
+			if len(ps) != 1 || len(ps[0].Names) > 1 {
+				continue
+			}
+			star, ok := ps[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			sel, ok := star.X.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "T" {
+				continue
+			}
+			if x, ok := sel.X.(*ast.Ident); ok && x.Name == testing {
+				out[fn.Name.Name] = true
+			}
 		}
 	}
 	return out, nil
@@ -99,12 +145,13 @@ func checkMapping(ruleIDs []string, rows []string, tests map[string]bool) []stri
 			problems = append(problems, fmt.Sprintf("STALE     %s: the table names a rule that is not in config/crd", id))
 		}
 		for _, alt := range strings.Split(pattern, "|") {
-			m := rowTest.FindStringSubmatch(alt)
+			name, anchored := strings.CutPrefix(alt, "^")
+			name, closed := strings.CutSuffix(name, "$")
 			switch {
-			case m == nil:
+			case !anchored || !closed || !token.IsIdentifier(name) || !isTestName(name):
 				problems = append(problems, fmt.Sprintf("BAD PATTERN %s: %q is not an anchored test name (^TestName$)", id, alt))
-			case !tests[m[1]]:
-				problems = append(problems, fmt.Sprintf("UNKNOWN TEST %s: %s is not a test of api/v1alpha1/e2e", id, m[1]))
+			case !tests[name]:
+				problems = append(problems, fmt.Sprintf("UNKNOWN TEST %s: %s is not a test of api/v1alpha1/e2e", id, name))
 			}
 		}
 	}
@@ -117,11 +164,12 @@ func checkMapping(ruleIDs []string, rows []string, tests map[string]bool) []stri
 	return problems
 }
 
-// checkMappingCmd is "mutate-cel check-mapping CRDDIR SCRIPT E2EDIR".
-func checkMappingCmd(crdDir, script, e2eDir string) error {
+// mappingProblems runs the whole check on the files: the rules of the manifests in crdDir, the table of script, the
+// tests of e2eDir. It returns the problems and how many rules it read.
+func mappingProblems(crdDir, script, e2eDir string) (problems []string, nRules int, err error) {
 	crds, err := load(crdDir)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	var ids []string
 	for _, r := range rules(crds) {
@@ -129,23 +177,32 @@ func checkMappingCmd(crdDir, script, e2eDir string) error {
 	}
 	text, err := os.ReadFile(script)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	rows, err := tableOf(string(text))
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	tests, err := testsIn(e2eDir)
 	if err != nil {
+		return nil, 0, err
+	}
+	return checkMapping(ids, rows, tests), len(ids), nil
+}
+
+// checkMappingCmd is "mutate-cel check-mapping CRDDIR SCRIPT E2EDIR": it prints every problem to stderr and fails when
+// there is one.
+func checkMappingCmd(crdDir, script, e2eDir string) error {
+	problems, n, err := mappingProblems(crdDir, script, e2eDir)
+	if err != nil {
 		return err
 	}
-	problems := checkMapping(ids, rows, tests)
 	for _, p := range problems {
 		fmt.Fprintln(os.Stderr, p)
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("%d problems in the table of %s (%d rules in %s)", len(problems), script, len(ids), crdDir)
+		return fmt.Errorf("%d problems in the table of %s (%d rules in %s)", len(problems), script, n, crdDir)
 	}
-	fmt.Printf("mutate-cel: %d rules, each mapped to tests that exist\n", len(ids))
+	fmt.Printf("mutate-cel: %d rules, each mapped to tests that exist\n", n)
 	return nil
 }
