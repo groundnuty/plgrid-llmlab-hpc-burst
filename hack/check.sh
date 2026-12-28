@@ -30,6 +30,11 @@ go mod tidy -diff
 echo "== generated files" >&2
 hack/verify-generated.sh
 
+# Every CEL rule has a row in hack/mutate-cel.sh's table, naming tests that exist (the full mutation run is local and
+# long; this part is a second or so): a new rule can't merge without its row.
+echo "== CEL rules mapped to tests" >&2
+bash hack/mutate-cel.sh --check-mapping-only
+
 echo "== go test" >&2
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT

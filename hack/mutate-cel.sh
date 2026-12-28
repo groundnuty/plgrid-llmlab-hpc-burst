@@ -4,6 +4,12 @@
 # fails unless the test fails. A rule whose test still passes is not tested.
 #
 #   hack/mutate-cel.sh
+#   hack/mutate-cel.sh --check-mapping-only
+#
+# --check-mapping-only runs only the table check below (mutate-cel check-mapping): every rule has a row, every row a
+# rule, every test a row names exists in api/v1alpha1/e2e, every problem listed in one pass. It builds nothing but the
+# helper and starts no control plane, a second or so, so hack/check.sh runs it in every CI run: a new rule can't merge
+# without its row.
 #
 # For every rule in config/crd (hack/mutate-cel lists them) the script
 #   1. writes a copy of the manifests with that one rule's expression replaced by
@@ -27,6 +33,13 @@
 # under nice. It uses the port block 29200-29219 like the e2e suite, so it must
 # not run beside it.
 set -euo pipefail
+
+mapping_only=0
+case "${1:-}" in
+  "") ;;
+  --check-mapping-only) mapping_only=1 ;;
+  *) echo "usage: hack/mutate-cel.sh [--check-mapping-only]" >&2; exit 2 ;;
+esac
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
@@ -197,8 +210,12 @@ lock() {
   if [ -n "${HPCBURST_BUILD_LOCK:-}" ]; then flock "$HPCBURST_BUILD_LOCK" "$@"; else "$@"; fi
 }
 
-echo "mutate-cel: compiling the helper and the e2e test binary" >&2
 lock go build -o "$work/mutate-cel" ./hack/mutate-cel
+# The table check first: every rule has a row, every row a rule, every named test exists, every problem in one pass.
+"$work/mutate-cel" check-mapping config/crd hack/mutate-cel.sh api/v1alpha1/e2e
+if [ "$mapping_only" = 1 ]; then exit 0; fi
+
+echo "mutate-cel: compiling the e2e test binary" >&2
 lock go test -c -o "$work/e2e.test" ./api/v1alpha1/e2e
 
 # A tree laid out as the test binary expects: it reads ../../../config relative
@@ -224,33 +241,14 @@ run_suite() {
       "$work/e2e.test" -test.v -test.count=1 -test.timeout=5m -test.run "$1") >"$2" 2>&1
 }
 
+# The rules, in the helper's order; the table check above has matched them to the rows.
 mapfile -t listed < <("$work/mutate-cel" list config/crd | cut -f1)
 declare -A pattern
-fail=0
 # The first "|" ends the id; the rest of the line, further "|" included, is the pattern.
 while IFS='|' read -r id rest; do
   [ -n "$id" ] || continue
   pattern["$id"]=$rest
 done <<<"$table"
-
-# Every listed rule has a row, every row a rule.
-for id in "${listed[@]}"; do
-  if [ -z "${pattern["$id"]:-}" ]; then
-    echo "UNMAPPED  $id: no test is named for this rule in hack/mutate-cel.sh" >&2
-    fail=1
-  fi
-done
-for id in "${!pattern[@]}"; do
-  found=0
-  for l in "${listed[@]}"; do
-    if [ "$l" = "$id" ]; then found=1; fi
-  done
-  if [ "$found" != 1 ]; then
-    echo "STALE     $id: the table names a rule that is not in config/crd" >&2
-    fail=1
-  fi
-done
-if [ "$fail" != 0 ]; then exit 1; fi
 
 # Baseline: the re-serialised, unmutated manifests pass every mapped test, and
 # each of those tests ran.
@@ -264,6 +262,7 @@ if ! run_suite "$union" "$work/baseline.log"; then
   tail -40 "$work/baseline.log" >&2
   exit 1
 fi
+fail=0
 while read -r name; do
   if ! grep -q -- "^--- PASS: $name " "$work/baseline.log"; then
     echo "BASELINE: $name did not run and pass" >&2
