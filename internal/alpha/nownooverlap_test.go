@@ -61,10 +61,11 @@ func TestRowBsSlotHoldIsAtLeastItsOwnBounds(t *testing.T) {
 	}
 }
 
-// ReleaseWhenIdle is a property of the row, on exactly the two no-overlap rows (the plan's gap (b) on #376); every other
-// row's plan keeps the default retention.
+// ReleaseWhenIdle is a property of the row, on exactly the two no-overlap rows (the plan's gap (b) on #376) and the operator-commands row, whose
+// end --now keeps its deployment, so that retention's idle limit releases its job, not its example's 30 minutes (opcmd.go); every other row's plan
+// keeps the default retention.
 func TestReleaseWhenIdleIsOnTheNoOverlapRowsAlone(t *testing.T) {
-	want := map[string]bool{"alpha-helios-nooverlap": true, "alpha-athena-now-nooverlap": true}
+	want := map[string]bool{"alpha-helios-nooverlap": true, "alpha-athena-now-nooverlap": true, SanoOperatorCommandsName: true}
 	for _, r := range Rows() {
 		p := r.Plan()
 		if r.ReleaseWhenIdle != want[r.Name] || p.ReleaseWhenIdle != want[r.Name] || (p.ReleaseWhenIdle && p.IdleLimit <= 0) {

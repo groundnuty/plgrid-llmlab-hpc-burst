@@ -72,6 +72,7 @@ var alphaShapes = []alphaShape{
 	// The model rows (issue #735; internal/alpha, sanomodel.go, over internal/modelcheck): the serve row's shape, serving a model of our own through the agent path.
 	{"alpha-sano-model-nanbeige", "TestAlphaSanoModelNanbeige", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, one job, no requeue", "", "SEEDACCT-sano", true},
 	{"alpha-sano-model-inkling", "TestAlphaSanoModelInkling", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, one job, no requeue", "", "SEEDACCT-sano", true},
+	{"alpha-sano-operator-commands", "TestAlphaSanoOperatorCommands", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, one job, no requeue", "", "SEEDACCT-sano", true},
 	// The baseline row (issue #764): the serve row's shape on Sano, with LLMLab attached and the generator run beside it.
 	{"beta-sano-llmlab-baseline", "TestBetaSanoLLMLabBaseline", "sano", "partition gpu, 1 GPU, 4 CPU, 65536Mi, time limit 01:46:00, one job, no requeue", "", "SEEDACCT-sano", true},
 	// The baseline's Athena twin (issue #764): row A's shape and slot on plgrid-now, with LLMLab attached and the generator run beside it.
@@ -694,7 +695,7 @@ func TestAStepThatDiesMidWaitFailsAndItsJobsAreCancelled(t *testing.T) {
 func TestATunnelRowNotRunAtItsFirstEndIsCleanedUpByItsPrefix(t *testing.T) {
 	// The Sano serve row (issue #735) is a row of one job with no start wait, so its first clock is cut at its deployment's first end too: a queue
 	// wait of 90 minutes is NOT RUN there, not a FAIL (internal/alpha, FirstClock).
-	for _, row := range []string{"tunnel-hour-helios", "tunnel-hour-athena", "alpha-sano-serve", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling", "beta-sano-llmlab-baseline"} {
+	for _, row := range []string{"tunnel-hour-helios", "tunnel-hour-athena", "alpha-sano-serve", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling", "alpha-sano-operator-commands", "beta-sano-llmlab-baseline"} {
 		t.Run(row, func(t *testing.T) {
 			w := newAlphaWorld(t)
 			res := w.run([]string{"STUB_ALPHA_MODE=untagged-not-run"}, "--run", row, "--yes")
@@ -738,7 +739,7 @@ func TestASignalDuringAnAlphaRunRunsTheCleanup(t *testing.T) {
 }
 
 func TestPlanNamesTheAlphaRowsWhenTheStackChanges(t *testing.T) {
-	alphaRows := []string{"alpha-athena-handover", "alpha-helios-nooverlap", "tunnel-hour-athena", "tunnel-hour-helios", "alpha-athena-now-serve", "alpha-athena-now-nooverlap", "beta-athena-now-router", "beta-athena-now-keeper", "beta-athena-now-bulk", "beta-helios-now-router", "alpha-sano-serve", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling", "alpha-sano-handover", "beta-sano-llmlab-baseline", "beta-athena-now-llmlab-baseline"}
+	alphaRows := []string{"alpha-athena-handover", "alpha-helios-nooverlap", "tunnel-hour-athena", "tunnel-hour-helios", "alpha-athena-now-serve", "alpha-athena-now-nooverlap", "beta-athena-now-router", "beta-athena-now-keeper", "beta-athena-now-bulk", "beta-helios-now-router", "alpha-sano-serve", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling", "alpha-sano-operator-commands", "alpha-sano-handover", "beta-sano-llmlab-baseline", "beta-athena-now-llmlab-baseline"}
 	// The rehearsal row (issue #193) builds and runs the same stack, on this host: it is a local row.
 	stackRows := append(append([]string{}, alphaRows...), "rehearsal-part3")
 	cases := []struct {
@@ -751,7 +752,7 @@ func TestPlanNamesTheAlphaRowsWhenTheStackChanges(t *testing.T) {
 		{"the rows' own package", "internal/alpha/alpha.go", "package alpha\n\nvar X = 1\n", append(append([]string{}, alphaRows...), "alpha-sano-model-attach")},
 		{"a stack binary", "cmd/hpcburst-front/main.go", "package main\n\nimport _ \"example.test/fx/internal/stack\"\n\nfunc main() { _ = 1 }\n", stackRows},
 		{"the example the rows apply", "examples/provider-athena-a100.yaml", "kind: Provider\nx: 1\n", []string{"alpha-athena-handover"}},
-		{"the Sano example the Sano rows apply", "examples/provider-sano-a100.yaml", "kind: Provider\nx: 1\n", []string{"alpha-sano-handover", "alpha-sano-model-inkling", "alpha-sano-model-nanbeige", "alpha-sano-serve", "alpha-sano-stage", "beta-sano-llmlab-baseline"}},
+		{"the Sano example the Sano rows apply", "examples/provider-sano-a100.yaml", "kind: Provider\nx: 1\n", []string{"alpha-sano-handover", "alpha-sano-model-inkling", "alpha-sano-operator-commands", "alpha-sano-model-nanbeige", "alpha-sano-serve", "alpha-sano-stage", "beta-sano-llmlab-baseline"}},
 		{"a package the accounting rows and conformance run, not the stack", "internal/providerctl/providerctl.go", "package providerctl\n\nimport _ \"example.test/fx/internal/slurm\"\n\nvar X = 1\n",
 			[]string{"conformance-athena", "conformance-helios", "conformance-helios-gh200", "gpu-accounting-athena", "gpu-accounting-athena-now", "gpu-accounting-helios", "reach-athena", "reach-helios", "reach-host-dialed-athena", "reach-host-dialed-helios", "alpha-athena-now-stage", "alpha-athena-now-stage-qwen3-vl", "alpha-sano-stage"}},
 	}

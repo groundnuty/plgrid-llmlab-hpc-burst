@@ -118,7 +118,14 @@ func livePorts(listen string) stack.Ports {
 
 // portsFor are a row's ports out of the base block's: the bulk path grows up's block from 13 ports to 16, base+13 to base+15 (the second frps),
 // which the base block's client listener at base+13 would take, so the bulk row's is at base+16, still in #245's 29700-29719 (IMPL-COMMON).
+//
+// The operator-commands row runs in its own block, 28620-28639 (IMPL-COMMON's for #834's operator commands): up's block from 28620, the client listener
+// at base+13. Its dial-home listener stays the one the settings name, which in direct mode is the address the cluster dials.
 func portsFor(name string, p stack.Ports) stack.Ports {
+	if name == SanoOperatorCommandsName {
+		p.Base, p.ClientAddr = 28620, "127.0.0.1:28633"
+		return p
+	}
 	if name == BetaBulkName {
 		p.ClientAddr = "127.0.0.1:29716"
 		if p.DialHomeListen != "" {
@@ -300,6 +307,9 @@ func (f failedSteps) Baseline(context.Context, Plan) (BaselineObs, error) {
 }
 func (f failedSteps) ModelServe(context.Context, Plan) (ModelServeObs, error) {
 	return ModelServeObs{}, f.err
+}
+func (f failedSteps) OperatorCommands(context.Context, Plan) (OperatorObs, error) {
+	return OperatorObs{}, f.err
 }
 func (f failedSteps) Ledger() Ledger              { return &BatchLedger{} }
 func (f failedSteps) Close(context.Context) error { return nil }

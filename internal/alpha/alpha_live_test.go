@@ -211,6 +211,16 @@ func TestAlphaSanoModelInkling(t *testing.T) {
 	runRow(t, "modelserve", SanoModelInklingName)
 }
 
+// TestAlphaSanoOperatorCommands is the operator-commands row of alpha.5's gate (opcmd.go; #834; the science agent's rulings on #145): on Sano's shared
+// batch login, beside another framework stack's jobs, hpcburst check PASS; can-submit UNSAFE while serving; end --now and its end recorded, the job
+// then gone; can-submit SAFE with the other stack's jobs under foreign; and a later endTime on the ended deployment creating nothing across ten passes,
+// with one EndTimeIgnored and can-submit still SAFE. It starts warm from the Provider's staging, or is NOT RUN when its job does not start in time.
+//
+//livecheck:alpha-sano-operator-commands
+func TestAlphaSanoOperatorCommands(t *testing.T) {
+	runRow(t, "operatorcommands", SanoOperatorCommandsName)
+}
+
 // TestBetaSanoLLMLabBaseline is HBEP-764's baseline row (issue #764, item 4; baseline.go) on Sano's gpu partition under profiles/sano.yaml: Qwen3-VL-8B on
 // one A100 and on LLMLab, LLMLab attached by a managed Provider as HBEP-5's overflow, on today's code with no Workload. P0 (one request answered by LLMLab
 // before the GPU job), the gate, P1 (N = the cap, none to LLMLab), P1-long (24k to 28k contexts, the engine's KV use and preemptions at the cap), P2 (N = the

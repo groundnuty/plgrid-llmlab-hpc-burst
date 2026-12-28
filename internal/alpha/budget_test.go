@@ -113,6 +113,11 @@ func TestTheStartupInTheWorstCaseIsTheStacksOwn(t *testing.T) {
 // sampler's and the prober's own, which no step waits on past what is listed).
 var liveWaits = map[string]string{
 	"Close: context.WithTimeout(CloseTimeout)":                                                    "term: CloseTimeout",
+	"OperatorCommands: r.waitFor(stack.WaitDeadline)":                                             "the lease (the end recorded by the pass after end --now, while the job drains within it)",
+	"OperatorCommands: r.waitState(r.dw + r.tm.IdleLimit + EndMargin)":                            "term: the drain window, the idle limit and EndMargin",
+	"opRun: stack.BoundedDeadline(OperatorCommandTimeout)":                                        "the lease (check, the first can-submit and end --now come before the drain start), and term: 2*OperatorCommandTimeout (the two can-submits past the job)",
+	"opEditEndTime: r.syncWatch(stack.KindAllocations | stack.KindInstances)":                     "term: stack.CatchUpWorstCase",
+	"opEditEndTime: r.waitFor(OperatorPassesWait)":                                                "term: OperatorPassesWait",
 	"startStack: r.waitFor(stack.WaitDeadline)":                                                   "startup",
 	"endAt: context.WithTimeout(stack.APICallTimeout)":                                            "a call",
 	"firstJobStarted: time.Sleep(time.Second)":                                                    "pacing",
@@ -222,7 +227,7 @@ func waitOf(fset *token.FileSet, fn string, call *ast.CallExpr) string {
 func TestTheLiveStepsWaitOnWhatTheSumsCount(t *testing.T) {
 	fset := token.NewFileSet()
 	found := map[string]int{}
-	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go", "sanomodel_flow_test.go"} {
+	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go", "sanomodel_flow_test.go", "opcmd_flow_test.go"} {
 		f, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
 			t.Fatal(err)

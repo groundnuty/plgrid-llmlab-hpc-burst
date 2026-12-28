@@ -111,6 +111,8 @@ type Steps interface {
 	Baseline(ctx context.Context, p Plan) (BaselineObs, error)
 	// ModelServe is a model row on Sano (issue #735; sanomodel.go). Beside what it saw it may return ErrNotStarted.
 	ModelServe(ctx context.Context, p Plan) (ModelServeObs, error)
+	// OperatorCommands is the operator-commands row on Sano (#834; opcmd.go). Beside what it saw it may return ErrNotStarted.
+	OperatorCommands(ctx context.Context, p Plan) (OperatorObs, error)
 	// NowNoOverlap is row B on plgrid-now (issue #376; nownooverlap.go). Beside what it saw it may return ErrSlotTaken
 	// or ErrSecondNotStarted, which leave the predecessor's part to judge.
 	NowNoOverlap(ctx context.Context, p Plan) (NowNoOverlapObs, error)

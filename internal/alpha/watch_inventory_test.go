@@ -39,6 +39,10 @@ var watchReaders = map[string]stack.WatchClass{
 	"nowSuccessorStart":     {Why: "waits itself: a wait whose condition is the watch and the queue, bounded by SuccessorAllocationWait and the start wait; a refusal it misses is read again after NowNoOverlap's catch-up (nowNoOverlapFromWatch)"},
 	"nowThirdJobSign":       {Why: "successorOf's stop: a wait's condition on the watch, which only ends the wait early"},
 	"allocations":           {Why: "helper: firstJobStarted's read, classed here"},
+	// The operator-commands row (#834; opcmd_flow_test.go).
+	"opEditEndTime": {Syncs: []string{"KindAllocations|KindInstances"}},
+	"opSeen": {Why: "helper: opEditEndTime makes the catch-up before its read after the passes; its read before the edit takes the API's list too, and an " +
+		"object the watch had not yet seen there shows only as created after, a failure, never a pass"},
 }
 
 func TestWatchInventory(t *testing.T) {
