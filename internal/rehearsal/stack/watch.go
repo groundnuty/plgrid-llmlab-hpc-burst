@@ -212,6 +212,9 @@ func (rec *Recorder) Of(uid types.UID) []Observation {
 // Last returns the last version of each Instance the watch saw, in the order
 // first seen.
 func (rec *Recorder) Last() []v1alpha1.Instance {
+	if rec == nil {
+		return nil // a run that failed before its watch started saw none
+	}
 	var out []v1alpha1.Instance
 	for _, uid := range rec.UIDs() {
 		obs := rec.Of(uid)

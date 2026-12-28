@@ -31,7 +31,8 @@ var watchReaders = map[string]stack.WatchClass{
 	// The router row (issue #521; betarouter_flow_test.go).
 	"BetaRouter": {Why: "its restart count reads the Instances' last versions after workerRestart's catch-up of them, which follows the only restart the row makes"},
 
-	"firstJobStarted": {Why: "waits itself: a wait whose condition is the watch"},
+	"firstJobStarted":       {Why: "waits itself: a wait whose condition is the watch"},
+	"logInstanceConditions": {Why: "a failed run's evidence for the test log: it prints the Instances' last versions as delivered, decides nothing, and judges nothing a catch-up could change"},
 	// Row B (issue #376; now_nooverlap_flows_test.go).
 	"NowNoOverlap":          {Syncs: []string{"KindAllocations|KindDeployments|KindInstances"}},
 	"nowNoOverlapFromWatch": {Why: "helper: NowNoOverlap makes the catch-up before it calls this"},

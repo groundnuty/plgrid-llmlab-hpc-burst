@@ -97,7 +97,7 @@ func TestCrashLoopHoldRecordIsWrittenAndLiftedUnderTheLifecycleIdentity(t *testi
 
 	// The failed first start writes the record, through the lifecycle identity.
 	p := pass(start)
-	if err := p.recordHold(in, v1alpha1.ReasonQualificationFailed); err != nil {
+	if err := p.recordHold(in, v1alpha1.ReasonQualificationFailed, "the Instance's qualification failed"); err != nil {
 		t.Fatalf("recordHold under the lifecycle identity: %v", err)
 	}
 	name := "crash-loop-hold-" + string(in.UID)

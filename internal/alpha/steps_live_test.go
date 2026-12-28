@@ -449,6 +449,7 @@ func (r *liveRun) Close(ctx context.Context) error {
 	// has stopped and written them out.
 	keep := r.t.Failed() || r.keepEvidence
 	if keep {
+		r.logInstanceConditions() // the test log only, never the post (evidence_conditions_test.go)
 		r.keepAgentLogs(cctx)
 	}
 	if r.h != nil {

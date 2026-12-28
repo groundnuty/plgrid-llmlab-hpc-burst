@@ -235,12 +235,13 @@ A ModelDeployment with a managed source (an entry LLMLab serves) gets none of th
 
 - **Means:** an Instance of the deployment ended `RestartLoop`, or ended `QualificationFailed` or `StartTimeout` without ever having been ready (a failed first start; a miss of the throughput gate excepted), while no Instance of its deployment ID was ready. The message names the trigger, the failed Instance, the held ID and the hold record, `crash-loop-hold-<failed Instance UID>`.
 - **The controller** creates no Allocation and no Instance on that ID while the hold stands. It cancels, drains and blocks nothing that exists: a pending Instance goes on, and a ready one serves until its drain. It lifts the hold by itself when an Instance of the held ID becomes ready, when the serving spec changes (a new ID), or, after a failed first start, when the workload changes; each lift fires one `ready` event `CrashLoopHoldLifted` and marks the record lifted ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Health and restarts, The crash-loop hold).
-- **You:** find why the Instance failed, from its end reason and conditions in `hbk describe instance <instance>`, and read the record:
+- **You:** read why the Instance failed in the hold's record, the ControllerRevision named `crash-loop-hold-<failed Instance UID>` in the message; the Instance and its job's log may already be gone. Its data holds the trigger, the failed Instance's end message (`endMessage`), and each of its conditions that was not True when it ended (`conditions`, the failed check's reason and message among them, each message cut to 4 KiB). One command prints it, with that name as `<record>`:
 
   ```
-  hbk get controllerrevisions -l hpcburst.groundnuty.github.io/record=crash-loop-hold
   hbk get controllerrevision <record> -o yaml
   ```
+
+  `hbk get controllerrevisions -l hpcburst.groundnuty.github.io/record=crash-loop-hold` lists every hold record.
 
   Fix the spec or the workload: a qualification-only change, such as a larger `outputTokens.typical` or a shorter `contextTokens.longest`, lifts a failed first start's hold. To try the same spec again, name the record in the annotation; a value that names no unlifted record lifts nothing:
 
