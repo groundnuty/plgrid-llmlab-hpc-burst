@@ -199,7 +199,7 @@ func (p *pass) failNoted(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reas
 func (p *pass) failEnd(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, note string, rehash bool) error {
 	p.r.Recorder.Event(in, nil, eventFailing, reason, note)
 	// A crash-loop hold's record is written before the end, so a crash between the two never loses it (hold.go).
-	if err := p.recordHold(in, reason); err != nil {
+	if err := p.recordHold(in, reason, msg); err != nil {
 		return err
 	}
 	d := p.decideKeep(in, alloc, reason, rehash)
