@@ -158,6 +158,30 @@ spec:
                   Absent, no grant end is recorded.
                 format: date-time
                 type: string
+              keepOnFailure:
+                description: |-
+                  KeepOnFailure keeps a failed Instance's Allocation for a retry on it, on a scarce cluster where a new job can wait
+                  a day or more (beta; HBEP-4, Provider settings; HBEP-7, Keep on failure). Absent, a failed Instance's Allocation
+                  is released at once.
+                properties:
+                  idleLimit:
+                    description: |-
+                      IdleLimit is how long after its first kept failure a kept Allocation with nothing placed on it is released.
+                      Unset means 1 h; the controller applies the default, so the stored object keeps what was written.
+                    maxLength: 63
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: idleLimit must be a positive duration that fits Go's
+                        time.Duration (at most 2562047h)
+                      rule: duration(self) > duration('0s')
+                  maxRetries:
+                    description: 'MaxRetries is how many retries on a kept Allocation
+                      may fail: the next failure releases it. Unset means 1.'
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               platformProfileRef:
                 description: |-
                   PlatformProfileRef names the PlatformProfile of the provider's platform.
