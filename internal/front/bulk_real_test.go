@@ -25,6 +25,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -167,12 +169,19 @@ func newRealBulkFront(t *testing.T, pluginMux *http.ServeMux, token bool, mount 
 // startFrpc starts the token frpc, or the bulk frpc with bulk, for the Instance.
 func (r *realBulkFront) startFrpc(bulk bool) (*os.Process, <-chan struct{}) {
 	r.t.Helper()
-	if bulk {
-		_, p, done := r.rig.startFrpcProc(string(r.uid), filepath.Join(r.dir, "bulk.sock"), r.dialHome, bulkName, r.rig.bulkCert, true)
-		return p, done
-	}
-	_, p, done := r.rig.startFrpcProc(string(r.uid), filepath.Join(r.dir, "token.sock"), r.dialHome, agentapi.DialHomeServerName, r.rig.first, false)
+	p, done, _ := r.startFrpcLogged(bulk)
 	return p, done
+}
+
+// startFrpcLogged is startFrpc that also returns the frpc's log file.
+func (r *realBulkFront) startFrpcLogged(bulk bool) (*os.Process, <-chan struct{}, string) {
+	r.t.Helper()
+	if bulk {
+		log, p, done := r.rig.startFrpcProc(string(r.uid), filepath.Join(r.dir, "bulk.sock"), r.dialHome, bulkName, r.rig.bulkCert, true)
+		return p, done, log
+	}
+	log, p, done := r.rig.startFrpcProc(string(r.uid), filepath.Join(r.dir, "token.sock"), r.dialHome, agentapi.DialHomeServerName, r.rig.first, false)
+	return p, done, log
 }
 
 // register runs probe rounds until both transports count as registered.
@@ -380,16 +389,45 @@ func frpsAPI(web, pw, path string) string {
 	return string(b)
 }
 
-// frpsClients is how many frpc control sessions the frps at web runs (its /api/serverinfo clientCounts: frp v0.71.1
-// counts one when a control's worker starts and drops it when the worker ends), or -1 when that can't be read.
-func frpsClients(web, pw string) int64 {
-	var v struct {
-		ClientCounts *int64 `json:"clientCounts"`
+// frpsOnline returns the run IDs of the clients the frps at web lists online (its /api/clients; frp v0.71.1 lists
+// clients that went offline too, with online false).
+func frpsOnline(web, pw string) ([]string, error) {
+	raw := frpsAPI(web, pw, "/api/clients")
+	var list []struct {
+		RunID  string `json:"runID"`
+		Online *bool  `json:"online"`
 	}
-	if json.Unmarshal([]byte(frpsAPI(web, pw, "/api/serverinfo")), &v) != nil || v.ClientCounts == nil {
-		return -1
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil, fmt.Errorf("/api/clients is not a client list (%.200q): %w", raw, err)
 	}
-	return *v.ClientCounts
+	var out []string
+	for _, c := range list {
+		if c.Online == nil || c.RunID == "" {
+			return nil, fmt.Errorf("/api/clients lists a client without a run ID or an online state: %.200q", raw)
+		}
+		if *c.Online {
+			out = append(out, c.RunID)
+		}
+	}
+	return out, nil
+}
+
+// frpcRunIDRE is frpc v0.71.1's login line, "login to server success, get run id [<id>]".
+var frpcRunIDRE = regexp.MustCompile(`login to server success, get run id \[([0-9a-f]+)\]`)
+
+// frpcRunID is the run ID frps gave the frpc whose log is log: its last login line (frpc keeps its run ID when it
+// logs in again).
+func frpcRunID(t *testing.T, log string) string {
+	t.Helper()
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatalf("read the frpc's log: %v", err)
+	}
+	m := frpcRunIDRE.FindAllSubmatch(b, -1)
+	if len(m) == 0 {
+		t.Fatalf("the frpc's log %s names no run ID (no %q line)", filepath.Base(log), "login to server success")
+	}
+	return string(m[len(m)-1][1])
 }
 
 // frpsClientList is the frps at web's /api/clients, each client's hostname redacted (a test log is public; the rest of
@@ -412,24 +450,37 @@ func frpsClientList(web, pw string) string {
 	return string(b)
 }
 
-// requireOneClient fails the test when the frps at web, whose one frpc the test has stopped, does not run exactly one
-// client: a second frpc logged in there could serve the UID while the stopped one can't, so a cut through it proves
+// requireOnlyStopped fails the test when the frps at web lists online any client but the frpc the test stopped, known
+// by its run ID: a second live client could serve the UID while the stopped one can't, so a cut through it proves
 // nothing (#879's CI run of 28 Dec 2026 answered 200 from the test's engine with both of the test's frpc stopped; how a
-// second client got there is unexplained).
-func requireOneClient(t *testing.T, side, web, pw string) {
+// second client got there is unexplained). It counts no time: the stopped frpc's own control, online or closed by frps's
+// heartbeat timeout by then, never fails it.
+func requireOnlyStopped(t *testing.T, side, web, pw, stopped string) {
 	t.Helper()
-	if n := frpsClients(web, pw); n != 1 {
-		t.Fatalf("the test proves nothing: %d clients logged in on the stopped side's frps (%s at %s), want the one frpc it stopped (-1: not readable)\n/api/clients: %s",
-			n, side, web, frpsClientList(web, pw))
+	online, err := frpsOnline(web, pw)
+	if err != nil {
+		t.Fatalf("the test proves nothing: the stopped side's frps (%s at %s) lists no readable clients: %v", side, web, err)
+	}
+	var others []string
+	for _, id := range online {
+		if id != stopped {
+			others = append(others, id)
+		}
+	}
+	if len(others) > 0 {
+		t.Fatalf("the test proves nothing: %d clients logged in on the stopped side's frps (%s at %s) besides the frpc it stopped (run ID %s): %v\n/api/clients: %s",
+			len(others), side, web, stopped, others, frpsClientList(web, pw))
 	}
 }
 
-// TestFrpsClientsReadsServerInfo: requireOneClient's count is frps's /api/serverinfo clientCounts, read with the web
-// server's credentials; a reply without the field, a refused login or no server reads as -1, never as one client.
-func TestFrpsClientsReadsServerInfo(t *testing.T) {
+// TestRequireOnlyStoppedReadsTheClientList: the guard's reading of frps's /api/clients (online run IDs, with the web
+// server's credentials; a reply that is not a client list, or an entry without a run ID or an online state, is an
+// error, never "no other client"), the stopped frpc's run ID from its log (the last login line), and the hostname
+// redaction of the list the failure prints.
+func TestRequireOnlyStoppedReadsTheClientList(t *testing.T) {
 	serve := func(body string) string {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			if u, p, ok := req.BasicAuth(); !ok || u != agentapi.FrpsWebUser || p != "pw" || req.URL.Path != "/api/serverinfo" {
+			if u, p, ok := req.BasicAuth(); !ok || u != agentapi.FrpsWebUser || p != "pw" || req.URL.Path != "/api/clients" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -440,35 +491,33 @@ func TestFrpsClientsReadsServerInfo(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name, body string
-		want       int64
+		want       []string
+		err        bool
 	}{
-		{"one client", `{"version":"0.71.1","clientCounts":1,"curConns":0}`, 1},
-		{"two clients", `{"clientCounts":2}`, 2},
-		{"no field", `{"version":"0.71.1"}`, -1},
-		{"not JSON", `<html>`, -1},
+		{"the stopped one online", `[{"runID":"aa","online":true,"hostname":"h"}]`, []string{"aa"}, false},
+		{"a second one online", `[{"runID":"aa","online":true},{"runID":"bb","online":true}]`, []string{"aa", "bb"}, false},
+		{"an offline one", `[{"runID":"aa","online":true},{"runID":"bb","online":false}]`, []string{"aa"}, false},
+		{"none online", `[{"runID":"aa","online":false}]`, nil, false},
+		{"no online field", `[{"runID":"aa"}]`, nil, true},
+		{"no run ID", `[{"online":true}]`, nil, true},
+		{"not a list", `{"clients":[]}`, nil, true},
 	} {
-		if got := frpsClients(serve(c.body), "pw"); got != c.want {
-			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		got, err := frpsOnline(serve(c.body), "pw")
+		if (err != nil) != c.err || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %v, %v; want %v, error %v", c.name, got, err, c.want, c.err)
 		}
 	}
-	clients := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `[{"clientID":"c1","hostname":"some-host","clientIP":"127.0.0.1","online":true}]`)
-	}))
-	t.Cleanup(clients.Close)
-	if got := frpsClientList(strings.TrimPrefix(clients.URL, "http://"), "pw"); strings.Contains(got, "some-host") || !strings.Contains(got, `"clientID":"c1"`) {
+	if _, err := frpsOnline(serve(`[]`), "wrong"); err == nil {
+		t.Error("a refused login: no error")
+	}
+	if got := frpsClientList(serve(`[{"runID":"aa","hostname":"some-host","online":true}]`), "pw"); strings.Contains(got, "some-host") || !strings.Contains(got, `"runID":"aa"`) {
 		t.Errorf("the client list %s: want the hostname redacted and the rest kept", got)
 	}
-	if got := frpsClients(serve(`{"clientCounts":1}`), "wrong"); got != -1 {
-		t.Errorf("a refused login: %d, want -1", got)
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	if got := frpsClients(addr, "pw"); got != -1 {
-		t.Errorf("no server: %d, want -1", got)
+	log := filepath.Join(t.TempDir(), "frpc.log")
+	writeMode600(t, log, "2026-12-28 04:55:07.762 [I] [client/service.go:355] [aa] login to server success, get run id [aa]\n"+
+		"2026-12-28 04:55:30.000 [I] [client/service.go:355] [bb] login to server success, get run id [bb]\n")
+	if got := frpcRunID(t, log); got != "bb" {
+		t.Errorf("run ID %q, want the last login's bb", got)
 	}
 }
 
@@ -569,16 +618,16 @@ func drainSpare(t *testing.T, mux, web, pw, uid string) {
 // taken by a dummy connection first (drainSpare), so frps's own wait is what cuts it, every time: with
 // the spare left there, a request given it waits on the stopped frpc until the front's idleTimeout.
 //
-// Before each cut the stopped side's frps must run exactly one client, the frpc the test stopped
-// (requireOneClient): only a second live client could answer through it. A cut answered otherwise than
+// Before each cut the stopped side's frps must list no client online but the frpc the test stopped, known
+// by the run ID in its own log (requireOnlyStopped): only a second live client could answer through it. A cut answered otherwise than
 // 502 upstream_closed logs the rig's state (dumpRig): #879's CI run of 28 Dec 2026 got a 200 from the
 // test's own engine with both frpc stopped, and the cause is unexplained (100 runs since, local and
 // under load on Sano, did not show it).
 func TestRealBulkCutBeforeHeadersRaisesNoPause(t *testing.T) {
 	r := newRealBulkFront(t, nil, false, nil)
 	f, uid := r.bulkFront, r.uid
-	tokenProc, _ := r.startFrpc(false)
-	bulkProc, _ := r.startFrpc(true)
+	tokenProc, _, tokenLog := r.startFrpcLogged(false)
+	bulkProc, _, bulkLog := r.startFrpcLogged(true)
 	r.register("both transports to register through the real frps")
 	stop := func(name string, p *os.Process) {
 		t.Helper()
@@ -604,7 +653,7 @@ func TestRealBulkCutBeforeHeadersRaisesNoPause(t *testing.T) {
 
 	stop("the bulk frpc", bulkProc)
 	drainSpare(t, r.rig.host.FrpsBulkTCPMuxAddr(), r.rig.host.FrpsBulkWebAddr(), r.rig.pwBulk, string(uid))
-	requireOneClient(t, "the bulk side", r.rig.host.FrpsBulkWebAddr(), r.rig.pwBulk)
+	requireOnlyStopped(t, "the bulk side", r.rig.host.FrpsBulkWebAddr(), r.rig.pwBulk, frpcRunID(t, bulkLog))
 	cut("the bulk request with the bulk frpc stopped")
 	if f.bulk.tun.Registered(uid) {
 		t.Error("the bulk transport is still registered after its request was cut before the headers")
@@ -625,7 +674,7 @@ func TestRealBulkCutBeforeHeadersRaisesNoPause(t *testing.T) {
 	// The control: the same cut on the token transport counts toward the pause.
 	stop("the token frpc", tokenProc)
 	drainSpare(t, r.rig.host.FrpsTCPMuxAddr(), r.rig.host.FrpsWebAddr(), r.rig.pwFirst, string(uid))
-	requireOneClient(t, "the token side", r.rig.host.FrpsWebAddr(), r.rig.pwFirst)
+	requireOnlyStopped(t, "the token side", r.rig.host.FrpsWebAddr(), r.rig.pwFirst, frpcRunID(t, tokenLog))
 	cut("the token request with the token frpc stopped")
 	if n := f.router.failures(f.keys[0]); n != 1 {
 		t.Errorf("the token cut counted %d failures toward the pause, want 1: the control can't tell the bulk cut apart", n)
