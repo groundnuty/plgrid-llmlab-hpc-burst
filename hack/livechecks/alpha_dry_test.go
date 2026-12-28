@@ -173,7 +173,8 @@ var modelServePassing = []string{"text-sentence", "tool-content-name-only", "kv-
 var modelServeImagePassing = []string{"image-capitalised", "image-word-boundary"}
 var operatorCommandsFaults = []string{"check-fails", "check-not-run", "serving-safe", "unsafe-exit-only", "kubeconfig", "end-fails", "not-ended", "job-lingers",
 	"after-unknown", "after-unmatched", "foreign-missing", "foreign-unseen", "foreign-own", "shared-prefix", "edit-not-applied", "few-passes", "allocation-after-edit",
-	"instance-after-edit", "job-after-edit", "end-dropped", "ignored-none", "ignored-twice", "ignored-counted-twice", "unsafe-after-edit", "untagged"}
+	"instance-after-edit", "job-after-edit", "end-dropped", "ignored-none", "ignored-raised-twice", "ignored-no-object", "raised-unread", "controller-restarted",
+	"queue-unread", "unsafe-after-edit", "untagged"}
 
 // betaRouterFaults are the router row's failing faults (issue #521; internal/alpha, dry_betarouter_test.go's betaRouterCases). Its NOT RUNs,
 // a node whose glibc is under 2.30, are TestTheRouterRowsGlibcNotRunThroughTheScript's; the dry run at the minimum is no failure.

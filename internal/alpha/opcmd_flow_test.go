@@ -8,6 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +22,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/eventcount"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/rehearsal/stack"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
 // opTagShaped is the shape of a job tag, as hpcburst can-submit reads it: hb-, 1 to 40 characters of an Allocation name, '-', 12 hex digits.
@@ -41,11 +46,11 @@ func (r *liveRun) OperatorCommands(ctx context.Context, p Plan) (OperatorObs, er
 	}
 	ns := r.opNamespace()
 	kube := filepath.Join(r.h.State, "kubeconfig")
-	o.Check = r.opRun(append([]string{"check", r.w.md.Name, "--kubeconfig", kube, "--front", "http://" + r.h.Ports.ClientAddr,
+	o.Check = r.opRun(ctx, append([]string{"check", r.w.md.Name, "--kubeconfig", kube, "--front", "http://" + r.h.Ports.ClientAddr,
 		"--key-file", r.opKeyFile(), "--json"}, ns...))
-	o.Serving = r.canSubmit()
+	o.Serving = r.canSubmit(ctx)
 	endCmd := time.Now()
-	o.End = r.opRun(append([]string{"end", r.w.md.Name, "--now", "--kubeconfig", kube}, ns...))
+	o.End = r.opRun(ctx, append([]string{"end", r.w.md.Name, "--now", "--kubeconfig", kube}, ns...))
 	// On state: the end recorded, then nothing of the run that can-submit reads as live (no live Instance or Allocation, and the job gone from the
 	// queue or ended). can-submit then runs once: polling it until SAFE would retry the assertion.
 	r.waitFor(stack.WaitDeadline, "the deployment's end recorded", func() bool {
@@ -53,13 +58,15 @@ func (r *liveRun) OperatorCommands(ctx context.Context, p Plan) (OperatorObs, er
 		o.EndedAt = at
 		return ok
 	})
-	r.waitState(r.dw+EndMargin, "nothing of the run live after the end", r.opRunGone)
+	// The drain, then the idle limit after which retention releases the emptied Allocation (the row's ReleaseWhenIdle), then the job's end.
+	r.waitState(r.dw+r.tm.IdleLimit+EndMargin, "nothing of the run live after the end", r.opRunGone)
 	o.JobGone, o.JobGoneAfter = true, time.Since(endCmd)
-	o.QueueBefore = r.opQueue(false)
-	o.AfterEnd = r.canSubmit()
-	o.QueueAfter = r.opQueue(false)
+	before, berr := r.opQueue(false)
+	o.AfterEnd = r.canSubmit(ctx)
+	after, aerr := r.opQueue(false)
+	o.QueueBefore, o.QueueAfter, o.QueueRead = before, after, berr == nil && aerr == nil
 	o.Edit = r.opEditEndTime(ctx)
-	o.AfterEdit = r.canSubmit()
+	o.AfterEdit = r.canSubmit(ctx)
 	if o.Tags, err = r.runTags(); err != nil {
 		return OperatorObs{}, err
 	}
@@ -85,15 +92,18 @@ func (r *liveRun) opKeyFile() string {
 
 // canSubmit runs hpcburst can-submit as the row must: against the state directory, so that it reads the stack's restore record and can call a job
 // another stack's (#856), and with its report.
-func (r *liveRun) canSubmit() OpCommand {
-	return r.opRun([]string{"can-submit", "--state-dir", r.h.State, "--json"})
+func (r *liveRun) canSubmit(ctx context.Context) OpCommand {
+	return r.opRun(ctx, []string{"can-submit", "--state-dir", r.h.State, "--json"})
 }
 
 // opRun runs one hpcburst command with the stack's environment and returns its arguments, its exit code, and what its --json report said. A command
-// that did not run to an exit, or whose report does not parse, says why in Err; its stderr goes to the private log.
-func (r *liveRun) opRun(args []string) OpCommand {
+// that did not run to an exit, or whose report does not parse, says so in Err in fixed words, which reach the text to post; the error itself, which
+// can name a path, and the command's stderr go to the private log. Its bound is OperatorCommandTimeout within the run's context and the test's own
+// deadline (stack.BoundedDeadline), so a command that hangs cannot outlive the run's Close.
+func (r *liveRun) opRun(ctx context.Context, args []string) OpCommand {
 	c := OpCommand{Args: args}
-	ctx, cancel := context.WithTimeout(context.Background(), OperatorCommandTimeout)
+	deadline, _ := stack.BoundedDeadline(r.t, OperatorCommandTimeout)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, r.h.B.HPCBurst, args...)
 	cmd.Env = r.h.Env
@@ -106,7 +116,8 @@ func (r *liveRun) opRun(args []string) OpCommand {
 	case errors.As(err, &ee) && ee.ExitCode() >= 0:
 		c.Exit = ee.ExitCode()
 	default:
-		c.Err = "it did not run to an exit: " + err.Error()
+		r.t.Logf("hpcburst %s did not run to an exit: %v", args[0], err)
+		c.Err = "it did not run to an exit"
 		return c
 	}
 	c.Ran = true
@@ -135,7 +146,8 @@ func (r *liveRun) opRun(args []string) OpCommand {
 		} `json:"canSubmit"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
-		c.Err = "its report did not parse: " + err.Error()
+		r.t.Logf("hpcburst %s: its report did not parse: %v", args[0], err)
+		c.Err = "its report did not parse"
 		return c
 	}
 	switch {
@@ -194,21 +206,25 @@ func (r *liveRun) opRunGone() (bool, string) {
 			return false, "Instance " + in.Name + " is " + string(in.Status.Phase)
 		}
 	}
-	if own := r.opQueue(true); len(own) > 0 {
+	own, err := r.opQueue(true)
+	switch {
+	case err != nil:
+		return false, "the queue could not be read"
+	case len(own) > 0:
 		return false, "a job of the run is live in the queue (" + own[0].State + ")"
 	}
 	return true, "nothing of the run is live"
 }
 
 // opQueue reads the login's queue through the run's batch client: its own live jobs (own), or the tag-shaped jobs that are not the run's, of any
-// state. A read that fails is logged and taken for none, which the foreign checks then read as nothing seen.
-func (r *liveRun) opQueue(own bool) []QueueJob {
+// state. A read that fails returns its error, logged, and is never taken for an empty queue.
+func (r *liveRun) opQueue(own bool) ([]QueueJob, error) {
 	ctx, cancel := stack.CallCtx(r.t)
 	defer cancel()
 	states, err := r.batch.QueueStates(ctx)
 	if err != nil {
 		r.t.Logf("the queue could not be read: %v", err)
-		return nil
+		return nil, err
 	}
 	var out []QueueJob
 	for _, s := range states {
@@ -230,7 +246,7 @@ func (r *liveRun) opQueue(own bool) []QueueJob {
 		}
 		out = append(out, QueueJob{Name: s.Name, State: state})
 	}
-	return out
+	return out, nil
 }
 
 // opEditEndTime is step 5: spec.endTime set OperatorEditAhead past the cluster's clock on the ended deployment, then OperatorPasses lifecycle passes
@@ -242,9 +258,10 @@ func (r *liveRun) opEditEndTime(ctx context.Context) EditObs {
 		r.t.Logf("the ended deployment could not be read before the edit: %v", err)
 		return e
 	}
-	e.AllocsBefore, e.InstsBefore = r.opUIDs()
-	e.TagsBefore = queueNames(r.opQueue(true), r.opAllTags())
-	e.IgnoredBefore, _ = r.opIgnored()
+	e.AllocsBefore, e.InstsBefore = r.opSeen()
+	e.TagsBefore = queueNames(r.opAllTags())
+	e.IgnoredBefore = r.opIgnored()
+	raisedBefore, startBefore, rerr := r.opRaised()
 	cctx, cancel := stack.CallCtx(r.t)
 	now, err := r.clusterNow(cctx)
 	cancel()
@@ -279,26 +296,68 @@ func (r *liveRun) opEditEndTime(ctx context.Context) EditObs {
 			e.LastPass = at
 		}
 	}
-	e.AllocsAfter, e.InstsAfter = r.opUIDs()
-	e.TagsAfter = queueNames(r.opQueue(true), r.opAllTags())
+	// What was created is read from the watch, which records every version it saw, after it has caught up: an Allocation or Instance created and
+	// gone between two reads still shows; a point-in-time list would miss it. The queue's tags (any state) are read beside it.
+	if err := r.syncWatch(ctx, stack.KindAllocations|stack.KindInstances, "the run's objects after the endTime edit"); err != nil {
+		r.t.Fatalf("the watch could not catch up after the endTime edit: %v", err)
+	}
+	e.AllocsAfter, e.InstsAfter = r.opSeen()
+	e.TagsAfter = queueNames(r.opAllTags())
 	if after, err := r.opDeployment(); err == nil && after.Status.Ended != nil {
 		e.EndedKept = after.Status.Ended.Time.Equal(&before.Status.Ended.Time) && after.Status.Ended.Reason == before.Status.Ended.Reason
 	}
-	e.Ignored, e.IgnoredCount = r.opIgnored()
+	e.Ignored = r.opIgnored()
+	raisedAfter, startAfter, aerr := r.opRaised()
+	e.RaisedBefore, e.RaisedAfter = raisedBefore, raisedAfter
+	e.RaisedRead = rerr == nil && aerr == nil && startBefore == startAfter
 	return e
 }
 
-// opUIDs are the UIDs of the run's Allocations and Instances, sorted.
-func (r *liveRun) opUIDs() (allocs, insts []string) {
+// opRaised reads the controller's /metrics (127.0.0.1, its block's metrics port) for the lifecycle controller's EndTimeIgnored raises and its
+// process's start time (RaisedOf).
+func (r *liveRun) opRaised() (count, start float64, err error) {
+	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", r.h.Ports.Base+agentapi.ControllerMetricsPortOffset)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
+	if err != nil {
+		r.t.Logf("the controller's metrics could not be read: %v", err)
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err == nil && resp.StatusCode != http.StatusOK {
+		err = fmt.Errorf("status %d", resp.StatusCode)
+	}
+	if err != nil {
+		r.t.Logf("the controller's metrics could not be read: %v", err)
+		return 0, 0, err
+	}
+	return RaisedOf(body, eventcount.ControllerLifecycle, v1alpha1.ReasonEndTimeIgnored)
+}
+
+// opSeen are the UIDs of the run's Allocations and Instances, sorted: what the API lists now and everything the watch has seen of them.
+func (r *liveRun) opSeen() (allocs, insts []string) {
 	al, il, err := r.runObjects()
 	if err != nil {
 		r.t.Fatalf("the run's objects: %v", err)
 	}
-	for _, a := range al {
-		allocs = append(allocs, string(a.UID))
+	a, in := map[string]bool{}, map[string]bool{}
+	for _, x := range al {
+		a[string(x.UID)] = true
 	}
-	for _, in := range il {
-		insts = append(insts, string(in.UID))
+	for _, x := range r.watch.Allocations() {
+		a[string(x.UID)] = true
+	}
+	for _, x := range il {
+		in[string(x.UID)] = true
+	}
+	for _, u := range r.watch.UIDs() {
+		in[string(u)] = true
+	}
+	for u := range a {
+		allocs = append(allocs, u)
+	}
+	for u := range in {
+		insts = append(insts, u)
 	}
 	sort.Strings(allocs)
 	sort.Strings(insts)
@@ -339,19 +398,13 @@ func queueNames(lists ...[]QueueJob) []string {
 }
 
 // opIgnored counts the deployment's EndTimeIgnored Event objects (events.k8s.io, as the lifecycle's recorder writes them, read as the other rows read
-// their events: stack.Events), and the largest count of one: an Event raised again is folded into one object whose series counts it.
-func (r *liveRun) opIgnored() (objects int, largest int32) {
+// their events: stack.Events). A repeat is folded into one object's series only minutes later, so the count of raises is the counter's (opRaised).
+func (r *liveRun) opIgnored() (objects int) {
 	for _, ev := range stack.Events(r.t, r.c) {
-		if ev.Reason != v1alpha1.ReasonEndTimeIgnored || ev.Regarding.Kind != "ModelDeployment" || ev.Regarding.Name != r.w.md.Name ||
-			ev.Regarding.Namespace != r.w.md.Namespace {
-			continue
+		if ev.Reason == v1alpha1.ReasonEndTimeIgnored && ev.Regarding.Kind == "ModelDeployment" && ev.Regarding.Name == r.w.md.Name &&
+			ev.Regarding.Namespace == r.w.md.Namespace {
+			objects++
 		}
-		objects++
-		n := max(int32(1), ev.DeprecatedCount)
-		if ev.Series != nil {
-			n = max(n, ev.Series.Count)
-		}
-		largest = max(largest, n)
 	}
-	return objects, largest
+	return objects
 }

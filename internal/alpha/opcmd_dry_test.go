@@ -33,9 +33,12 @@ var opDryCases = []dryCase{
 	{"instance-after-edit", "an Instance was created after the endTime edit"},
 	{"job-after-edit", "a job of the run was submitted after the endTime edit"},
 	{"end-dropped", "status.ended was not kept after the endTime edit"},
-	{"ignored-none", "0 EndTimeIgnored event(s) after the endTime edit (the largest count 0), want exactly one"},
-	{"ignored-twice", "2 EndTimeIgnored event(s) after the endTime edit"},
-	{"ignored-counted-twice", "(the largest count 2), want exactly one"},
+	{"ignored-none", "0 EndTimeIgnored raised after the endTime edit (the controller's raised-events counter), want exactly one"},
+	{"ignored-raised-twice", "2 EndTimeIgnored raised after the endTime edit"},
+	{"ignored-no-object", "0 EndTimeIgnored Event object(s) after the endTime edit, want exactly one"},
+	{"raised-unread", "the controller's raised-events counter could not be read"},
+	{"controller-restarted", "the controller's raised-events counter could not be read"},
+	{"queue-unread", "the queue could not be read around the after-end can-submit"},
 	{"unsafe-after-edit", "after the endTime edit, can-submit gave UNSAFE, exit 1; want SAFE, exit 0"},
 	{"untagged", "a job tag was not written down before its submission"},
 }
@@ -69,12 +72,12 @@ func (d *drySteps) OperatorCommands(_ context.Context, p Plan) (OperatorObs, err
 		End:     OpCommand{Args: []string{"end", "alpha-dry", "--now", "--kubeconfig", "/dry/state/kubeconfig"}, Ran: true},
 		EndedAt: ready.Add(10 * time.Minute), JobGone: true, JobGoneAfter: 2 * time.Minute,
 		QueueBefore: []QueueJob{{Name: other.Name, State: "RUNNING"}},
-		QueueAfter:  []QueueJob{{Name: other.Name, State: "RUNNING"}},
-		AfterEnd:    OpCommand{Args: stateDir, Ran: true, Verdict: "safe", Foreign: []ForeignJob{other}},
+		QueueAfter:  []QueueJob{{Name: other.Name, State: "RUNNING"}}, QueueRead: true,
+		AfterEnd: OpCommand{Args: stateDir, Ran: true, Verdict: "safe", Foreign: []ForeignJob{other}},
 		Edit: EditObs{Applied: true, To: ready.Add(4 * time.Hour), Generation: 3, Passes: 10, FirstPass: ready.Add(11 * time.Minute),
 			LastPass: ready.Add(11*time.Minute + 270*time.Second), AllocsBefore: []string{"uid-a"}, AllocsAfter: []string{"uid-a"},
 			InstsBefore: []string{"uid-i"}, InstsAfter: []string{"uid-i"}, TagsBefore: []string{tag}, TagsAfter: []string{tag}, EndedKept: true,
-			Ignored: 1, IgnoredCount: 1},
+			Ignored: 1, RaisedBefore: 0, RaisedAfter: 1, RaisedRead: true},
 		AfterEdit: OpCommand{Args: stateDir, Ran: true, Verdict: "safe", Foreign: []ForeignJob{other}},
 	}
 	switch {
@@ -123,11 +126,18 @@ func (d *drySteps) OperatorCommands(_ context.Context, p Plan) (OperatorObs, err
 	case d.fault("end-dropped"):
 		o.Edit.EndedKept = false
 	case d.fault("ignored-none"):
-		o.Edit.Ignored, o.Edit.IgnoredCount = 0, 0
-	case d.fault("ignored-twice"):
-		o.Edit.Ignored = 2
-	case d.fault("ignored-counted-twice"):
-		o.Edit.IgnoredCount = 2
+		o.Edit.Ignored, o.Edit.RaisedAfter = 0, 0
+	case d.fault("ignored-raised-twice"):
+		o.Edit.RaisedAfter = 2 // the second raise folded into the one Event object, which still shows one
+	case d.fault("ignored-no-object"):
+		o.Edit.Ignored = 0
+	case d.fault("raised-unread"):
+		o.Edit.RaisedRead = false
+	case d.fault("controller-restarted"):
+		o.Edit.RaisedRead = false // the two reads came from two processes: the counter started again
+	case d.fault("queue-unread"):
+		o.QueueRead, o.QueueBefore, o.QueueAfter = false, nil, nil
+		o.AfterEnd.Foreign = nil
 	case d.fault("unsafe-after-edit"):
 		o.AfterEdit.Exit, o.AfterEdit.Verdict = 1, "unsafe"
 	}

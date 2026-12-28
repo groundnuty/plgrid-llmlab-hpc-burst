@@ -1,12 +1,14 @@
 package alpha
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/rehearsal/stack"
 )
 
 // What the operator-commands row applies (the 26 Dec hand runs' traps, the science agent's rulings on #145): the Nanbeige example with the row's
@@ -24,6 +26,14 @@ func TestTheOperatorCommandsRowAppliesTheRuledDeployment(t *testing.T) {
 	md := applyPlan(&base, row, provider)
 	if md.Spec.Routing == nil || md.Spec.Routing.MaxRequestDuration == nil || *md.Spec.Routing.MaxRequestDuration != "5m0s" {
 		t.Errorf("routing %+v, want maxRequestDuration 5m", md.Spec.Routing)
+	}
+	// end --now keeps the deployment, so its emptied Allocation is released by retention's idle limit, not by the end: the rows' 2 minutes, never the
+	// example's 30, which would keep the job past the row's wait for it.
+	if rp := md.Spec.RetentionPolicy; rp == nil || rp.Mode != v1alpha1.RetentionReleaseWhenIdle || rp.IdleLimit == nil || *rp.IdleLimit != *dur(row.Clock().IdleLimit) {
+		t.Errorf("retentionPolicy %+v, want ReleaseWhenIdle after the rows' idle limit %s", md.Spec.RetentionPolicy, row.Clock().IdleLimit)
+	}
+	if row.Clock().IdleLimit > 5*time.Minute {
+		t.Errorf("the idle limit %s is longer than the row's wait for its job to go allows for", row.Clock().IdleLimit)
 	}
 	if md.Spec.OverAllocation == nil || *md.Spec.OverAllocation != 0 {
 		t.Errorf("overAllocation %v, want 0", md.Spec.OverAllocation)
@@ -74,12 +84,46 @@ func TestTheOperatorCommandsPostNamesNoOtherStacksJob(t *testing.T) {
 	if !strings.Contains(post, "2 other stack's job(s) listed under foreign: 2 of Provider sano-a100…") {
 		t.Errorf("the text to post does not count the other stack's jobs by their Provider:\n%s", post)
 	}
-	o.Edit = EditObs{Applied: true, Passes: 10, FirstPass: time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), LastPass: time.Date(2026, 12, 28, 10, 4, 30, 0, time.UTC), Ignored: 1, IgnoredCount: 1}
+	o.Edit = EditObs{Applied: true, Passes: 10, FirstPass: time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), LastPass: time.Date(2026, 12, 28, 10, 4, 30, 0, time.UTC), Ignored: 1, RaisedAfter: 1, RaisedRead: true}
 	if post := operatorCommandsPost(SanoOperatorCommandsRow(), o, nil); !strings.Contains(post, "10 lifecycle passes over 4m30s, 30s apart on average") {
 		t.Errorf("the text does not post the passes' measured spacing:\n%s", post)
 	}
 	o.AfterEnd.Foreign = nil
 	if post := operatorCommandsPost(SanoOperatorCommandsRow(), o, nil); !strings.Contains(post, "the shared-login path (foreign) was not exercised") {
 		t.Errorf("with no other stack's job, the text does not say the shared-login path was not exercised:\n%s", post)
+	}
+}
+
+// RaisedOf sums the raised-events counter's series of one controller and one reason, whatever their action and type, and reads the process's start.
+func TestRaisedOfSumsTheControllersSeriesOfTheReason(t *testing.T) {
+	body := []byte(`# TYPE hpcburst_events_raised_total counter
+hpcburst_events_raised_total{action="degraded",controller="lifecycle",reason="EndTimeIgnored",type="Warning"} 1
+hpcburst_events_raised_total{action="other",controller="lifecycle",reason="EndTimeIgnored",type="Normal"} 2
+hpcburst_events_raised_total{action="degraded",controller="front",reason="EndTimeIgnored",type="Warning"} 5
+hpcburst_events_raised_total{action="degraded",controller="lifecycle",reason="ReopenRefused",type="Warning"} 7
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1.7e+09
+`)
+	n, start, err := RaisedOf(body, "lifecycle", "EndTimeIgnored")
+	if err != nil || n != 3 || start != 1.7e9 {
+		t.Errorf("RaisedOf = %g, %g, %v; want 3, 1.7e9, nil", n, start, err)
+	}
+	if n, _, err := RaisedOf([]byte("# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1\n"), "lifecycle", "EndTimeIgnored"); err != nil || n != 0 {
+		t.Errorf("with no series yet: %g, %v; want 0, nil", n, err)
+	}
+	if _, _, err := RaisedOf([]byte("hpcburst_events_raised_total 1\n"), "lifecycle", "EndTimeIgnored"); err == nil {
+		t.Error("a body with no process start time was read: two reads could not be told from a restart's")
+	}
+}
+
+// A command that does not run to an exit says so in fixed words: the error, which names the binary's path, stays in the private log.
+func TestAnOperatorCommandThatDoesNotRunPostsNoPath(t *testing.T) {
+	r := &liveRun{t: t, h: &stack.Host{B: stack.Binaries{HPCBurst: "/nonexistent/private/hpcburst"}}}
+	c := r.opRun(context.Background(), []string{"can-submit", "--state-dir", "/x", "--json"})
+	if c.Ran || c.Err != "it did not run to an exit" {
+		t.Errorf("opRun = %+v; want not run, in fixed words", c)
+	}
+	if strings.Contains(strings.Join(canSubmitChecks("after the end", c, 0, "safe"), " "), "/nonexistent") {
+		t.Error("the failure names the binary's path")
 	}
 }

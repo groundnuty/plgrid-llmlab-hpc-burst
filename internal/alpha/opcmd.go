@@ -22,10 +22,17 @@ package alpha
 //     verdict, the reasons naming the run's job, the unmatched and the foreign lists.
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/eventcount"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
@@ -49,11 +56,14 @@ const (
 
 // SanoOperatorCommandsRow is the row: one job of one A100 on Sano's gpu partition, the Nanbeige example (on which check passed in #834's hand run of 26
 // Dec) at the rows' max-model-len of 32768 (it is no model row, so it does not keep the example's own: Row.KeepMaxModelLen), warm from the Provider's
-// staging, posted to #834. The lease is the shortest the profile's clock allows (MinLease): the
-// run ends the deployment itself, well before it.
+// staging, posted to #834. The lease is the shortest the profile's clock allows (MinLease): the run ends the deployment itself, well before it.
+//
+// It releases its Allocation when idle after the rows' idle limit (Row.ReleaseWhenIdle, Timing.IdleLimit, 2 minutes), not the example's 30 minutes:
+// end --now keeps the deployment, unlike the rows that end by deleting it, so its drained Allocation, and the job, stay until that limit has passed
+// (retention's ReleaseWhenIdle, which the end time does not shorten), and can-submit is SAFE only once the job is gone.
 func SanoOperatorCommandsRow() Row {
 	return Row{Name: SanoOperatorCommandsName, Cluster: "sano", Partition: "gpu", GPUs: 1, Lease: MinLease(), Budget: 195 * time.Minute, MostJobs: 1,
-		PostsTo: "#834", Deployment: SanoNanbeigeDeployment, ProviderStaging: true}
+		PostsTo: "#834", Deployment: SanoNanbeigeDeployment, ProviderStaging: true, ReleaseWhenIdle: true}
 }
 
 // IsSanoOperatorCommands says whether a row is the operator-commands row.
@@ -106,11 +116,17 @@ type EditObs struct {
 	TagsAfter    []string `json:"tagsAfter"`
 	// EndedKept is status.ended still the record of step 3 after the passes.
 	EndedKept bool `json:"endedKept"`
-	// IgnoredBefore and Ignored are the deployment's EndTimeIgnored Event objects before the edit and after the passes, and IgnoredCount the largest
-	// count of one (an event raised again is folded into one object with a higher count).
-	IgnoredBefore int   `json:"ignoredBefore"`
-	Ignored       int   `json:"ignored"`
-	IgnoredCount  int32 `json:"ignoredCount"`
+	// IgnoredBefore and Ignored are the deployment's EndTimeIgnored Event objects before the edit and after the passes: the first raise is written at
+	// once, so the edit's raise shows as one more object.
+	IgnoredBefore int `json:"ignoredBefore"`
+	Ignored       int `json:"ignored"`
+	// RaisedBefore and RaisedAfter are the controller's raised-events counter for EndTimeIgnored (hpcburst_events_raised_total, the lifecycle
+	// controller's series of the reason, summed) before the edit and after the passes. It rises in the call that raises the event, before the
+	// recorder's queue, which folds a repeat into an Event's series only minutes later, so the counter, not the Events, shows a second raise.
+	// RaisedRead says both reads answered from one controller process (the same process_start_time_seconds).
+	RaisedBefore float64 `json:"raisedBefore"`
+	RaisedAfter  float64 `json:"raisedAfter"`
+	RaisedRead   bool    `json:"raisedRead"`
 }
 
 // OperatorObs is what the row saw.
@@ -128,9 +144,11 @@ type OperatorObs struct {
 	EndedAt      time.Time     `json:"endedAt"`
 	JobGone      bool          `json:"jobGone"`
 	JobGoneAfter time.Duration `json:"jobGoneAfter"`
-	// QueueBefore and QueueAfter are the login's tag-shaped jobs that are not the run's, read just before and just after AfterEnd.
+	// QueueBefore and QueueAfter are the login's tag-shaped jobs that are not the run's, read just before and just after AfterEnd; QueueRead says
+	// both reads answered (a read that failed is never taken for an empty queue).
 	QueueBefore []QueueJob `json:"queueBefore"`
 	QueueAfter  []QueueJob `json:"queueAfter"`
+	QueueRead   bool       `json:"queueRead"`
 	AfterEnd    OpCommand  `json:"afterEnd"`
 	Edit        EditObs    `json:"edit"`
 	AfterEdit   OpCommand  `json:"afterEdit"`
@@ -196,6 +214,9 @@ func canSubmitChecks(when string, c OpCommand, exit int, verdict string) []strin
 // may start or end between them), every job running in both reads is listed, none is the run's own, and the run's Provider shares no prefix with any
 // other stack's (the row's premise: their names cannot fit it).
 func foreignChecks(o OperatorObs) []string {
+	if !o.QueueRead {
+		return []string{"the queue could not be read around the after-end can-submit, so its foreign list cannot be judged"}
+	}
 	var f []string
 	seen, both := map[string]bool{}, map[string]bool{}
 	running := map[string]bool{}
@@ -254,8 +275,14 @@ func editChecks(e EditObs) []string {
 	if !e.EndedKept {
 		f = append(f, "status.ended was not kept after the endTime edit")
 	}
-	if e.Ignored-e.IgnoredBefore != 1 || e.IgnoredCount > 1 {
-		f = append(f, fmt.Sprintf("%d EndTimeIgnored event(s) after the endTime edit (the largest count %d), want exactly one", e.Ignored-e.IgnoredBefore, e.IgnoredCount))
+	switch {
+	case !e.RaisedRead:
+		f = append(f, "the controller's raised-events counter could not be read before and after the passes, so how many EndTimeIgnored were raised is unknown")
+	case e.RaisedAfter-e.RaisedBefore != 1:
+		f = append(f, fmt.Sprintf("%g EndTimeIgnored raised after the endTime edit (the controller's raised-events counter), want exactly one", e.RaisedAfter-e.RaisedBefore))
+	}
+	if e.Ignored-e.IgnoredBefore != 1 {
+		f = append(f, fmt.Sprintf("%d EndTimeIgnored Event object(s) after the endTime edit, want exactly one", e.Ignored-e.IgnoredBefore))
 	}
 	return f
 }
@@ -276,8 +303,8 @@ func operatorCommandsPost(row Row, o OperatorObs, failures []string) string {
 	e := o.Edit
 	if e.Applied {
 		fmt.Fprintf(&b, "- spec.endTime moved to %s past the cluster's clock, a time ahead, which alone would let the deployment serve: %d lifecycle passes%s; "+
-			"Allocations, Instances and jobs created: %s; EndTimeIgnored: %d; the end kept: %s; can-submit: %s, exit %d\n", OperatorEditAhead, e.Passes,
-			passSpacing(e), createdWords(e), e.Ignored-e.IgnoredBefore, yesNo(e.EndedKept), verdictWord(o.AfterEdit), o.AfterEdit.Exit)
+			"Allocations, Instances and jobs created: %s; EndTimeIgnored raised: %g; the end kept: %s; can-submit: %s, exit %d\n", OperatorEditAhead, e.Passes,
+			passSpacing(e), createdWords(e), e.RaisedAfter-e.RaisedBefore, yesNo(e.EndedKept), verdictWord(o.AfterEdit), o.AfterEdit.Exit)
 	} else {
 		b.WriteString("- spec.endTime was not moved: the edit was not applied\n")
 	}
@@ -381,4 +408,37 @@ func added(before, after []string) bool {
 		}
 	}
 	return false
+}
+
+// RaisedOf reads a controller's /metrics body for the raised-events counter (eventcount.Name): the sum of its series of one controller and one
+// reason, whatever their action and type, and the process's start time (eventcount.ProcessStartName), which tells two reads of one process from a
+// restart's. A series not yet made counts 0.
+func RaisedOf(body []byte, controller, reason string) (count, start float64, err error) {
+	p := expfmt.NewTextParser(model.UTF8Validation)
+	fams, err := p.TextToMetricFamilies(bytes.NewReader(body))
+	if err != nil {
+		return 0, 0, fmt.Errorf("parse the /metrics body: %w", err)
+	}
+	f := fams[eventcount.ProcessStartName]
+	if f == nil || len(f.GetMetric()) != 1 || f.GetMetric()[0].GetGauge() == nil {
+		return 0, 0, errors.New("the /metrics body has no process start time")
+	}
+	start = f.GetMetric()[0].GetGauge().GetValue()
+	if f := fams[eventcount.Name]; f != nil {
+		for _, m := range f.GetMetric() {
+			var c, r string
+			for _, l := range m.GetLabel() {
+				switch l.GetName() {
+				case eventcount.LabelController:
+					c = l.GetValue()
+				case eventcount.LabelReason:
+					r = l.GetValue()
+				}
+			}
+			if c == controller && r == reason && m.GetCounter() != nil {
+				count += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return count, start, nil
 }

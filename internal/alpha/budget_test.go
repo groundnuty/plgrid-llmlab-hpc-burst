@@ -114,8 +114,9 @@ func TestTheStartupInTheWorstCaseIsTheStacksOwn(t *testing.T) {
 var liveWaits = map[string]string{
 	"Close: context.WithTimeout(CloseTimeout)":                                                    "term: CloseTimeout",
 	"OperatorCommands: r.waitFor(stack.WaitDeadline)":                                             "the lease (the end recorded by the pass after end --now, while the job drains within it)",
-	"OperatorCommands: r.waitState(r.dw + EndMargin)":                                             "term: the drain window and EndMargin",
-	"opRun: context.WithTimeout(OperatorCommandTimeout)":                                          "the lease (check, the first can-submit and end --now come before the drain start), and term: 2*OperatorCommandTimeout (the two can-submits past the job)",
+	"OperatorCommands: r.waitState(r.dw + r.tm.IdleLimit + EndMargin)":                            "term: the drain window, the idle limit and EndMargin",
+	"opRun: stack.BoundedDeadline(OperatorCommandTimeout)":                                        "the lease (check, the first can-submit and end --now come before the drain start), and term: 2*OperatorCommandTimeout (the two can-submits past the job)",
+	"opEditEndTime: r.syncWatch(stack.KindAllocations | stack.KindInstances)":                     "term: stack.CatchUpWorstCase",
 	"opEditEndTime: r.waitFor(OperatorPassesWait)":                                                "term: OperatorPassesWait",
 	"startStack: r.waitFor(stack.WaitDeadline)":                                                   "startup",
 	"endAt: context.WithTimeout(stack.APICallTimeout)":                                            "a call",
