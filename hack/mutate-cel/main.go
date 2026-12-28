@@ -5,6 +5,7 @@
 //
 //	mutate-cel list DIR
 //	mutate-cel neutralise DIR OUTDIR ID    ID is one printed by list; "-" neutralises nothing
+//	mutate-cel check-mapping DIR SCRIPT E2EDIR    every rule has a row in SCRIPT's table naming tests of E2EDIR
 //
 // A rule is addressed by the CRD's plural name, its path in the schema and its
 // index among the rules at that path, for example
@@ -50,8 +51,10 @@ func run(args []string) error {
 		return nil
 	case len(args) == 4 && args[0] == "neutralise":
 		return neutralise(args[1], args[2], args[3])
+	case len(args) == 4 && args[0] == "check-mapping":
+		return checkMappingCmd(args[1], args[2], args[3])
 	}
-	return fmt.Errorf("usage: mutate-cel list DIR | mutate-cel neutralise DIR OUTDIR ID")
+	return fmt.Errorf("usage: mutate-cel list DIR | mutate-cel neutralise DIR OUTDIR ID | mutate-cel check-mapping DIR SCRIPT E2EDIR")
 }
 
 type namedCRD struct {
