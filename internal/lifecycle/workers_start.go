@@ -378,7 +378,10 @@ func (p *pass) workerVerifiedResult(in *v1alpha1.Instance, alloc *v1alpha1.Alloc
 		setWorker(s, w, func(e *v1alpha1.InstanceWorker) { e.Record, e.Verdict, e.WarmedUp = name, string(data.Verdict), false })
 		// A failed verdict sets the Instance's Verified False, as with one worker, before the Instance acts
 		// on it (api/v1alpha1/conditions.go): a worker restart has left the condition True (#498's review).
-		if data.Verdict != v1alpha1.VerdictPass {
+		// Not a read error's: it is no verdict on the engine, and failedVerification retries it by restarting
+		// this worker alone, which leaves the Instance's own conditions True (HBEP-7, Several workers); a
+		// False here would stay on a ready Instance after the worker verifies again (#834).
+		if data.Verdict != v1alpha1.VerdictPass && data.Cause != causeError {
 			cond(&s.Conditions, v1alpha1.ConditionVerified, metav1.ConditionFalse, v1alpha1.ReasonFailed, w+": "+data.Message, in.Generation, now)
 		}
 	}); err != nil {
