@@ -434,6 +434,11 @@ const EventReasonWindowStarted = "WindowStarted"
 // end, in place of the lease-keyed NoReplacementReady (beta; HBEP-7, The one-off serving window).
 const ReasonWindowEnding = "WindowEnding"
 
+// EventReasonKeptAfterFailure is the event the lifecycle controller raises on a ModelDeployment when it keeps a failed
+// Instance's Allocation for a retry (beta; HBEP-7, Keep on failure, The surface): it names the Allocation, the
+// failure's reason and the bounds.
+const EventReasonKeptAfterFailure = "KeptAfterFailure"
+
 // EventReasonTunnelOrphaned is the degraded event the lifecycle controller
 // raises when frps lists an online proxy whose name is no current Instance's
 // UID: an orphan (HBEP-6, The inventory; HBEP-8, Reasons in alpha). It regards

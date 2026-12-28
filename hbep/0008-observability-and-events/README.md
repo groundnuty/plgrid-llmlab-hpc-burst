@@ -172,7 +172,7 @@ The API refuses a new event without `action` or `reason`, with either over 128 c
 |---|---|---|---|
 | `started` | `AgentRegistered` | Instance | lifecycle controller |
 | `ready` | `Ready`; `ShapesFit`, `CrashLoopHoldLifted`, `Reopened`, `WindowStarted` | Instance; ModelDeployment | lifecycle controller |
-| `degraded` | `ReplacementLate`, `RestartLoop`, `CrashLoopHeld`, `IdentityUnresolved`, `ReferenceSuspect`, `FairShareStale`, `FairShareUnfreeable`, `EndTimeIgnored`, `ReopenRefused` | ModelDeployment | lifecycle controller |
+| `degraded` | `ReplacementLate`, `RestartLoop`, `CrashLoopHeld`, `IdentityUnresolved`, `ReferenceSuspect`, `FairShareStale`, `FairShareUnfreeable`, `EndTimeIgnored`, `ReopenRefused`, `KeptAfterFailure` | ModelDeployment | lifecycle controller |
 | `degraded` | `VerificationFailed`, `CapacityDropped` | ModelDeployment, else the Instance once the ModelDeployment is gone | lifecycle controller |
 | `degraded` | `CapacityDropped`, `CountsDrift` | ModelDeployment | front |
 | `degraded` | `DrainWindowShort` | PlatformProfile | front |

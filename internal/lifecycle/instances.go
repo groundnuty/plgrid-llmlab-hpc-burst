@@ -190,10 +190,38 @@ func (p *pass) fail(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, m
 // fixed description in note, never that text, and keeps the detail in status
 // (HBEP-8, Allocation events, No job ID, path or name in a note).
 func (p *pass) failNoted(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, note string) error {
+	return p.failEnd(in, alloc, reason, msg, note, false)
+}
+
+// failEnd is failNoted's body. rehash says the failure is a failed rehash of the checkpoint, the one VerificationFailed
+// keep on failure keeps (keepableReason). On a Provider with keepOnFailure the Allocation may be kept for a retry
+// (decideKeep): the mark is written before the end, and the end then releases nothing (HBEP-7, Keep on failure).
+func (p *pass) failEnd(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, note string, rehash bool) error {
 	p.r.Recorder.Event(in, nil, eventFailing, reason, note)
 	// A crash-loop hold's record is written before the end, so a crash between the two never loses it (hold.go).
 	if err := p.recordHold(in, reason); err != nil {
 		return err
+	}
+	d := p.decideKeep(in, alloc, reason, rehash)
+	if d.keep {
+		if err := p.markKept(in, alloc, d.mark); err != nil {
+			return err
+		}
+		p.keptEvent(in, alloc, d.mark)
+		return p.end(in, alloc, reason, msg, false)
+	}
+	// Not kept: a mark a cut-short pass wrote for this Instance goes, so it keeps its release requirement.
+	if alloc != nil {
+		if err := p.dropFromKeptMark(in, alloc); err != nil {
+			return err
+		}
+	}
+	if d.cause != "" && alloc != nil {
+		// The bound's cause is recorded before the end, so a release cut short keeps it (failureReleaseCause).
+		if err := p.writeReleaseCause(alloc, d.cause); err != nil {
+			return err
+		}
+		return p.endCaused(in, alloc, reason, msg, d.cause)
 	}
 	return p.end(in, alloc, reason, msg, true)
 }
@@ -202,6 +230,21 @@ func (p *pass) failNoted(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reas
 // desired state of an ended Instance), removes its drain finalizer and, when
 // release is set and the Allocation exists, releases the Allocation.
 func (p *pass) end(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg string, release bool) error {
+	cause := ""
+	if release {
+		cause = endCause(in, reason, msg)
+	}
+	return p.endReleasing(in, alloc, reason, msg, cause)
+}
+
+// endCaused is end with a release whose cause is the given one (a bound of keep on failure), not the failure's.
+func (p *pass) endCaused(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, cause string) error {
+	return p.endReleasing(in, alloc, reason, msg, cause)
+}
+
+// endReleasing is end, releasing the Allocation with cause when cause is set.
+func (p *pass) endReleasing(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, cause string) error {
+	release := cause != ""
 	now := metav1.NewTime(p.now)
 	if err := p.setStatus(in, func(s *v1alpha1.InstanceStatus) {
 		s.Phase, s.EndReason = v1alpha1.InstanceEnded, reason
@@ -222,7 +265,7 @@ func (p *pass) end(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, ms
 	// once), and with it what says the Allocation must go or since when it is
 	// idle (HBEP-7, Release; Retention, the idle anchor).
 	if release && alloc != nil {
-		if err := p.deleteAllocation(alloc, endCause(in, reason, msg)); err != nil {
+		if err := p.deleteAllocation(alloc, cause); err != nil {
 			return err
 		}
 	} else if err := p.anchorIfLast(alloc); err != nil {
@@ -236,7 +279,9 @@ func (p *pass) end(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, ms
 // Release). It is read from the persisted end reason, so a release that failed
 // or was interrupted is made on a later pass.
 func releaseRequired(in *v1alpha1.Instance) bool {
-	return ended(in) && in.Status.EndReason != "" && !cleanEnd(in.Status.EndReason)
+	// An Instance whose Allocation was kept after its failure carries no release requirement: neither its end, nor its
+	// tombstone, nor warm placement treats the Allocation as one to release (HBEP-7, Keep on failure, The mark).
+	return ended(in) && in.Status.EndReason != "" && !cleanEnd(in.Status.EndReason) && in.Annotations[v1alpha1.AnnotationKeptAfterFailure] == ""
 }
 
 // anchorIfLast writes the Allocation's idle-since anchor when it hosts no live
@@ -265,8 +310,9 @@ func (p *pass) anchorIfLast(alloc *v1alpha1.Allocation) error {
 // the record of what ran there, and is deleted once the Allocation is gone.
 func (p *pass) tombstone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
 	if alloc != nil && alloc.DeletionTimestamp.IsZero() && releaseRequired(in) && len(p.liveOn(alloc.Name)) == 0 {
-		// The same cause as the release that failed or was cut short: the failure's reason.
-		if err := p.deleteAllocation(alloc, endCause(in, in.Status.EndReason, "")); err != nil {
+		// The same cause as the release that failed or was cut short: the one already written, keep on failure's bound, or
+		// the failure's reason.
+		if err := p.deleteAllocation(alloc, failureReleaseCause(in, alloc)); err != nil {
 			return err
 		}
 	} else if err := p.anchorIfLast(alloc); err != nil {

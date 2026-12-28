@@ -134,6 +134,12 @@ type fateView struct {
 	// plan's effects are unchanged.
 	fairShareStep    string
 	fairShareRelease bool
+	// keptSince, set when the Allocation carries a kept-after-failure mark and its Provider has keepOnFailure, is the
+	// mark's first failure time; keptIdle is keepOnFailure's idle limit and keptProvider its Provider. Only the pass's own
+	// view sets them (HBEP-7, Keep on failure, The bounds and Its precedence).
+	keptSince    *time.Time
+	keptIdle     time.Duration
+	keptProvider string
 }
 
 // unusableCause is the release cause of an Allocation released under releaseWhenUnusable (HBEP-7, Retention,
@@ -155,6 +161,12 @@ func (p *pass) retentionView(a *v1alpha1.Allocation) fateView {
 	pv := p.pvOf(a.Labels)
 	if pv != nil && pv.profile != nil {
 		v.maxIdle = pv.settings.maxIdle
+	}
+	if m, ok := p.activeKeptMark(a); ok {
+		if idle, _, ok := keepSettings(pv); ok {
+			since := m.Since
+			v.keptSince, v.keptIdle, v.keptProvider = &since, idle, pv.name
+		}
 	}
 	if a.Annotations[v1alpha1.AnnotationFairShareStep] != "" && a.Spec.ProviderConfigReference != nil {
 		v.fairShareStep = a.Spec.ProviderConfigReference.Name
@@ -391,6 +403,31 @@ func retentionFate(a *v1alpha1.Allocation, v fateView, now time.Time, emptiedAt 
 		// The fair-share cap's step, under releaseForFairShare: the controller's own release under the agreed spec, which
 		// needs no approval, whatever the lease (HBEP-7, Fair yielding, The cap's release).
 		return true, at, fairShareCause(v.fairShareStep), false
+	}
+	if v.keptSince != nil && !keptWarm(a) {
+		// Kept after a failure: held for a retry until keepOnFailure's idle limit after its first kept failure, which a
+		// clean end before ready does not move. The deployment's end time and releaseWhenUnusable's lease rule still
+		// release it; the policy's idle rules (ReleaseWhenIdle's limit, a Keep date) wait behind it (HBEP-7, Keep on
+		// failure, The bounds, Its precedence). The profile's maxIdle, the hard end, a deletion and the failures were
+		// judged above.
+		if v.endTime != nil {
+			if !now.Before(*v.endTime) {
+				return true, at, fmt.Sprintf("kept until %s", v.endTime.UTC().Format(time.RFC3339)), false
+			}
+			later(*v.endTime)
+		}
+		if v.releaseWhenUnusable && v.unusableNeed != nil && !v.opTargeted && obs.HardEnd != nil {
+			if leaseTooShort(obs.HardEnd.Time, now, *v.unusableNeed) {
+				return true, at, unusableCause, false
+			}
+			later(obs.HardEnd.Add(-*v.unusableNeed))
+		}
+		until := v.keptSince.Add(v.keptIdle)
+		if !now.Before(until) {
+			return true, at, keptIdleCause(v.keptProvider, v.keptIdle), false
+		}
+		later(until)
+		return false, at, "", false
 	}
 	if (keptWarm(a) || v.markPending) && !v.approvedRelease {
 		// Kept warm and started (a marked, pending one was released above, since its queued cancel was approved): the profile's

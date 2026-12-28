@@ -90,7 +90,37 @@ type ProviderSpec struct {
 	//
 	// +optional
 	FairShare *FairShare `json:"fairShare,omitempty"`
+
+	// KeepOnFailure keeps a failed Instance's Allocation for a retry on it, on a scarce cluster where a new job can wait
+	// a day or more (beta; HBEP-4, Provider settings; HBEP-7, Keep on failure). Absent, a failed Instance's Allocation
+	// is released at once.
+	//
+	// +optional
+	KeepOnFailure *KeepOnFailure `json:"keepOnFailure,omitempty"`
 }
+
+// KeepOnFailure is a Provider's keep on failure (HBEP-4, Provider settings; HBEP-7, Keep on failure, The bounds).
+type KeepOnFailure struct {
+	// IdleLimit is how long after its first kept failure a kept Allocation with nothing placed on it is released.
+	// Unset means 1 h; the controller applies the default, so the stored object keeps what was written.
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="idleLimit must be a positive duration that fits Go's time.Duration (at most 2562047h)"
+	IdleLimit *Duration `json:"idleLimit,omitempty"`
+
+	// MaxRetries is how many retries on a kept Allocation may fail: the next failure releases it. Unset means 1.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	MaxRetries *int32 `json:"maxRetries,omitempty"`
+}
+
+// DefaultKeepIdleLimit and DefaultKeepMaxRetries are KeepOnFailure's values when unset (HBEP-7, Keep on failure, The
+// setting).
+const (
+	DefaultKeepIdleLimit  = time.Hour
+	DefaultKeepMaxRetries = int32(1)
+)
 
 // FairShare is a Provider's fair-share cap (HBEP-4, Provider settings; HBEP-7, Fair yielding). The hand-run's 8 GPUs
 // and 60 min are examples, never defaults: the first two fields are required.
