@@ -7,7 +7,7 @@ package alpha
 //  1. hpcburst check: PASS, exit 0;
 //  2. hpcburst can-submit --state-dir, while it serves: UNSAFE, exit 1, its reasons naming the run's own job;
 //  3. hpcburst end <md> --now: the end recorded (status.ended), and the run's job then seen gone, waited for on state;
-//  4. can-submit again: SAFE, exit 0, every other stack's live job listed under foreign by its Provider's prefix (none present is said, and SAFE still holds);
+//  4. can-submit again: SAFE, exit 0, every other stack's live job listed under foreign (none present is said, and SAFE still holds);
 //  5. spec.endTime edited later on the ended deployment: across ten lifecycle passes no Allocation, Instance or job is created, exactly one
 //     EndTimeIgnored is raised, the recorded end stays, and can-submit stays SAFE.
 //
@@ -25,7 +25,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -289,7 +288,8 @@ func editChecks(e EditObs) []string {
 	return f
 }
 
-// operatorCommandsPost is the row's text to post. Other stacks' jobs are named by their Provider's prefix and counted, never by an ID, a name or a login.
+// operatorCommandsPost is the row's text to post. Other stacks' jobs are not named, counted or given a Provider prefix (foreignWords): the private
+// record keeps those.
 func operatorCommandsPost(row Row, o OperatorObs, failures []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n%s\n", verdictLine(row, failures), deploymentLine(o.Deployment))
@@ -301,7 +301,7 @@ func operatorCommandsPost(row Row, o OperatorObs, failures []string) string {
 		gone = fmt.Sprintf("yes, %s after the end command", o.JobGoneAfter.Round(time.Second))
 	}
 	fmt.Fprintf(&b, "- hpcburst end --now: exit %d; the end recorded: %s; the run's job gone: %s\n", o.End.Exit, yesNo(!o.EndedAt.IsZero()), gone)
-	fmt.Fprintf(&b, "- can-submit after the end: %s, exit %d; %s\n", verdictWord(o.AfterEnd), o.AfterEnd.Exit, foreignWords(o.AfterEnd.Foreign))
+	fmt.Fprintf(&b, "- can-submit after the end: %s, exit %d; %s\n", verdictWord(o.AfterEnd), o.AfterEnd.Exit, foreignWords(o))
 	e := o.Edit
 	if e.Applied {
 		fmt.Fprintf(&b, "- spec.endTime moved to %s past the cluster's clock, a time ahead, which alone would let the deployment serve: %d lifecycle passes%s; "+
@@ -313,21 +313,17 @@ func operatorCommandsPost(row Row, o OperatorObs, failures []string) string {
 	return b.String()
 }
 
-// foreignWords counts can-submit's foreign jobs by Provider prefix, or says there were none, and that the shared-login path was then not exercised.
-func foreignWords(fs []ForeignJob) string {
-	if len(fs) == 0 {
-		return "no other stack's job was on the login at the time, so the shared-login path (foreign) was not exercised"
+// foreignWords says whether another stack's jobs were there and listed, in the science agent's words (28 Dec 2026, on #878): no count and no Provider
+// prefix, which the private record keeps. With none listed it says none were present, or, when a read of the queue saw another stack's job that
+// can-submit did not list (a failure of its own, foreignChecks), that they were present and not listed: never "none" when the queue showed one.
+func foreignWords(o OperatorObs) string {
+	if len(o.AfterEnd.Foreign) > 0 {
+		return "another stack's job(s) were present and listed under foreign: yes"
 	}
-	n := map[string]int{}
-	for _, j := range fs {
-		n[j.ProviderPrefix]++
+	if len(o.QueueBefore) > 0 || len(o.QueueAfter) > 0 {
+		return "another stack's job(s) were present and listed under foreign: no"
 	}
-	var parts []string
-	for p, c := range n {
-		parts = append(parts, fmt.Sprintf("%d of Provider %s…", c, p))
-	}
-	sort.Strings(parts)
-	return fmt.Sprintf("%d other stack's job(s) listed under foreign: %s", len(fs), strings.Join(parts, ", "))
+	return "none were present at run time"
 }
 
 // passSpacing is the measured span of the counted passes and their mean spacing, from their own times.

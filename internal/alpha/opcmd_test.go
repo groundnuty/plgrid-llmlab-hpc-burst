@@ -68,30 +68,36 @@ func TestTheOperatorCommandsRowRunsInItsOwnPortBlock(t *testing.T) {
 	}
 }
 
-// The text to post names other stacks' jobs by Provider prefix and count only: never a job's name, which carries its tag, nor anything of the
-// commands' arguments, which hold paths.
+// The text to post says whether another stack's jobs were there and listed, in the ruled words (the science agent, 28 Dec 2026, on #878), and names
+// none of them: no job's name, which carries its tag, no Provider prefix, no count, and nothing of the commands' arguments, which hold paths.
 func TestTheOperatorCommandsPostNamesNoOtherStacksJob(t *testing.T) {
 	foreign := []ForeignJob{{Name: "hb-sano-a100-ab12c-0123456789ab", ProviderPrefix: "sano-a100"}, {Name: "hb-sano-a100-cd34e-abcdef012345", ProviderPrefix: "sano-a100"}}
+	queue := []QueueJob{{Name: foreign[0].Name, State: "RUNNING"}, {Name: foreign[1].Name, State: "RUNNING"}}
 	o := OperatorObs{Provider: "alpha-0123456789", Tags: []string{"hb-alpha-0123456789-zz9zz-0123456789ab"},
-		Check:    OpCommand{Args: []string{"check", "--key-file", "/private/key"}, Ran: true, Verdict: "pass"},
-		Serving:  OpCommand{Args: []string{"can-submit", "--state-dir", "/private/state"}, Ran: true, Exit: 1, Verdict: "unsafe"},
+		Check:       OpCommand{Args: []string{"check", "--key-file", "/private/key"}, Ran: true, Verdict: "pass"},
+		Serving:     OpCommand{Args: []string{"can-submit", "--state-dir", "/private/state"}, Ran: true, Exit: 1, Verdict: "unsafe"},
+		QueueBefore: queue, QueueAfter: queue, QueueRead: true,
 		AfterEnd: OpCommand{Args: []string{"can-submit", "--state-dir", "/private/state"}, Ran: true, Verdict: "safe", Foreign: foreign}}
 	post := operatorCommandsPost(SanoOperatorCommandsRow(), o, nil)
-	for _, bad := range []string{foreign[0].Name, foreign[1].Name, "/private"} {
+	for _, bad := range []string{foreign[0].Name, foreign[1].Name, "/private", "sano-a100", "2 other", "2 of", "2 job"} { // the row's own platform, "sano", is named by the deployment line
 		if strings.Contains(post, bad) {
 			t.Errorf("the text to post holds %q:\n%s", bad, post)
 		}
 	}
-	if !strings.Contains(post, "2 other stack's job(s) listed under foreign: 2 of Provider sano-a100…") {
-		t.Errorf("the text to post does not count the other stack's jobs by their Provider:\n%s", post)
+	if !strings.Contains(post, "another stack's job(s) were present and listed under foreign: yes") {
+		t.Errorf("the text to post lacks the ruled words for listed jobs:\n%s", post)
 	}
 	o.Edit = EditObs{Applied: true, Passes: 10, FirstPass: time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC), LastPass: time.Date(2026, 12, 28, 10, 4, 30, 0, time.UTC), Ignored: 1, RaisedAfter: 1, RaisedRead: true}
 	if post := operatorCommandsPost(SanoOperatorCommandsRow(), o, nil); !strings.Contains(post, "10 lifecycle passes over 4m30s, 30s apart on average") {
 		t.Errorf("the text does not post the passes' measured spacing:\n%s", post)
 	}
 	o.AfterEnd.Foreign = nil
-	if post := operatorCommandsPost(SanoOperatorCommandsRow(), o, nil); !strings.Contains(post, "the shared-login path (foreign) was not exercised") {
-		t.Errorf("with no other stack's job, the text does not say the shared-login path was not exercised:\n%s", post)
+	if post := operatorCommandsPost(SanoOperatorCommandsRow(), o, nil); !strings.Contains(post, "another stack's job(s) were present and listed under foreign: no") {
+		t.Errorf("with jobs in the queue that can-submit did not list, the text does not say they were present and not listed:\n%s", post)
+	}
+	o.QueueBefore, o.QueueAfter = nil, nil
+	if post := operatorCommandsPost(SanoOperatorCommandsRow(), o, nil); !strings.Contains(post, "none were present at run time") {
+		t.Errorf("with no other stack's job, the text does not say none were present:\n%s", post)
 	}
 }
 
