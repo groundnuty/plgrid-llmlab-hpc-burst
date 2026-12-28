@@ -63,6 +63,9 @@ instances:$.spec#1|^TestInstanceIdentityReference$
 instances:$.spec.launch#0|^TestInstanceLaunchCommandAgreesWithMaxNumSeqs$
 instances:$.status.gate.referenceDate#0|^TestDatesAreRealCalendarDates$
 modeldeployments:$.spec#0|^TestServedDeploymentNeedsAWorkload$
+modeldeployments:$.spec#1|^TestServingWindowValidation$
+modeldeployments:$.spec#2|^TestServingWindowValidation$
+modeldeployments:$.spec#3|^TestServingWindowValidation$
 modeldeployments:$.spec.leaseLimit#0|^TestDurationsArePositiveAndFit$
 modeldeployments:$.spec.model#0|^TestModelDeploymentModelNeverContainsAHash$
 modeldeployments:$.spec.providers#0|^TestModelDeploymentProvidersAndInstances$
@@ -77,6 +80,7 @@ modeldeployments:$.spec.routing.loadBound.loose#1|^TestRoutingLoadBoundHasAtMost
 modeldeployments:$.spec.routing.loadBound.tight#0|^TestRoutingLoadBoundIsAtLeastOne$
 modeldeployments:$.spec.routing.loadBound.tight#1|^TestRoutingLoadBoundHasAtMostTwoDecimals$
 modeldeployments:$.spec.routing.maxRequestDuration#0|^TestDurationsArePositiveAndFit$
+modeldeployments:$.spec.servingWindow#0|^TestServingWindowValidation$
 modeldeployments:$.spec.source#0|^TestModelDeploymentSourceIsServedOrManaged$
 modeldeployments:$.spec.source.served#0|^TestTokenizerOtherThanTheCheckpointsIsPinned$
 modeldeployments:$.spec.source.served#1|^TestTokenizerOtherThanTheCheckpointsIsPinned$
