@@ -331,7 +331,7 @@ func (r *liveRun) opRaised() (count, start float64, err error) {
 		r.t.Logf("the controller's metrics could not be read: %v", err)
 		return 0, 0, err
 	}
-	return RaisedOf(body, eventcount.ControllerLifecycle, v1alpha1.ReasonEndTimeIgnored)
+	return RaisedOf(body, eventcount.ControllerLifecycle, v1alpha1.ReasonEndTimeIgnored, eventcount.LifecycleCollectors)
 }
 
 // opSeen are the UIDs of the run's Allocations and Instances, sorted: what the API lists now and everything the watch has seen of them.

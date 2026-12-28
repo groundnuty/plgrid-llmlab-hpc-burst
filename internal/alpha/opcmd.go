@@ -278,6 +278,8 @@ func editChecks(e EditObs) []string {
 	switch {
 	case !e.RaisedRead:
 		f = append(f, "the controller's raised-events counter could not be read before and after the passes, so how many EndTimeIgnored were raised is unknown")
+	case e.RaisedAfter < e.RaisedBefore:
+		f = append(f, fmt.Sprintf("the controller's raised-events counter fell from %g to %g between the reads: it was reset, so how many EndTimeIgnored were raised is unknown", e.RaisedBefore, e.RaisedAfter))
 	case e.RaisedAfter-e.RaisedBefore != 1:
 		f = append(f, fmt.Sprintf("%g EndTimeIgnored raised after the endTime edit (the controller's raised-events counter), want exactly one", e.RaisedAfter-e.RaisedBefore))
 	}
@@ -412,8 +414,10 @@ func added(before, after []string) bool {
 
 // RaisedOf reads a controller's /metrics body for the raised-events counter (eventcount.Name): the sum of its series of one controller and one
 // reason, whatever their action and type, and the process's start time (eventcount.ProcessStartName), which tells two reads of one process from a
-// restart's. A series not yet made counts 0.
-func RaisedOf(body []byte, controller, reason string) (count, start float64, err error) {
+// restart's. It holds a read to eventcount's own conditions (absence.go): the controller serves, with every collector-success gauge of serving
+// present (a copy that does not lead, or lags its Lease, answers 200 with the same start time and no hpcburst_* series at all), and the reason's
+// series is there (a serving controller makes each of its reasons' series at 0, so a missing one is no 0). Otherwise it is an error, never a count.
+func RaisedOf(body []byte, controller, reason string, serving []string) (count, start float64, err error) {
 	p := expfmt.NewTextParser(model.UTF8Validation)
 	fams, err := p.TextToMetricFamilies(bytes.NewReader(body))
 	if err != nil {
@@ -424,6 +428,22 @@ func RaisedOf(body []byte, controller, reason string) (count, start float64, err
 		return 0, 0, errors.New("the /metrics body has no process start time")
 	}
 	start = f.GetMetric()[0].GetGauge().GetValue()
+	have := map[string]bool{}
+	if f := fams[eventcount.CollectorSuccessName]; f != nil {
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "collector" {
+					have[l.GetValue()] = true
+				}
+			}
+		}
+	}
+	for _, c := range serving {
+		if !have[c] {
+			return 0, 0, fmt.Errorf("the controller does not serve: no %s for the collector %q", eventcount.CollectorSuccessName, c)
+		}
+	}
+	found := false
 	if f := fams[eventcount.Name]; f != nil {
 		for _, m := range f.GetMetric() {
 			var c, r string
@@ -437,8 +457,12 @@ func RaisedOf(body []byte, controller, reason string) (count, start float64, err
 			}
 			if c == controller && r == reason && m.GetCounter() != nil {
 				count += m.GetCounter().GetValue()
+				found = true
 			}
 		}
+	}
+	if !found {
+		return 0, 0, fmt.Errorf("the series of %s for the controller %q is missing: a serving controller makes it at 0", reason, controller)
 	}
 	return count, start, nil
 }

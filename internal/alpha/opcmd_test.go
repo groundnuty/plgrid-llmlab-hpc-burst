@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/eventcount"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/rehearsal/stack"
 )
 
@@ -94,24 +95,40 @@ func TestTheOperatorCommandsPostNamesNoOtherStacksJob(t *testing.T) {
 	}
 }
 
-// RaisedOf sums the raised-events counter's series of one controller and one reason, whatever their action and type, and reads the process's start.
+// RaisedOf sums the raised-events counter's series of one controller and one reason, whatever their action and type, and reads the process's start;
+// it refuses a read of a controller that does not serve (no collector-success gauges: a copy that does not lead answers 200 with none of its
+// series), and a read without the reason's series (a serving controller makes it at 0): either is unknown, never 0.
 func TestRaisedOfSumsTheControllersSeriesOfTheReason(t *testing.T) {
+	const serving = `# TYPE hpcburst_collector_success gauge
+hpcburst_collector_success{collector="accounting"} 1
+hpcburst_collector_success{collector="instances"} 1
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1.7e+09
+`
 	body := []byte(`# TYPE hpcburst_events_raised_total counter
 hpcburst_events_raised_total{action="degraded",controller="lifecycle",reason="EndTimeIgnored",type="Warning"} 1
 hpcburst_events_raised_total{action="other",controller="lifecycle",reason="EndTimeIgnored",type="Normal"} 2
 hpcburst_events_raised_total{action="degraded",controller="front",reason="EndTimeIgnored",type="Warning"} 5
 hpcburst_events_raised_total{action="degraded",controller="lifecycle",reason="ReopenRefused",type="Warning"} 7
-# TYPE process_start_time_seconds gauge
-process_start_time_seconds 1.7e+09
-`)
-	n, start, err := RaisedOf(body, "lifecycle", "EndTimeIgnored")
+` + serving)
+	n, start, err := RaisedOf(body, "lifecycle", "EndTimeIgnored", eventcount.LifecycleCollectors)
 	if err != nil || n != 3 || start != 1.7e9 {
 		t.Errorf("RaisedOf = %g, %g, %v; want 3, 1.7e9, nil", n, start, err)
 	}
-	if n, _, err := RaisedOf([]byte("# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1\n"), "lifecycle", "EndTimeIgnored"); err != nil || n != 0 {
-		t.Errorf("with no series yet: %g, %v; want 0, nil", n, err)
+	zero := []byte(`# TYPE hpcburst_events_raised_total counter
+hpcburst_events_raised_total{action="degraded",controller="lifecycle",reason="EndTimeIgnored",type="Warning"} 0
+` + serving)
+	if n, _, err := RaisedOf(zero, "lifecycle", "EndTimeIgnored", eventcount.LifecycleCollectors); err != nil || n != 0 {
+		t.Errorf("a series made at 0: %g, %v; want 0, nil", n, err)
 	}
-	if _, _, err := RaisedOf([]byte("hpcburst_events_raised_total 1\n"), "lifecycle", "EndTimeIgnored"); err == nil {
+	if _, _, err := RaisedOf([]byte(serving), "lifecycle", "EndTimeIgnored", eventcount.LifecycleCollectors); err == nil {
+		t.Error("a serving read without the reason's series was read as a count")
+	}
+	notServing := []byte("# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1.7e+09\n")
+	if _, _, err := RaisedOf(notServing, "lifecycle", "EndTimeIgnored", eventcount.LifecycleCollectors); err == nil {
+		t.Error("a read of a controller that does not serve, with no series at all, was read as 0")
+	}
+	if _, _, err := RaisedOf([]byte("hpcburst_events_raised_total 1\n"), "lifecycle", "EndTimeIgnored", nil); err == nil {
 		t.Error("a body with no process start time was read: two reads could not be told from a restart's")
 	}
 }

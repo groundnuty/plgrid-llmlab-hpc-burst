@@ -173,7 +173,7 @@ var modelServePassing = []string{"text-sentence", "tool-content-name-only", "kv-
 var modelServeImagePassing = []string{"image-capitalised", "image-word-boundary"}
 var operatorCommandsFaults = []string{"check-fails", "check-not-run", "serving-safe", "unsafe-exit-only", "kubeconfig", "end-fails", "not-ended", "job-lingers",
 	"after-unknown", "after-unmatched", "foreign-missing", "foreign-unseen", "foreign-own", "shared-prefix", "edit-not-applied", "few-passes", "allocation-after-edit",
-	"instance-after-edit", "job-after-edit", "end-dropped", "ignored-none", "ignored-raised-twice", "ignored-no-object", "raised-unread", "controller-restarted",
+	"instance-after-edit", "job-after-edit", "end-dropped", "ignored-none", "ignored-raised-twice", "ignored-no-object", "raised-unread", "controller-restarted", "raised-fell",
 	"queue-unread", "unsafe-after-edit", "untagged"}
 
 // betaRouterFaults are the router row's failing faults (issue #521; internal/alpha, dry_betarouter_test.go's betaRouterCases). Its NOT RUNs,

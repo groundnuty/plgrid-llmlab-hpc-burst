@@ -38,6 +38,7 @@ var opDryCases = []dryCase{
 	{"ignored-no-object", "0 EndTimeIgnored Event object(s) after the endTime edit, want exactly one"},
 	{"raised-unread", "the controller's raised-events counter could not be read"},
 	{"controller-restarted", "the controller's raised-events counter could not be read"},
+	{"raised-fell", "the controller's raised-events counter fell from 1 to 0 between the reads"},
 	{"queue-unread", "the queue could not be read around the after-end can-submit"},
 	{"unsafe-after-edit", "after the endTime edit, can-submit gave UNSAFE, exit 1; want SAFE, exit 0"},
 	{"untagged", "a job tag was not written down before its submission"},
@@ -135,6 +136,8 @@ func (d *drySteps) OperatorCommands(_ context.Context, p Plan) (OperatorObs, err
 		o.Edit.RaisedRead = false
 	case d.fault("controller-restarted"):
 		o.Edit.RaisedRead = false // the two reads came from two processes: the counter started again
+	case d.fault("raised-fell"):
+		o.Edit.RaisedBefore, o.Edit.RaisedAfter = 1, 0
 	case d.fault("queue-unread"):
 		o.QueueRead, o.QueueBefore, o.QueueAfter = false, nil, nil
 		o.AfterEnd.Foreign = nil
