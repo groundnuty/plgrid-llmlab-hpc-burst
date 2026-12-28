@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
 // The crash-loop hold (HBEP-7, Health and restarts, The crash-loop hold; #834's first item; the science agent's
@@ -54,7 +55,9 @@ func (a holdShapes) equal(b holdShapes) bool {
 	return a == b
 }
 
-// holdData is a crash-loop hold record's data.
+// holdData is a crash-loop hold record's data. EndMessage and Conditions keep why the Instance failed, since the
+// Instance and its job's log may be gone when an operator reads the hold (HBEP-7, The crash-loop hold, Kept and lifted,
+// as amended by #881). A record written before them has neither.
 type holdData struct {
 	Trigger      string                    `json:"trigger"`
 	Instance     string                    `json:"instance"`
@@ -64,6 +67,39 @@ type holdData struct {
 	DeploymentID v1alpha1.FullDeploymentID `json:"deploymentID"`
 	FirstStart   bool                      `json:"firstStart"`
 	Shapes       *holdShapes               `json:"shapes,omitempty"`
+	EndMessage   string                    `json:"endMessage,omitempty"`
+	Conditions   []holdCondition           `json:"conditions,omitempty"`
+}
+
+// holdCondition is one of the failed Instance's conditions that is not True when it ends, as its hold record keeps it.
+type holdCondition struct {
+	Type    string                 `json:"type"`
+	Status  metav1.ConditionStatus `json:"status"`
+	Reason  string                 `json:"reason"`
+	Message string                 `json:"message"`
+}
+
+// holdMessageMax bounds each message a hold record keeps: a condition's message may be 32 KiB, and the record lives on.
+const holdMessageMax = 4 << 10
+
+// cutHoldMessage cuts s to holdMessageMax bytes on a character boundary, ending a cut one with "…".
+func cutHoldMessage(s string) string {
+	if len(s) <= holdMessageMax {
+		return s
+	}
+	return agentapi.TruncateUTF8(s, holdMessageMax-len("…")) + "…"
+}
+
+// holdConditionsOf is the Instance's conditions that are not True, in their stored order, each message cut.
+func holdConditionsOf(in *v1alpha1.Instance) []holdCondition {
+	var out []holdCondition
+	for _, c := range in.Status.Conditions {
+		if c.Status == metav1.ConditionTrue {
+			continue
+		}
+		out = append(out, holdCondition{Type: c.Type, Status: c.Status, Reason: c.Reason, Message: cutHoldMessage(c.Message)})
+	}
+	return out
 }
 
 // holdTrigger reports whether an Instance ending with reason triggers a crash-loop hold, and whether it is a failed
@@ -120,7 +156,7 @@ func (p *pass) holdClassOf(in *v1alpha1.Instance) (v1alpha1.AcceleratorClass, bo
 // triggers a hold and no other Instance of its ID is ready. It raises the degraded event when the record makes a
 // new hold: a second record on an ID already held (a primary and its extra both failing) adds none. A record of
 // that name that already exists is the same record: a retried pass writes nothing new.
-func (p *pass) recordHold(in *v1alpha1.Instance, reason string) error {
+func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 	if p.md == nil || in.Spec.DeploymentID == "" {
 		return nil
 	}
@@ -135,8 +171,11 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason string) error {
 	if first && p.md.Spec.Workload == nil {
 		return nil // a spec with no workload is refused (SpecUnsupported) and places nothing: there is nothing to hold
 	}
+	// The end message and the Instance's conditions as they are now: the failing check's condition is written before
+	// the end (failCheckWith), and the end's own Healthy condition, which carries msg, after this record.
 	d := holdData{Trigger: reason, Instance: in.Name, InstanceUID: in.UID, EndTime: metav1.NewTime(p.now),
-		Class: class, DeploymentID: in.Spec.DeploymentID, FirstStart: first}
+		Class: class, DeploymentID: in.Spec.DeploymentID, FirstStart: first,
+		EndMessage: cutHoldMessage(msg), Conditions: holdConditionsOf(in)}
 	if first {
 		sh := holdShapesOf(resolveShapes(p.md))
 		d.Shapes = &sh
