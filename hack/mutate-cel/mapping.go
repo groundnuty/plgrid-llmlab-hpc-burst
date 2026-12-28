@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -25,9 +26,10 @@ const (
 )
 
 // isTestName reports whether go test runs a function of that name as a test: "Test", or "Test" followed by a rune that
-// is not a lower-case letter (cmd/go's isTest), and not TestMain.
+// is not a lower-case letter (cmd/go's isTest). TestMain is one too when it takes a *testing.T; the TestMain that takes
+// a *testing.M is the suite's entry point, and testsIn's parameter check leaves it out.
 func isTestName(name string) bool {
-	if !strings.HasPrefix(name, "Test") || name == "TestMain" {
+	if !strings.HasPrefix(name, "Test") {
 		return false
 	}
 	if len(name) == len("Test") {
@@ -84,21 +86,28 @@ func testsIn(dir string) (map[string]bool, error) {
 		if err != nil {
 			return nil, err
 		}
-		testing := ""
+		// Every name the file imports testing under (it may import it more than once), and whether it dot-imports it.
+		names, dot := map[string]bool{}, false
 		for _, imp := range f.Imports {
-			if strings.Trim(imp.Path.Value, `"`) == "testing" {
-				testing = "testing"
-				if imp.Name != nil {
-					testing = imp.Name.Name
-				}
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil || path != "testing" {
+				continue
+			}
+			switch {
+			case imp.Name == nil:
+				names["testing"] = true
+			case imp.Name.Name == ".":
+				dot = true
+			case imp.Name.Name != "_":
+				names[imp.Name.Name] = true
 			}
 		}
-		if testing == "" || testing == "_" {
+		if len(names) == 0 && !dot {
 			continue
 		}
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Recv != nil || fn.Type.TypeParams != nil || fn.Type.Results != nil || !isTestName(fn.Name.Name) {
+			if !ok || fn.Recv != nil || fn.Type.TypeParams != nil || fn.Type.Results.NumFields() != 0 || !isTestName(fn.Name.Name) {
 				continue
 			}
 			ps := fn.Type.Params.List
@@ -109,12 +118,15 @@ func testsIn(dir string) (map[string]bool, error) {
 			if !ok {
 				continue
 			}
-			sel, ok := star.X.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "T" {
-				continue
-			}
-			if x, ok := sel.X.(*ast.Ident); ok && x.Name == testing {
-				out[fn.Name.Name] = true
+			switch x := star.X.(type) {
+			case *ast.SelectorExpr: // *testing.T, under any name testing is imported as
+				if id, ok := x.X.(*ast.Ident); ok && names[id.Name] && x.Sel.Name == "T" {
+					out[fn.Name.Name] = true
+				}
+			case *ast.Ident: // *T, with testing dot-imported
+				if dot && x.Name == "T" {
+					out[fn.Name.Name] = true
+				}
 			}
 		}
 	}

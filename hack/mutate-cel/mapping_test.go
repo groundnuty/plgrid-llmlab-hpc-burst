@@ -126,3 +126,38 @@ func TestTableOfReadsTheHeredoc(t *testing.T) {
 		t.Error("an unclosed table: no error")
 	}
 }
+
+// testsIn follows go test's own rule for the forms its first version missed: testing dot-imported, imported twice, or
+// with a raw-string path; an empty result list; and a TestMain that takes a *testing.T (a test), unlike the one that
+// takes a *testing.M (the suite's entry point).
+func TestTestsInFollowsGoTestsRule(t *testing.T) {
+	for _, c := range []struct {
+		name, body string
+		want       map[string]bool
+	}{
+		{"a dot import", "package e2e\n\nimport . \"testing\"\n\nfunc TestDot(t *T) {}\n", map[string]bool{"TestDot": true}},
+		{"testing imported twice", "package e2e\n\nimport (\n\t\"testing\"\n\ttst \"testing\"\n)\n\nfunc TestDefault(t *testing.T) {}\nfunc TestAliased(t *tst.T)     {}\n", map[string]bool{"TestDefault": true, "TestAliased": true}},
+		{"testing and a blank import of it", "package e2e\n\nimport (\n\t\"testing\"\n\t_ \"testing\"\n)\n\nfunc TestDefault(t *testing.T) {}\n", map[string]bool{"TestDefault": true}},
+		{"a raw-string import path", "package e2e\n\nimport `testing`\n\nfunc TestRaw(t *testing.T) {}\n", map[string]bool{"TestRaw": true}},
+		{"an empty result list", "package e2e\n\nimport \"testing\"\n\nfunc TestEmptyResult(t *testing.T) () {}\n", map[string]bool{"TestEmptyResult": true}},
+		{"TestMain taking a *testing.T", "package e2e\n\nimport \"testing\"\n\nfunc TestMain(t *testing.T) {}\n", map[string]bool{"TestMain": true}},
+		{"TestMain taking a *testing.M", "package e2e\n\nimport \"testing\"\n\nfunc TestMain(m *testing.M) {}\nfunc TestA(t *testing.T)     {}\n", map[string]bool{"TestA": true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "a_test.go"), []byte(c.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got, err := testsIn(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("tests %v, want %v", got, c.want)
+			}
+		})
+	}
+	if p := checkMapping([]string{"a:$.spec#0"}, []string{"a:$.spec#0|^TestMain$"}, map[string]bool{"TestMain": true}); len(p) != 0 {
+		t.Errorf("a row naming a TestMain that takes a *testing.T: %v, want it accepted", p)
+	}
+}
