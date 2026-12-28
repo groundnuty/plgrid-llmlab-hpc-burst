@@ -186,6 +186,8 @@ func familyOf(row string) string {
 		return "nowserve"
 	case IsSanoModel(row):
 		return "modelserve"
+	case IsSanoOperatorCommands(row):
+		return "operatorcommands"
 	case IsRouterRow(row):
 		return "betarouter"
 	case row == BetaKeeperName:
@@ -534,8 +536,8 @@ func neverStartedErrors() map[string]error {
 func stackRows(t *testing.T) []Row {
 	t.Helper()
 	out := Rows()
-	if len(out) != 16 {
-		t.Fatalf("the package runs %d stack rows, the table below was written for 16 (rows A and B on plgrid-now added, #376, the router, keeper and bulk rows, #521, the Helios router row, #566, the Sano serve and handover rows and the two model rows, #735, and the baseline row, #764, and its Athena twin, #764): add the new row's cases", len(out))
+	if len(out) != 17 {
+		t.Fatalf("the package runs %d stack rows, the table below was written for 17 (rows A and B on plgrid-now added, #376, the router, keeper and bulk rows, #521, the Helios router row, #566, the Sano serve and handover rows and the two model rows, #735, the baseline row, #764, and its Athena twin, #764, and the operator-commands row, #834): add the new row's cases", len(out))
 	}
 	return out
 }
@@ -544,8 +546,8 @@ func stackRows(t *testing.T) []Row {
 func allRows(t *testing.T) []Row {
 	t.Helper()
 	out := append(append(Rows(), AccountingRows()...), ReachRows()...)
-	if len(out) != 21 {
-		t.Fatalf("there are %d rows, the table below was written for 21 (rows A and B on plgrid-now added, #376, the accounting row on plgrid-now, #145, the router, keeper and bulk rows, #521, the Helios router row, #566, the Sano serve and handover rows and the two model rows, #735, and the baseline row, #764, and its Athena twin, #764): add the new row's cases", len(out))
+	if len(out) != 22 {
+		t.Fatalf("there are %d rows, the table below was written for 22 (rows A and B on plgrid-now added, #376, the accounting row on plgrid-now, #145, the router, keeper and bulk rows, #521, the Helios router row, #566, the Sano serve and handover rows and the two model rows, #735, the baseline row, #764, and its Athena twin, #764, and the operator-commands row, #834): add the new row's cases", len(out))
 	}
 	return out
 }

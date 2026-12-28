@@ -94,7 +94,7 @@ func TestTheScriptsSanoShapesArePackagesRows(t *testing.T) {
 // accepts anything would hide a missing one.
 func TestTheSanoEstimateAsksForWhatTheSubmitPluginRequires(t *testing.T) {
 	cpus, mem, qos := readSanoProfile(t)
-	for _, row := range []string{"alpha-sano-serve", "alpha-sano-handover", "alpha-sano-stage", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling"} {
+	for _, row := range []string{"alpha-sano-serve", "alpha-sano-handover", "alpha-sano-stage", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling", "alpha-sano-operator-commands"} {
 		t.Run(row, func(t *testing.T) {
 			w := newAlphaWorld(t)
 			res := w.run(nil, "--run", row)
@@ -231,6 +231,7 @@ func TestTheSanoStagingDirectoryAndModeAreRefusedBeforeAnythingRuns(t *testing.T
 func TestASanoRowRunsInDirectModeAndGivesTheTestItsAddressAndListenAddress(t *testing.T) {
 	for _, r := range []struct{ row, test string }{{"alpha-sano-serve", "TestAlphaSanoServe"}, {"alpha-sano-handover", "TestAlphaSanoHandover"},
 		{"alpha-sano-model-nanbeige", "TestAlphaSanoModelNanbeige"}, {"alpha-sano-model-inkling", "TestAlphaSanoModelInkling"},
+		{"alpha-sano-operator-commands", "TestAlphaSanoOperatorCommands"},
 		{"beta-sano-llmlab-baseline", "TestBetaSanoLLMLabBaseline"}} {
 		t.Run(r.row, func(t *testing.T) {
 			w := newAlphaWorld(t)

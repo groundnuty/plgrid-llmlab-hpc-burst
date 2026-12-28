@@ -105,6 +105,11 @@ func (r Row) WorstCase(pendingMax time.Duration) time.Duration {
 		// router row's are; there is no worker restart and no events read last. The deployment's end adds a drain window and EndMargin for the job to end,
 		// and its one catch-up (the Allocations'), then Close.
 		return StartupWait + first + r.Lease + EndMargin + stack.CatchUpWorstCase + CloseTimeout
+	case SanoOperatorCommandsName:
+		// The operator-commands row (opcmd.go): check and the first can-submit are steps before the drain start, which the lease covers; the end
+		// comes well before it, by end --now, and then the job's end (a drain window and EndMargin), the after-end can-submit, the endTime edit's
+		// passes (OperatorPassesWait) and the last can-submit are past the job, each its own term; one catch-up (the Allocations'), then Close.
+		return StartupWait + first + r.Lease + dw + EndMargin + 2*OperatorCommandTimeout + OperatorPassesWait + stack.CatchUpWorstCase + CloseTimeout
 	case "alpha-athena-now-serve", SanoServeName:
 		return StartupWait + first + (r.Lease - dw) + stack.WaitDeadline + dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
 	case BetaBaselineName, BetaAthenaBaselineName:

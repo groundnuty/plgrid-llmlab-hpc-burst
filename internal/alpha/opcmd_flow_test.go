@@ -1,0 +1,357 @@
+package alpha
+
+// The operator-commands row's live steps (opcmd.go). They observe and judge nothing: each command's arguments, exit code and --json report, the run's
+// objects, the queue and the deployment's events go into OperatorObs, which VerifyOperatorCommands judges. Every wait is on state; none is a fixed sleep.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/rehearsal/stack"
+)
+
+// opTagShaped is the shape of a job tag, as hpcburst can-submit reads it: hb-, 1 to 40 characters of an Allocation name, '-', 12 hex digits.
+var opTagShaped = regexp.MustCompile(`^hb-[a-z0-9.-]{1,40}-[0-9a-f]{12}$`)
+
+// opFinal are the base states of a job that has ended, as can-submit reads them: such a job is not live unless it is still completing.
+var opFinal = map[string]bool{"COMPLETED": true, "CANCELLED": true, "FAILED": true, "TIMEOUT": true, "NODE_FAIL": true, "PREEMPTED": true,
+	"OUT_OF_MEMORY": true, "BOOT_FAIL": true, "DEADLINE": true}
+
+func (r *liveRun) OperatorCommands(ctx context.Context, p Plan) (OperatorObs, error) {
+	r.start(p)
+	in, err := r.firstReady(p)
+	if err != nil {
+		return OperatorObs{}, err
+	}
+	o := OperatorObs{Provider: r.w.provider, Deployment: r.observedDeployment()}
+	if in.Status.ReadyTime != nil {
+		o.ReadyAt = in.Status.ReadyTime.Time
+	}
+	ns := r.opNamespace()
+	kube := filepath.Join(r.h.State, "kubeconfig")
+	o.Check = r.opRun(append([]string{"check", r.w.md.Name, "--kubeconfig", kube, "--front", "http://" + r.h.Ports.ClientAddr,
+		"--key-file", r.opKeyFile(), "--json"}, ns...))
+	o.Serving = r.canSubmit()
+	endCmd := time.Now()
+	o.End = r.opRun(append([]string{"end", r.w.md.Name, "--now", "--kubeconfig", kube}, ns...))
+	// On state: the end recorded, then nothing of the run that can-submit reads as live (no live Instance or Allocation, and the job gone from the
+	// queue or ended). can-submit then runs once: polling it until SAFE would retry the assertion.
+	r.waitFor(stack.WaitDeadline, "the deployment's end recorded", func() bool {
+		at, ok := r.opEnded()
+		o.EndedAt = at
+		return ok
+	})
+	r.waitState(r.dw+EndMargin, "nothing of the run live after the end", r.opRunGone)
+	o.JobGone, o.JobGoneAfter = true, time.Since(endCmd)
+	o.QueueBefore = r.opQueue(false)
+	o.AfterEnd = r.canSubmit()
+	o.QueueAfter = r.opQueue(false)
+	o.Edit = r.opEditEndTime(ctx)
+	o.AfterEdit = r.canSubmit()
+	if o.Tags, err = r.runTags(); err != nil {
+		return OperatorObs{}, err
+	}
+	return o, nil
+}
+
+// opNamespace is the -n flag for the run's deployment's namespace, none when it is the default.
+func (r *liveRun) opNamespace() []string {
+	if ns := r.w.md.Namespace; ns != "" {
+		return []string{"-n", ns}
+	}
+	return nil
+}
+
+// opKeyFile writes the front's client key to a file of mode 600 in the test's own directory, for check's --key-file: a key is never an argument.
+func (r *liveRun) opKeyFile() string {
+	path := filepath.Join(r.t.TempDir(), "client.key")
+	if err := os.WriteFile(path, []byte(r.h.ClientKey+"\n"), 0o600); err != nil {
+		r.t.Fatalf("the client key's file for check: %v", err)
+	}
+	return path
+}
+
+// canSubmit runs hpcburst can-submit as the row must: against the state directory, so that it reads the stack's restore record and can call a job
+// another stack's (#856), and with its report.
+func (r *liveRun) canSubmit() OpCommand {
+	return r.opRun([]string{"can-submit", "--state-dir", r.h.State, "--json"})
+}
+
+// opRun runs one hpcburst command with the stack's environment and returns its arguments, its exit code, and what its --json report said. A command
+// that did not run to an exit, or whose report does not parse, says why in Err; its stderr goes to the private log.
+func (r *liveRun) opRun(args []string) OpCommand {
+	c := OpCommand{Args: args}
+	ctx, cancel := context.WithTimeout(context.Background(), OperatorCommandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, r.h.B.HPCBurst, args...)
+	cmd.Env = r.h.Env
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &ee) && ee.ExitCode() >= 0:
+		c.Exit = ee.ExitCode()
+	default:
+		c.Err = "it did not run to an exit: " + err.Error()
+		return c
+	}
+	c.Ran = true
+	if s := strings.TrimSpace(errb.String()); s != "" {
+		r.t.Logf("hpcburst %s: stderr: %.2000s", args[0], s)
+	}
+	if !hasArg(args, "--json") {
+		return c
+	}
+	var doc struct {
+		Check *struct {
+			Verdict string   `json:"verdict"`
+			Reasons []string `json:"reasons"`
+		} `json:"check"`
+		CanSubmit *struct {
+			Verdict string `json:"verdict"`
+			Reasons []struct {
+				Text string `json:"text"`
+			} `json:"reasons"`
+			Providers []struct {
+				Unmatched []struct {
+					Name string `json:"name"`
+				} `json:"unmatched"`
+				Foreign []ForeignJob `json:"foreign"`
+			} `json:"providers"`
+		} `json:"canSubmit"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		c.Err = "its report did not parse: " + err.Error()
+		return c
+	}
+	switch {
+	case doc.Check != nil:
+		c.Verdict, c.Reasons = doc.Check.Verdict, doc.Check.Reasons
+	case doc.CanSubmit != nil:
+		c.Verdict = doc.CanSubmit.Verdict
+		for _, rs := range doc.CanSubmit.Reasons {
+			c.Reasons = append(c.Reasons, rs.Text)
+		}
+		for _, p := range doc.CanSubmit.Providers {
+			for _, u := range p.Unmatched {
+				c.Unmatched = append(c.Unmatched, u.Name)
+			}
+			c.Foreign = append(c.Foreign, p.Foreign...)
+		}
+	default:
+		c.Err = "its report holds neither check nor canSubmit"
+	}
+	return c
+}
+
+// opDeployment reads the run's deployment.
+func (r *liveRun) opDeployment() (v1alpha1.ModelDeployment, error) {
+	var md v1alpha1.ModelDeployment
+	ctx, cancel := stack.CallCtx(r.t)
+	defer cancel()
+	err := r.c.Get(ctx, client.ObjectKey{Name: r.w.md.Name, Namespace: r.w.md.Namespace}, &md)
+	return md, err
+}
+
+// opEnded is status.ended's time, and whether one is recorded.
+func (r *liveRun) opEnded() (time.Time, bool) {
+	md, err := r.opDeployment()
+	if err != nil || md.Status.Ended == nil {
+		return time.Time{}, false
+	}
+	return md.Status.Ended.Time.Time, true
+}
+
+// opRunGone is the wait's condition: no live Instance or Allocation of the run, and none of the run's jobs live in the queue, as can-submit reads them.
+func (r *liveRun) opRunGone() (bool, string) {
+	allocs, insts, err := r.runObjects()
+	if err != nil {
+		return false, "the run's objects could not be read"
+	}
+	for _, a := range allocs {
+		switch a.Status.AtProvider.Phase {
+		case v1alpha1.AllocationEnded, v1alpha1.AllocationFailed, v1alpha1.AllocationLost, v1alpha1.AllocationRefused:
+		default:
+			return false, "Allocation " + a.Name + " is " + string(a.Status.AtProvider.Phase)
+		}
+	}
+	for _, in := range insts {
+		if in.Status.Phase != v1alpha1.InstanceEnded {
+			return false, "Instance " + in.Name + " is " + string(in.Status.Phase)
+		}
+	}
+	if own := r.opQueue(true); len(own) > 0 {
+		return false, "a job of the run is live in the queue (" + own[0].State + ")"
+	}
+	return true, "nothing of the run is live"
+}
+
+// opQueue reads the login's queue through the run's batch client: its own live jobs (own), or the tag-shaped jobs that are not the run's, of any
+// state. A read that fails is logged and taken for none, which the foreign checks then read as nothing seen.
+func (r *liveRun) opQueue(own bool) []QueueJob {
+	ctx, cancel := stack.CallCtx(r.t)
+	defer cancel()
+	states, err := r.batch.QueueStates(ctx)
+	if err != nil {
+		r.t.Logf("the queue could not be read: %v", err)
+		return nil
+	}
+	var out []QueueJob
+	for _, s := range states {
+		if !opTagShaped.MatchString(s.Name) || strings.HasPrefix(s.Name, r.prefix) != own {
+			continue
+		}
+		state := ""
+		if len(s.State) > 0 {
+			state = s.State[0]
+		}
+		if own {
+			completing := false
+			for _, f := range s.State[min(1, len(s.State)):] {
+				completing = completing || f == "COMPLETING"
+			}
+			if opFinal[state] && !completing {
+				continue
+			}
+		}
+		out = append(out, QueueJob{Name: s.Name, State: state})
+	}
+	return out
+}
+
+// opEditEndTime is step 5: spec.endTime set OperatorEditAhead past the cluster's clock on the ended deployment, then OperatorPasses lifecycle passes
+// at the edited generation, counted by their distinct status.lastReconcileTime, and what exists before and after.
+func (r *liveRun) opEditEndTime(ctx context.Context) EditObs {
+	var e EditObs
+	before, err := r.opDeployment()
+	if err != nil || before.Status.Ended == nil {
+		r.t.Logf("the ended deployment could not be read before the edit: %v", err)
+		return e
+	}
+	e.AllocsBefore, e.InstsBefore = r.opUIDs()
+	e.TagsBefore = queueNames(r.opQueue(true), r.opAllTags())
+	e.IgnoredBefore, _ = r.opIgnored()
+	cctx, cancel := stack.CallCtx(r.t)
+	now, err := r.clusterNow(cctx)
+	cancel()
+	if err != nil {
+		r.t.Logf("the cluster's clock before the edit: %v", err)
+		return e
+	}
+	to, err := r.endAt(now.Add(OperatorEditAhead))
+	if err != nil {
+		r.t.Logf("the later endTime: %v", err)
+		return e
+	}
+	e.Applied, e.To = true, to
+	md, err := r.opDeployment()
+	if err != nil {
+		r.t.Fatalf("the deployment after the edit: %v", err)
+	}
+	e.Generation = md.Generation
+	seen := map[time.Time]bool{}
+	r.waitFor(OperatorPassesWait, "ten lifecycle passes after the endTime edit", func() bool {
+		if md, err := r.opDeployment(); err == nil && md.Status.ObservedGeneration == e.Generation && md.Status.LastReconcileTime != nil {
+			seen[md.Status.LastReconcileTime.Time] = true
+		}
+		return len(seen) >= OperatorPasses
+	})
+	e.Passes = len(seen)
+	for at := range seen {
+		if e.FirstPass.IsZero() || at.Before(e.FirstPass) {
+			e.FirstPass = at
+		}
+		if at.After(e.LastPass) {
+			e.LastPass = at
+		}
+	}
+	e.AllocsAfter, e.InstsAfter = r.opUIDs()
+	e.TagsAfter = queueNames(r.opQueue(true), r.opAllTags())
+	if after, err := r.opDeployment(); err == nil && after.Status.Ended != nil {
+		e.EndedKept = after.Status.Ended.Time.Equal(&before.Status.Ended.Time) && after.Status.Ended.Reason == before.Status.Ended.Reason
+	}
+	e.Ignored, e.IgnoredCount = r.opIgnored()
+	return e
+}
+
+// opUIDs are the UIDs of the run's Allocations and Instances, sorted.
+func (r *liveRun) opUIDs() (allocs, insts []string) {
+	al, il, err := r.runObjects()
+	if err != nil {
+		r.t.Fatalf("the run's objects: %v", err)
+	}
+	for _, a := range al {
+		allocs = append(allocs, string(a.UID))
+	}
+	for _, in := range il {
+		insts = append(insts, string(in.UID))
+	}
+	sort.Strings(allocs)
+	sort.Strings(insts)
+	return allocs, insts
+}
+
+// opAllTags are the run's job tags in the queue, of any state: a job the run submitted after the edit shows here even if it has already ended.
+func (r *liveRun) opAllTags() []QueueJob {
+	ctx, cancel := stack.CallCtx(r.t)
+	defer cancel()
+	states, err := r.batch.QueueStates(ctx)
+	if err != nil {
+		r.t.Fatalf("the queue: %v", err)
+	}
+	var out []QueueJob
+	for _, s := range states {
+		if strings.HasPrefix(s.Name, r.prefix) {
+			out = append(out, QueueJob{Name: s.Name})
+		}
+	}
+	return out
+}
+
+// queueNames are the names of the jobs of both lists, sorted, each once.
+func queueNames(lists ...[]QueueJob) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, l := range lists {
+		for _, j := range l {
+			if !seen[j.Name] {
+				seen[j.Name] = true
+				out = append(out, j.Name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// opIgnored counts the deployment's EndTimeIgnored Event objects (events.k8s.io, as the lifecycle's recorder writes them, read as the other rows read
+// their events: stack.Events), and the largest count of one: an Event raised again is folded into one object whose series counts it.
+func (r *liveRun) opIgnored() (objects int, largest int32) {
+	for _, ev := range stack.Events(r.t, r.c) {
+		if ev.Reason != v1alpha1.ReasonEndTimeIgnored || ev.Regarding.Kind != "ModelDeployment" || ev.Regarding.Name != r.w.md.Name ||
+			ev.Regarding.Namespace != r.w.md.Namespace {
+			continue
+		}
+		objects++
+		n := max(int32(1), ev.DeprecatedCount)
+		if ev.Series != nil {
+			n = max(n, ev.Series.Count)
+		}
+		largest = max(largest, n)
+	}
+	return objects, largest
+}

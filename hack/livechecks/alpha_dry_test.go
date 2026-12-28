@@ -171,6 +171,9 @@ var modelServeImageFaults = []string{"image-wrong-colour", "image-fixed-answer",
 var modelServePassing = []string{"text-sentence", "tool-content-name-only", "kv-equals-max-model-len", "logged-kv-unread", "throughput-unreported", "record-fingerprint-empty",
 	"warm-unread", "warm-cold-then-retry", "warm-failed-then-retry", "warm-no-image", "warm-file-missing", "warm-truncated", "rehash-cold", "rehash-unread"}
 var modelServeImagePassing = []string{"image-capitalised", "image-word-boundary"}
+var operatorCommandsFaults = []string{"check-fails", "check-not-run", "serving-safe", "unsafe-exit-only", "kubeconfig", "end-fails", "not-ended", "job-lingers",
+	"after-unknown", "after-unmatched", "foreign-missing", "foreign-unseen", "foreign-own", "shared-prefix", "edit-not-applied", "few-passes", "allocation-after-edit",
+	"instance-after-edit", "job-after-edit", "end-dropped", "ignored-none", "ignored-twice", "ignored-counted-twice", "unsafe-after-edit", "untagged"}
 
 // betaRouterFaults are the router row's failing faults (issue #521; internal/alpha, dry_betarouter_test.go's betaRouterCases). Its NOT RUNs,
 // a node whose glibc is under 2.30, are TestTheRouterRowsGlibcNotRunThroughTheScript's; the dry run at the minimum is no failure.
@@ -254,6 +257,9 @@ var dryRows = []dryRow{
 	{"alpha-sano-model-nanbeige", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", modelServeFaults, modelServePassing, nil},
 	{"alpha-sano-model-inkling", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", append(append([]string{}, modelServeFaults...), modelServeImageFaults...),
 		append(append([]string{}, modelServePassing...), modelServeImagePassing...), nil},
+	// The operator-commands row (#834; internal/alpha, opcmd.go): a fault per wrong command result and per forbidden verification; a login with no other
+	// stack's job still passes.
+	{"alpha-sano-operator-commands", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", operatorCommandsFaults, []string{"no-foreign"}, nil},
 	// The baseline row (issue #764): its failing faults; its INVALID faults end the run with exit 3 (baseline_test.go).
 	{"beta-sano-llmlab-baseline", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", baselineFaults, []string{"long-engine-readings", "engine-waiting-twice", "engine-waiting-blip", "engine-waiting-split", "ratio-wide", "p0-counts-null-events", "engine-waiting-cached", "llmlab-spill-1ms-before-the-cap", "dial-failure-other-target", "dial-failure-wrong-level", "dial-failure-in-error-field", "dial-failure-malformed"}, nil},
 	// The baseline's Athena twin (issue #764): row A's shape and slot on plgrid-now, host-dialed alone, with the baseline's flow at the cap of 3.
