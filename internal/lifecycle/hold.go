@@ -90,10 +90,17 @@ func cutHoldMessage(s string) string {
 	return agentapi.TruncateUTF8(s, holdMessageMax-len("…")) + "…"
 }
 
-// holdConditionsOf is the Instance's conditions that are not True, in their stored order, each message cut.
-func holdConditionsOf(in *v1alpha1.Instance) []holdCondition {
+// holdConditionsOf is the Instance's conditions that are not True as its end with reason and msg leaves them, in their
+// stored order, each message cut. The record is written before the end, so the end's own write is applied to a copy
+// first: a failed end sets Healthy False with the end's reason and message (endReleasing), replacing whatever an earlier
+// restart left there.
+func holdConditionsOf(in *v1alpha1.Instance, reason, msg string) []holdCondition {
+	conds := slices.Clone(in.Status.Conditions)
+	if !cleanEnd(reason) {
+		cond(&conds, v1alpha1.ConditionHealthy, metav1.ConditionFalse, reason, msg, in.Generation, metav1.Time{})
+	}
 	var out []holdCondition
-	for _, c := range in.Status.Conditions {
+	for _, c := range conds {
 		if c.Status == metav1.ConditionTrue {
 			continue
 		}
@@ -171,11 +178,12 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 	if first && p.md.Spec.Workload == nil {
 		return nil // a spec with no workload is refused (SpecUnsupported) and places nothing: there is nothing to hold
 	}
-	// The end message and the Instance's conditions as they are now: the failing check's condition is written before
-	// the end (failCheckWith), and the end's own Healthy condition, which carries msg, after this record.
+	// The end message and the Instance's conditions as its end leaves them: the failing check's condition is written
+	// before the end (failCheckWith), and the end's own Healthy condition, which carries msg, is applied here as the
+	// end will write it.
 	d := holdData{Trigger: reason, Instance: in.Name, InstanceUID: in.UID, EndTime: metav1.NewTime(p.now),
 		Class: class, DeploymentID: in.Spec.DeploymentID, FirstStart: first,
-		EndMessage: cutHoldMessage(msg), Conditions: holdConditionsOf(in)}
+		EndMessage: cutHoldMessage(msg), Conditions: holdConditionsOf(in, reason, msg)}
 	if first {
 		sh := holdShapesOf(resolveShapes(p.md))
 		d.Shapes = &sh

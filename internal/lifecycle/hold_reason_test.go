@@ -5,6 +5,7 @@ package lifecycle
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,17 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	afake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi/fake"
 )
+
+// endedConditions is the ended Instance's conditions that are not True, as the record keeps them.
+func endedConditions(in *v1alpha1.Instance) []holdCondition {
+	var out []holdCondition
+	for _, c := range in.Status.Conditions {
+		if c.Status != metav1.ConditionTrue {
+			out = append(out, holdCondition{Type: c.Type, Status: c.Status, Reason: c.Reason, Message: cutHoldMessage(c.Message)})
+		}
+	}
+	return out
+}
 
 // holdDataOf decodes each of md's hold records.
 func holdDataOf(t *testing.T, rg *rig) []holdData {
@@ -45,6 +57,7 @@ func TestHoldTheRecordKeepsAFailedQualificationsReason(t *testing.T) {
 	if qualified == nil || qualified.Status != metav1.ConditionFalse || qualified.Message == "" {
 		t.Fatalf("the failed Instance's Qualified condition is %+v; the row needs a failed one with a message", qualified)
 	}
+	want := endedConditions(in)
 	if err := rg.c.Delete(rg.ctx, in); err != nil {
 		t.Fatal(err)
 	}
@@ -67,6 +80,9 @@ func TestHoldTheRecordKeepsAFailedQualificationsReason(t *testing.T) {
 	}
 	if kept == nil || kept.Status != metav1.ConditionFalse || kept.Reason != v1alpha1.ReasonFailed || kept.Message != qualified.Message {
 		t.Errorf("the record's Qualified condition is %+v, want False/%s with the check's message %q", kept, v1alpha1.ReasonFailed, qualified.Message)
+	}
+	if !reflect.DeepEqual(d.Conditions, want) {
+		t.Errorf("the record's conditions\n%+v\nwant the ended Instance's that are not True\n%+v", d.Conditions, want)
 	}
 }
 
@@ -103,13 +119,19 @@ func TestHoldTheRecordKeepsARestartLoopsReason(t *testing.T) {
 	if d.EndMessage == "" || healthy == nil || d.EndMessage != healthy.Message {
 		t.Errorf("the record's end message %q, want the end's, which its Healthy condition carries (%+v)", d.EndMessage, healthy)
 	}
-	if len(d.Conditions) == 0 {
-		t.Error("the record keeps no condition")
+	// The ladder's restarts each set Healthy False with their own signal; the record keeps the end's, the one the
+	// ended Instance shows, and exactly its other conditions that are not True.
+	if want := endedConditions(rg.instance(in.Name)); !reflect.DeepEqual(d.Conditions, want) {
+		t.Errorf("the record's conditions\n%+v\nwant the ended Instance's that are not True\n%+v", d.Conditions, want)
 	}
-	for _, c := range d.Conditions {
-		if c.Status == metav1.ConditionTrue {
-			t.Errorf("the record keeps a True condition: %+v", c)
+	var kept *holdCondition
+	for i := range d.Conditions {
+		if d.Conditions[i].Type == v1alpha1.ConditionHealthy {
+			kept = &d.Conditions[i]
 		}
+	}
+	if kept == nil || kept.Reason != v1alpha1.ReasonRestartLoop || kept.Message != d.EndMessage {
+		t.Errorf("the record's Healthy condition is %+v, want the end's: RestartLoop with the end message", kept)
 	}
 }
 
@@ -133,8 +155,23 @@ func TestHoldMessagesAreCutAt4KiB(t *testing.T) {
 		{Type: v1alpha1.ConditionQualified, Status: metav1.ConditionFalse, Reason: v1alpha1.ReasonFailed, Message: long},
 		{Type: v1alpha1.ConditionTunnelConnected, Status: metav1.ConditionUnknown, Reason: "ProxyListUnreadable", Message: "unknown"},
 	}}}
-	cs := holdConditionsOf(in)
+	cs := holdConditionsOf(in, v1alpha1.ReasonDrained, "")
 	if len(cs) != 2 || cs[0].Type != v1alpha1.ConditionQualified || cs[1].Type != v1alpha1.ConditionTunnelConnected || len(cs[0].Message) > holdMessageMax {
-		t.Errorf("conditions kept: %+v; want Qualified (cut) then TunnelConnected, no Verified", cs)
+		t.Errorf("conditions kept on a clean end: %+v; want Qualified (cut) then TunnelConnected, no Verified, no Healthy added", cs)
+	}
+	// A failed end applies its own Healthy, replacing an earlier restart's.
+	in.Status.Conditions = append(in.Status.Conditions, metav1.Condition{Type: v1alpha1.ConditionHealthy, Status: metav1.ConditionFalse, Reason: "PartExited", Message: "an earlier restart"})
+	cs = holdConditionsOf(in, v1alpha1.ReasonRestartLoop, "the ladder is spent")
+	var healthy *holdCondition
+	for i := range cs {
+		if cs[i].Type == v1alpha1.ConditionHealthy {
+			healthy = &cs[i]
+		}
+	}
+	if healthy == nil || healthy.Reason != v1alpha1.ReasonRestartLoop || healthy.Message != "the ladder is spent" {
+		t.Errorf("Healthy kept on a failed end: %+v; want the end's, not the earlier restart's", healthy)
+	}
+	if in.Status.Conditions[len(in.Status.Conditions)-1].Reason != "PartExited" {
+		t.Error("holdConditionsOf changed the Instance's own conditions")
 	}
 }
