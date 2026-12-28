@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -373,7 +374,11 @@ func curConns(web, pw, uid string) int64 {
 	return -1
 }
 
-// frpsAPI GETs path from the frps web server at web, returning the body, or the error as text.
+// frpsAPIMax bounds a reply frpsAPI reads.
+const frpsAPIMax = 64 << 10
+
+// frpsAPI GETs path from the frps web server at web, returning the body of a 200 reply, or "unreadable: " and why:
+// no reply, another status, or a body over frpsAPIMax (never a truncated body).
 func frpsAPI(web, pw, path string) string {
 	req, _ := http.NewRequest(http.MethodGet, "http://"+web+path, nil)
 	req.SetBasicAuth(agentapi.FrpsWebUser, pw)
@@ -382,9 +387,15 @@ func frpsAPI(web, pw, path string) string {
 		return "unreadable: " + err.Error()
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("unreadable: %s answered %s", path, resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, frpsAPIMax+1))
 	if err != nil {
 		return "unreadable: " + err.Error()
+	}
+	if len(b) > frpsAPIMax {
+		return fmt.Sprintf("unreadable: %s's reply is over %d bytes", path, frpsAPIMax)
 	}
 	return string(b)
 }
@@ -393,17 +404,21 @@ func frpsAPI(web, pw, path string) string {
 // clients that went offline too, with online false).
 func frpsOnline(web, pw string) ([]string, error) {
 	raw := frpsAPI(web, pw, "/api/clients")
+	if strings.HasPrefix(raw, "unreadable: ") {
+		return nil, errors.New(raw)
+	}
 	var list []struct {
 		RunID  string `json:"runID"`
 		Online *bool  `json:"online"`
 	}
+	// The reply itself is never quoted: its entries carry each client's hostname.
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {
-		return nil, fmt.Errorf("/api/clients is not a client list (%.200q): %w", raw, err)
+		return nil, fmt.Errorf("/api/clients is not a client list (%d bytes): %w", len(raw), err)
 	}
 	var out []string
-	for _, c := range list {
+	for i, c := range list {
 		if c.Online == nil || c.RunID == "" {
-			return nil, fmt.Errorf("/api/clients lists a client without a run ID or an online state: %.200q", raw)
+			return nil, fmt.Errorf("/api/clients' entry %d of %d has no run ID or no online state", i+1, len(list))
 		}
 		if *c.Online {
 			out = append(out, c.RunID)
@@ -431,12 +446,16 @@ func frpcRunID(t *testing.T, log string) string {
 }
 
 // frpsClientList is the frps at web's /api/clients, each client's hostname redacted (a test log is public; the rest of
-// each entry, its IDs, address and times, is the test's own), or the reply as text when it is not a list.
+// each entry, its IDs, address and times, is the test's own). A reply that is not a list is never printed, only its
+// size, since its entries may carry hostnames.
 func frpsClientList(web, pw string) string {
 	raw := frpsAPI(web, pw, "/api/clients")
+	if strings.HasPrefix(raw, "unreadable: ") {
+		return raw
+	}
 	var list []map[string]any
 	if json.Unmarshal([]byte(raw), &list) != nil {
-		return raw
+		return fmt.Sprintf("(not a client list, %d bytes, not printed)", len(raw))
 	}
 	for _, c := range list {
 		if _, ok := c["hostname"]; ok {
@@ -445,9 +464,28 @@ func frpsClientList(web, pw string) string {
 	}
 	b, err := json.Marshal(list)
 	if err != nil {
-		return raw
+		return fmt.Sprintf("(a client list that would not re-encode, %d bytes, not printed)", len(raw))
 	}
 	return string(b)
+}
+
+// frpsLoginHostRE is frps v0.71.1's login line's hostname field, "client login info: ip [..] version [..] hostname [..]".
+var frpsLoginHostRE = regexp.MustCompile(`hostname \[[^\]]*\]`)
+
+// scrubLog makes a frp log's tail fit a public test log: the hostname frps logs at each client's login is redacted, as
+// is this machine's own name wherever else it appears, and each of dirs (the test's own directories) is replaced by
+// <dir>, so no path but the test's own relative names is printed.
+func scrubLog(b []byte, dirs ...string) []byte {
+	s := frpsLoginHostRE.ReplaceAllString(string(b), "hostname [(redacted)]")
+	if h, err := os.Hostname(); err == nil && h != "" {
+		s = strings.ReplaceAll(s, h, "(redacted)")
+	}
+	for _, d := range dirs {
+		if d != "" {
+			s = strings.ReplaceAll(s, d, "<dir>")
+		}
+	}
+	return []byte(s)
 }
 
 // requireOnlyStopped fails the test when the frps at web lists online any client but the frpc the test stopped, known
@@ -510,8 +548,42 @@ func TestRequireOnlyStoppedReadsTheClientList(t *testing.T) {
 	if _, err := frpsOnline(serve(`[]`), "wrong"); err == nil {
 		t.Error("a refused login: no error")
 	}
-	if got := frpsClientList(serve(`[{"runID":"aa","hostname":"some-host","online":true}]`), "pw"); strings.Contains(got, "some-host") || !strings.Contains(got, `"runID":"aa"`) {
-		t.Errorf("the client list %s: want the hostname redacted and the rest kept", got)
+	// A reply that is not a 200 is never read, whatever its body.
+	status := func(code int, body string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return strings.TrimPrefix(srv.URL, "http://")
+	}
+	for _, code := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
+		if got, err := frpsOnline(status(code, `[{"runID":"aa","online":true}]`), "pw"); err == nil {
+			t.Errorf("a %d with a client list: %v, no error", code, got)
+		}
+	}
+	// Nor is one over frpsAPIMax, and no failure quotes a reply: its entries carry hostnames.
+	big := `[{"runID":"aa","online":true,"hostname":"leak-host","pad":"` + strings.Repeat("x", frpsAPIMax) + `"}]`
+	if _, err := frpsOnline(serve(big), "pw"); err == nil || strings.Contains(err.Error(), "leak-host") || !strings.Contains(err.Error(), "is over") {
+		t.Errorf("a reply over the bound: %v; want it refused as over the bound, not read cut short, and nothing quoted", err)
+	}
+	for _, body := range []string{`[{"runID":"aa","hostname":"leak-host"}]`, `[{"hostname":"leak-host","online":true}`} {
+		if _, err := frpsOnline(serve(body), "pw"); err == nil || strings.Contains(err.Error(), "leak-host") {
+			t.Errorf("%s: %v; want an error that quotes nothing", body, err)
+		}
+		if got := frpsClientList(serve(body), "pw"); strings.Contains(got, "leak-host") {
+			t.Errorf("the client list of %s printed a hostname: %s", body, got)
+		}
+	}
+	if got := frpsClientList(serve(`[{"runID":"aa","hostname":"host-one","online":true},{"runID":"bb","hostname":"host-two","online":false}]`), "pw"); strings.Contains(got, "host-one") || strings.Contains(got, "host-two") || !strings.Contains(got, `"runID":"aa"`) || !strings.Contains(got, `"runID":"bb"`) {
+		t.Errorf("the client list %s: want both hostnames redacted and the rest kept", got)
+	}
+	// A frp log's tail: frps's login line's hostname and the test's own directories are redacted.
+	line := "2026-12-28 04:55:07.700 [I] [server/service.go:600] client login info: ip [127.0.0.1:40000] version [0.71.1] hostname [runner-x] os [linux] arch [amd64]\n" +
+		"2026-12-28 04:55:07.701 [I] [frps] config /tmp/hbf123/frps.toml\n"
+	if got := string(scrubLog([]byte(line), "/tmp/hbf123")); strings.Contains(got, "runner-x") || strings.Contains(got, "/tmp/hbf123") ||
+		!strings.Contains(got, "hostname [(redacted)]") || !strings.Contains(got, "<dir>/frps.toml") {
+		t.Errorf("scrubbed log:\n%s", got)
 	}
 	log := filepath.Join(t.TempDir(), "frpc.log")
 	writeMode600(t, log, "2026-12-28 04:55:07.762 [I] [client/service.go:355] [aa] login to server success, get run id [aa]\n"+
@@ -523,7 +595,8 @@ func TestRequireOnlyStoppedReadsTheClientList(t *testing.T) {
 
 // dumpRig logs what a cut that was not answered 502 upstream_closed needs to be explained: how many requests each of
 // the test's engines saw, both frps's server info, clients and tcpmux proxies, and the tail of every frp log in the
-// rig's own state directory (at most 16 KiB of each, the newest bytes). It reads nothing outside the test's directories.
+// rig's own state directory (at most 16 KiB of each, the newest bytes, scrubbed by scrubLog). It reads nothing outside
+// the test's directories.
 func dumpRig(t *testing.T, r *realBulkFront) {
 	t.Helper()
 	t.Logf("engine requests: token %d, bulk %d", len(r.engToken.Requests()), len(r.engBulk.Requests()))
@@ -548,7 +621,7 @@ func dumpRig(t *testing.T, r *realBulkFront) {
 			b = b[len(b)-tail:]
 		}
 		rel, _ := filepath.Rel(r.rig.host.StateDir, path)
-		t.Logf("frp log %s (last %d bytes):\n%s", rel, len(b), b)
+		t.Logf("frp log %s (last %d bytes, hostnames and the test's directories redacted):\n%s", rel, len(b), scrubLog(b, r.rig.host.StateDir, r.dir))
 		return nil
 	})
 }
