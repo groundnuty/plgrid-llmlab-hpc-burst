@@ -10,6 +10,11 @@ package launcher
 //
 // It holds no k3s release: each start resolves that by the store's version rule (startVersion),
 // so a resume after an upgrade or a restore starts the release the store was last written by.
+//
+// Since schema 2 it also holds the digests of the build the start ran (builddigests.go; HBEP-11, amended
+// 2026-12-29, a build-only upgrade): the next upgrade compares them to tell a new build of the framework from the
+// same one, and up warns when it starts another build. A schema-1 file is still read, as one with no digests, which
+// counts as a changed build.
 
 import (
 	"bytes"
@@ -24,8 +29,12 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/eventlog"
 )
 
-// lastUpSchema is the version of last-up.json's layout.
-const lastUpSchema = 1
+// lastUpSchema is the version of last-up.json's layout this launcher writes: 2 adds the build's digests
+// (Builds). It still reads lastUpSchemaNoBuilds, as a file without digests.
+const (
+	lastUpSchema         = 2
+	lastUpSchemaNoBuilds = 1
+)
 
 // LastUpFileName is the file, in the state directory, that keeps the last successful start's
 // options.
@@ -60,6 +69,11 @@ type LastUp struct {
 	BulkPath       bool            `json:"bulk_path,omitempty"`
 	InstanceRouter string          `json:"instance_router,omitempty"`
 	EventLog       *EventLogConfig `json:"event_log,omitempty"`
+
+	// Builds are the digests of the build the start ran (schema 2). Nil in a schema-1 file, and in one whose start
+	// could not read them: either counts as a changed build. They are a record of what ran, not an option, and up
+	// --resume does not use them.
+	Builds *BuildDigests `json:"builds,omitempty"`
 }
 
 func (l layout) lastUpFile() string { return filepath.Join(l.dir, LastUpFileName) }
@@ -99,10 +113,18 @@ func lastUpFrom(st *State, binDir string, external bool, by string, now time.Tim
 }
 
 // check refuses a file that up could not run from: another schema, no binary directory or port
-// base, or a path that is not absolute.
+// base, or a path that is not absolute; and digests in a schema-1 file, or digests that are not sha256.
 func (lu LastUp) check() error {
-	if lu.Schema != lastUpSchema {
-		return fmt.Errorf("schema %d, this launcher reads schema %d", lu.Schema, lastUpSchema)
+	if lu.Schema != lastUpSchema && lu.Schema != lastUpSchemaNoBuilds {
+		return fmt.Errorf("schema %d, this launcher reads schemas %d and %d", lu.Schema, lastUpSchemaNoBuilds, lastUpSchema)
+	}
+	if lu.Builds != nil {
+		if lu.Schema == lastUpSchemaNoBuilds {
+			return fmt.Errorf("schema %d holds no builds", lastUpSchemaNoBuilds)
+		}
+		if err := lu.Builds.check(); err != nil {
+			return err
+		}
 	}
 	if lu.PortBase <= 0 {
 		return fmt.Errorf("port base %d", lu.PortBase)
@@ -185,19 +207,27 @@ func (lu LastUp) Options(stateDir string) UpOptions {
 	return o
 }
 
-// keepLastUp writes the file after a start that succeeded, and turns a failure into a warning: the
-// stack is up, and only a later resume needs the file.
+// keepLastUp writes the file after a start that succeeded, with the digests of the build it ran, and
+// turns a failure into a warning: the stack is up, and only a later resume or upgrade needs the file.
+// Digests that can't be read leave the file without them, with a warning: the next upgrade then counts
+// the build as changed.
 func (l layout) keepLastUp(st *State, binDir string, external bool, by string, log io.Writer) string {
 	lu, err := lastUpFrom(st, binDir, external, by, time.Now())
-	if err == nil {
-		err = l.saveLastUp(lu)
-	}
 	if err != nil {
 		w := fmt.Sprintf("warning: the options of this start were not kept for up --resume: %v", err)
 		logf(log, "%s", w)
 		return w
 	}
-	return ""
+	var w string
+	if lu.Builds, err = currentBuildOf(l, st); err != nil {
+		w = fmt.Sprintf("warning: the digests of this start's build were not kept in %s (%v): the next upgrade counts the build as changed, and the next up warns", LastUpFileName, err)
+		logf(log, "%s", w)
+	}
+	if err := l.saveLastUp(lu); err != nil {
+		w = fmt.Sprintf("warning: the options of this start were not kept for up --resume: %v", err)
+		logf(log, "%s", w)
+	}
+	return w
 }
 
 // exactControllerBin is the controller binary a start runs: the resolved one, except on a resume

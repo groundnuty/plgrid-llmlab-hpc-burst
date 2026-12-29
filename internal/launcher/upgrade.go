@@ -3,18 +3,28 @@ package launcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // UpgradeOptions are the inputs of Upgrade.
 type UpgradeOptions struct {
-	StateDir     string
-	BinDir       string
-	To           string // target version
+	StateDir string
+	BinDir   string
+	// To is the target k3s release; empty is the running release, which only an upgrade whose build changed keeps
+	// (HBEP-11, amended 2026-12-29, a build-only upgrade).
+	To string
+	// ManifestsDir is upgrade --manifests: applied once the new host is ready and before the controllers start, as
+	// up applies it, with the steps of up that follow it (the CRD deletion guard, the agents' access, the global
+	// approval policy, the controllers' CRDs, and the agent builds' check last). An upgrade whose build changed
+	// needs it: without it the upgrade is refused before anything stops.
+	ManifestsDir string
 	Grace        time.Duration
 	ReadyTimeout time.Duration
 	Log          io.Writer
@@ -32,6 +42,8 @@ type UpgradeOptions struct {
 	// disk, set by tests only, replaces the reads of the free space and the sizes behind the event
 	// log's floor (nil reads the file system).
 	disk diskReader
+	// ops, set by tests only, replaces the steps that reach k3s (nil is realUpgradeOps).
+	ops upgradeOps
 }
 
 // noFrpsUpgradeWarning is printed when upgrade keeps a host whose record runs the controllers
@@ -56,12 +68,23 @@ type UpgradeReport struct {
 	// ControllerIdentities are the identities issued for the controllers and the front before the supervisor
 	// started again (controller_identities.go); never the tokens. Empty when no controllers run.
 	ControllerIdentities []ControllerIdentity `json:"controller_identities,omitempty"`
+	// BuildChanged names what of the build differs from the one the last successful start kept (buildChange):
+	// empty when the build is the same.
+	BuildChanged []string `json:"build_changed,omitempty"`
+	// Applied is how many objects --manifests applied; AgentBuilds is the check of the agent builds made last,
+	// when --manifests was given and the controllers run. When it finds a problem, Upgrade returns this report
+	// together with an *AgentBuildsError, and the host keeps running.
+	Applied     int          `json:"manifests_applied,omitempty"`
+	AgentBuilds *AgentBuilds `json:"agent_builds,omitempty"`
 }
 
-// Upgrade moves a running host one step up (the next minor, or a newer patch of the same minor):
-// it snapshots every object, stops the host, backs the store up, starts the new binary on the same
-// data directory, and compares the objects. It reports the comparison; a host that lost or changed
-// an object fails the upgrade, though it is left running so the damage can be inspected.
+// Upgrade moves a running host one step up (the next minor, or a newer patch of the same minor), or
+// onto a new build of the framework on the same release: it snapshots every object, stops the host,
+// backs the store and the agent builds up, starts the new binary on the same data directory, and
+// compares the objects. It reports the comparison; a host that lost or changed an object fails the
+// upgrade, though it is left running so the damage can be inspected. With --manifests it then runs
+// up's steps that depend on the build, in up's order, before the controllers start again. Every
+// refusal comes before anything stops.
 func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	l, err := newLayout(o.StateDir)
 	if err != nil {
@@ -72,6 +95,10 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	}
 	if o.ReadyTimeout <= 0 {
 		o.ReadyTimeout = DefaultReadyTimeout
+	}
+	ops := o.ops
+	if ops == nil {
+		ops = realUpgradeOps{}
 	}
 	unlock, err := l.lockState()
 	if err != nil {
@@ -110,34 +137,96 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	bin, err := ResolveBinary(o.BinDir, o.To)
+	// The target is the pinned release --to names, or the running one; judged before the binary is opened.
+	target := o.To
+	if target == "" {
+		target = sv.Version
+	}
+	to, err := pinnedVersion(target)
+	if err != nil {
+		return nil, err
+	}
+	// The build, by content: hpcburst itself, the controller and the front at the paths the record names (an upgrade
+	// never resolves them again), and the agent builds, against what the last successful start kept.
+	now, err := currentBuildOf(l, st)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: the digests of the build could not be read: %w", err)
+	}
+	prev, prevErr := l.readLastUp()
+	changed := buildChange(prev, prevErr, now)
+	if err := checkUpgradePath(from, to, len(changed) > 0); err != nil {
+		return nil, err
+	}
+	if len(changed) > 0 && o.ManifestsDir == "" {
+		return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: the build changed since the last successful start (%s), and an upgrade that changes the build takes --manifests DIR, the new build's CRDs (config/crd), which it applies once k3s is back and before the controllers start, as up does; re-applying unchanged CRDs is harmless", strings.Join(changed, ", "))
+	}
+	// A manifests directory that does not decode refuses the upgrade here, not once the new host runs without its
+	// controllers.
+	if o.ManifestsDir != "" {
+		if _, err := readManifests(o.ManifestsDir); err != nil {
+			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: --manifests: %w", err)
+		}
+	}
+	// The backup copies the agent builds that ran, the copy the last successful start kept (ranbuilds.go), so that a
+	// restore puts back the agents the running controllers started with, though new ones are in place by now. With no
+	// usable copy (a host started before it was kept, a damaged copy, or one that lacks a build the stack needs), it
+	// copies the live builds instead, which are the new ones when they changed: said, not left to be found after a
+	// rollback.
+	ran, ranErr := l.readRanBuilds()
+	// A copy that lacks a build the stack needs at the upgrade is no usable copy (team-lead's ruling of 29 Dec
+	// 2026): its backup could restore to builds missing. It is removed before the host stops, below, so that the
+	// backup copies the live builds instead.
+	dropRan := false
+	if ran != nil {
+		needed, neededErr := ops.neededBuilds(ctx, l, st)
+		if why := ranCopyUnusable(ran, needed, neededErr); why != "" {
+			ran, ranErr, dropRan = nil, errors.New(why), true
+		}
+	}
+	backupSrc, refresh := l.ranBuildsDir(), true
+	var agentWarning string
+	if ran == nil {
+		backupSrc = l.agentBuildsDir()
+		if !(prevErr == nil && prev.Builds != nil && maps.Equal(prev.Builds.AgentBuilds, now.AgentBuilds)) {
+			why := "no copy of the agent builds that ran is kept (the host was started before it was)"
+			if ranErr != nil {
+				why = fmt.Sprintf("the copy of the agent builds that ran can't be used (%v)", ranErr)
+			}
+			agentWarning = "warning: " + why + ", and the agent builds changed since the last successful start, or can't be compared, so this upgrade's backup copies them as they are now: a restore of it puts these builds back, not the ones the running controllers started with; to roll the agent builds back too, put the earlier ones back after the restore (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds)"
+		}
+	} else {
+		refresh = !maps.Equal(ran.AgentBuilds, now.AgentBuilds)
+	}
+	bin, err := ops.resolveBinary(o.BinDir, to.String())
 	if err != nil {
 		return nil, err
 	}
 	defer bin.Close()
-	if err := checkUpgradePath(from, bin.Version); err != nil {
-		return nil, err
-	}
 	if err := checkGrace(st, o.Grace); err != nil {
 		return nil, err
 	}
-	// With the durable log, the upgrade replaces its copy of the store: refused before anything
-	// stops when the space that would leave is under the floor (HBEP-8, Retention, In the durable log).
+	// The space, refused before anything stops: the agent builds' two copies (the backup's, and the refreshed copy of
+	// the builds that ran when they changed) must fit; with the durable log, the upgrade also replaces its copy of the
+	// store, and the floor counts all of it (HBEP-8, Retention, In the durable log).
+	disk := o.disk
+	if disk == nil {
+		disk = osDisk{}
+	}
+	copies, err := buildCopiesFor(l, backupSrc, refresh)
+	if err != nil {
+		return nil, err
+	}
 	if st.EventLog != nil {
-		disk := o.disk
-		if disk == nil {
-			disk = osDisk{}
-		}
-		if err := checkUpgradeFloor(disk, l, *st.EventLog); err != nil {
+		if err := checkUpgradeFloor(disk, l, *st.EventLog, copies); err != nil {
 			return nil, err
 		}
+	} else if err := checkBuildCopiesFit(disk, l, copies); err != nil {
+		return nil, err
 	}
 	// Only a healthy host is upgraded: the snapshot below needs the API, and a host that is
 	// already sick would make the comparison meaningless.
-	if sr, err := Status(ctx, StatusOptions{StateDir: l.dir, FrontClientAddr: o.FrontClientAddr}); err != nil {
+	if err := ops.health(ctx, StatusOptions{StateDir: l.dir, FrontClientAddr: o.FrontClientAddr}); err != nil {
 		return nil, err
-	} else if sr.Health != Healthy {
-		return nil, fmt.Errorf("the host is %s (%v); fix it or stop it before upgrading", sr.Health, sr.Reasons)
 	}
 	// The controllers' certificate pair is kept, and checked before the old host is stopped: a pair
 	// that has since been broken is found while nothing has changed.
@@ -151,17 +240,25 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 			return nil, err
 		}
 	}
-	cfg, err := restConfig(l.kubeconfig(), st.Ports, 60*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	before, err := TakeSnapshot(ctx, cfg)
+	before, err := ops.snapshot(ctx, l, st.Ports)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot of the objects before the upgrade: %w", err)
 	}
-	logf(o.Log, "upgrading %s to %s: %d objects recorded", st.Version, bin.Version, len(before))
+	if len(changed) > 0 {
+		logf(o.Log, "upgrading %s to %s, with a changed build (%s): %d objects recorded", st.Version, bin.Version, strings.Join(changed, ", "), len(before))
+		if agentWarning != "" {
+			logf(o.Log, "%s", agentWarning)
+		}
+	} else {
+		logf(o.Log, "upgrading %s to %s: %d objects recorded", st.Version, bin.Version, len(before))
+	}
 
-	nst, backup, stopDur, readyAt, err := replaceHost(ctx, l, st, bin, realHost{}, o.Grace, o.ReadyTimeout, o.Log)
+	if dropRan {
+		if _, err := l.dropRanBuilds(); err != nil {
+			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: the copy of the agent builds that ran can't be used (%v), and could not be removed: %w", ranErr, err)
+		}
+	}
+	nst, backup, stopDur, readyAt, err := replaceHost(ctx, l, st, bin, ops, o.Grace, o.ReadyTimeout, o.Log)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +266,10 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	// controllers and the front (issue #64), from its first write on (replaceHost), so a status
 	// taken from here on says they are missing until they are started again, and the new
 	// supervisor runs the same set.
-	rep := &UpgradeReport{From: st.Version, To: nst.Version, Backup: backup, StopMS: stopDur.Milliseconds(), ReadyMS: readyAt.Milliseconds()}
+	rep := &UpgradeReport{From: st.Version, To: nst.Version, Backup: backup, StopMS: stopDur.Milliseconds(), ReadyMS: readyAt.Milliseconds(), BuildChanged: changed}
+	if agentWarning != "" {
+		rep.Warnings = append(rep.Warnings, agentWarning)
+	}
 	if nst.frpsMissing() {
 		rep.Warnings = append(rep.Warnings, noFrpsUpgradeWarning) // replaceHost has logged it
 	}
@@ -177,11 +277,7 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if rss, err := rssMiB([]int{nst.Procs[0].PID}); err == nil {
 		rep.RSSMiB = rss
 	}
-	cfg2, err := restConfig(l.kubeconfig(), nst.Ports, 60*time.Second)
-	if err != nil {
-		return rep, err
-	}
-	after, err := TakeSnapshot(ctx, cfg2)
+	after, err := ops.snapshot(ctx, l, nst.Ports)
 	if err != nil {
 		return rep, fmt.Errorf("snapshot of the objects after the upgrade: %w", err)
 	}
@@ -189,6 +285,15 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if !rep.Verification.OK() {
 		return rep, fmt.Errorf("the upgrade lost or changed objects: kept %d of %d, missing %v, changed %v (the new host is running; the backup is %s)",
 			rep.Verification.Kept, rep.Verification.Before, rep.Verification.Missing, rep.Verification.Changed, backup)
+	}
+	// The new build's steps, after the comparison (they write to the store, and the comparison is of what the
+	// upgrade itself kept) and before the controllers, in up's order: the manifests, the CRD deletion guard, the
+	// agents' access, the global approval policy, then the controllers' CRDs (HBEP-11, amended 2026-12-29). A
+	// failure leaves the new host running without its controllers, as a failed start of the controllers does.
+	if o.ManifestsDir != "" {
+		if err := upgradeBuildSteps(ctx, l, nst, o, ops, rep); err != nil {
+			return rep, fmt.Errorf("the new host is running and kept every object, but the controllers were not started: %w (fix it and run hpcburst down, then up with --manifests %s; or go back: hpcburst down, then hpcburst restore --backup %s)", err, o.ManifestsDir, backup)
+		}
 	}
 	// The controllers start again only after the comparison: they write to the store, and the
 	// comparison is of what the upgrade itself kept.
@@ -217,12 +322,63 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 			}
 		}
 	}
-	// The upgrade succeeded: its options are kept for up --resume, as an up's are (HBEP-11, the
-	// launcher).
+	// The upgrade succeeded: its options are kept for up --resume, as an up's are, with the new build's
+	// digests (HBEP-11, the launcher).
 	if w := l.keepUpgradeLastUp(nst, o.BinDir, o.Log); w != "" {
 		rep.Warnings = append(rep.Warnings, w)
 	}
-	return rep, nil
+	// Last, as up checks them, with the host and its controllers up: a problem with the agent builds is not a
+	// failed upgrade, and the host keeps running. With no --manifests no check runs, and the build is the one the
+	// last start ran.
+	var buildsErr error
+	if o.ManifestsDir != "" && nst.Controllers != nil {
+		rep.AgentBuilds, buildsErr = ops.checkBuilds(ctx, l, nst.Ports)
+	}
+	// The copy of the agent builds that ran follows the check: refreshed when it passed, removed when it failed
+	// (ranbuilds.go).
+	if nst.Controllers != nil {
+		if w := l.ranBuildsAfterCheck(buildsErr, o.Log); w != "" {
+			rep.Warnings = append(rep.Warnings, w)
+		}
+	}
+	return rep, buildsErr
+}
+
+// upgradeBuildSteps are the steps of up that depend on the build, run by an upgrade with --manifests once the new
+// host is ready and has kept every object, in up's order (up.go): the manifests, the CRD deletion guard and its
+// enforcement, the admission policies and the agents' roles, the global approval policy, and, when controllers run,
+// the CRDs they watch.
+func upgradeBuildSteps(ctx context.Context, l layout, nst *State, o UpgradeOptions, ops upgradeOps, rep *UpgradeReport) error {
+	n, err := ops.applyManifests(ctx, l, nst.Ports, o.ManifestsDir, o.Log)
+	if err != nil {
+		return fmt.Errorf("the manifests of %s: %w", o.ManifestsDir, err)
+	}
+	rep.Applied = n
+	if err := ops.installGuard(ctx, l, nst.Ports, o.Log); err != nil {
+		return fmt.Errorf("the CRD deletion guard: %w", err)
+	}
+	writes, err := ops.installAgentAccess(ctx, l, nst.Ports, o.Log)
+	if err != nil {
+		return fmt.Errorf("the admission policies and agent roles: %w", err)
+	}
+	if !writes {
+		rep.Warnings = append(rep.Warnings, agentWritesOffWarning)
+		logf(o.Log, "%s", agentWritesOffWarning)
+	}
+	outcome, err := ops.ensureApprovalPolicy(ctx, l, nst.Ports, o.Log)
+	if err != nil {
+		return fmt.Errorf("the global approval policy: %w", err)
+	}
+	if outcome == GlobalPolicyNoCRD {
+		rep.Warnings = append(rep.Warnings, noApprovalPolicyCRDWarning)
+		logf(o.Log, "%s", noApprovalPolicyCRDWarning)
+	}
+	if nst.Controllers != nil {
+		if err := ops.checkControllerCRDs(ctx, l, nst.Ports, nst.Controllers.Binary); err != nil {
+			return fmt.Errorf("the controllers' CRDs: %w", err)
+		}
+	}
+	return nil
 }
 
 // keepUpgradeLastUp keeps a successful upgrade's options. The record holds all of them but
@@ -265,6 +421,109 @@ func (realHost) stop(ctx context.Context, st *State, grace time.Duration, log io
 func (realHost) start(ctx context.Context, spec launchSpec, front Front, timeout time.Duration, log io.Writer) (*State, time.Duration, error) {
 	st, _, readyAt, err := startAndWait(ctx, spec, front, timeout, log)
 	return st, readyAt, err
+}
+
+// upgradeOps are the steps of an upgrade that reach k3s or its binary: stopping and starting the host, the health
+// check and the snapshots, and up's steps that depend on the build. Tests replace them to check which steps run, in
+// which order, with no k3s; the controllers' start has its own seam (supervisorStartSteps).
+type upgradeOps interface {
+	hostOps
+	resolveBinary(binDir, version string) (Binary, error)
+	health(ctx context.Context, so StatusOptions) error
+	snapshot(ctx context.Context, l layout, ports Ports) (Snapshot, error)
+	applyManifests(ctx context.Context, l layout, ports Ports, dir string, log io.Writer) (int, error)
+	installGuard(ctx context.Context, l layout, ports Ports, log io.Writer) error
+	installAgentAccess(ctx context.Context, l layout, ports Ports, log io.Writer) (writes bool, err error)
+	ensureApprovalPolicy(ctx context.Context, l layout, ports Ports, log io.Writer) (string, error)
+	checkControllerCRDs(ctx context.Context, l layout, ports Ports, ctrlBin string) error
+	checkBuilds(ctx context.Context, l layout, ports Ports) (*AgentBuilds, error)
+	// neededBuilds is the agent builds the stack needs: the set the builds check reads (neededBuildNames).
+	neededBuilds(ctx context.Context, l layout, st *State) ([]string, error)
+}
+
+// realUpgradeOps runs each step against the host's k3s, with the functions up runs.
+type realUpgradeOps struct{ realHost }
+
+func (realUpgradeOps) resolveBinary(binDir, version string) (Binary, error) {
+	return ResolveBinary(binDir, version)
+}
+
+func (realUpgradeOps) health(ctx context.Context, so StatusOptions) error {
+	sr, err := Status(ctx, so)
+	if err != nil {
+		return err
+	}
+	if sr.Health != Healthy {
+		return fmt.Errorf("the host is %s (%v); fix it or stop it before upgrading", sr.Health, sr.Reasons)
+	}
+	return nil
+}
+
+func (realUpgradeOps) snapshot(ctx context.Context, l layout, ports Ports) (Snapshot, error) {
+	cfg, err := restConfig(l.kubeconfig(), ports, 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return TakeSnapshot(ctx, cfg)
+}
+
+func (realUpgradeOps) applyManifests(ctx context.Context, l layout, ports Ports, dir string, log io.Writer) (int, error) {
+	cfg, err := restConfig(l.kubeconfig(), ports, 30*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	return ApplyManifests(ctx, cfg, dir, log)
+}
+
+func (realUpgradeOps) installGuard(ctx context.Context, l layout, ports Ports, log io.Writer) error {
+	cfg, err := restConfig(l.kubeconfig(), ports, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	if err := InstallGuard(ctx, cfg, log); err != nil {
+		return err
+	}
+	return WaitGuardEnforced(ctx, cfg, log)
+}
+
+func (realUpgradeOps) installAgentAccess(ctx context.Context, l layout, ports Ports, log io.Writer) (bool, error) {
+	cfg, err := restConfig(l.kubeconfig(), ports, 30*time.Second)
+	if err != nil {
+		return false, err
+	}
+	return InstallAgentAccess(ctx, cfg, log, AgentAccessOptions{})
+}
+
+func (realUpgradeOps) ensureApprovalPolicy(ctx context.Context, l layout, ports Ports, log io.Writer) (string, error) {
+	cfg, err := restConfig(l.kubeconfig(), ports, 30*time.Second)
+	if err != nil {
+		return "", err
+	}
+	return EnsureGlobalApprovalPolicy(ctx, cfg, log)
+}
+
+func (realUpgradeOps) checkControllerCRDs(ctx context.Context, l layout, ports Ports, ctrlBin string) error {
+	cfg, err := restConfig(l.kubeconfig(), ports, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	return CheckControllerCRDs(ctx, cfg, ctrlBin)
+}
+
+func (realUpgradeOps) checkBuilds(ctx context.Context, l layout, ports Ports) (*AgentBuilds, error) {
+	return checkBuilds(ctx, l, ports)
+}
+
+func (realUpgradeOps) neededBuilds(ctx context.Context, l layout, st *State) ([]string, error) {
+	cfg, err := restConfig(l.kubeconfig(), st.Ports, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	_, refs, err := listPartitionArchs(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return neededBuildNames(refs, st.InstanceRouter != ""), nil
 }
 
 // replaceHost is the part of an upgrade that touches the store, in this order: stop the old host,
@@ -326,20 +585,46 @@ type backupInfo struct {
 	Version string    `json:"version"` // the k3s release that wrote the store
 	TakenAt time.Time `json:"taken_at"`
 	Files   []string  `json:"files"`
+	// AgentBuilds is the copy of the host's agent-builds directory (HBEP-11, amended 2026-12-29, a build-only
+	// upgrade), apart from Files, which an earlier restore checks entry by entry and would refuse it in. Nil in a
+	// backup taken before upgrade backed the agent builds up: restore then leaves them as they are, with a warning.
+	AgentBuilds *backupAgentBuilds `json:"agent_builds,omitempty"`
 	// StackID is the state directory's stack id when the backup was taken, "" in a backup taken before the marker
 	// (stackid.go); restore writes or checks it.
 	StackID string `json:"stack_id,omitempty"`
 }
 
-const backupInfoFile = "backup.json"
+// backupAgentBuilds lists the agent builds a backup holds, by name, under backupAgentBuildsDir; an empty list is a
+// host that had none. From says where they were copied from: "ran", the copy of the agent builds that ran, or "live",
+// the agent-builds directory, when no such copy was kept.
+type backupAgentBuilds struct {
+	Files []string `json:"files"`
+	From  string   `json:"from,omitempty"`
+}
+
+const (
+	backupInfoFile       = "backup.json"
+	backupAgentBuildsDir = "agent-builds"
+)
 
 // backupStore copies the store as k3s left it to a new directory under backups/: every file of
 // data/server/db, and the server token, without which k3s cannot read a restored store (k3s's
-// backup and restore documentation). Each file is streamed and synced to disk, and backup.json
-// names the release that wrote the store. The directory gets its final name only once it is
-// complete. The store must not be in use.
+// backup and restore documentation), and the agent builds (backupAgentBuildsTo). Each file is
+// streamed and synced to disk, and backup.json names the release that wrote the store. The
+// directory gets its final name only once it is complete. The store must not be in use.
 func backupStore(l layout, version string) (string, error) {
-	dst := filepath.Join(l.backupsDir(), fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102T150405Z"), version))
+	// Named by the second and the release; a second backup of the same release in the same second (two upgrades
+	// back to back, a build-only upgrade after another) gets a counter, rather than fail after the host has stopped.
+	base := filepath.Join(l.backupsDir(), fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102T150405Z"), version))
+	dst := base
+	for n := 2; ; n++ {
+		_, errDst := os.Lstat(dst)
+		_, errTmp := os.Lstat(dst + ".partial")
+		if errors.Is(errDst, os.ErrNotExist) && errors.Is(errTmp, os.ErrNotExist) {
+			break
+		}
+		dst = fmt.Sprintf("%s.%d", base, n)
+	}
 	tmp := dst + ".partial"
 	if err := os.MkdirAll(filepath.Join(tmp, "db"), 0o700); err != nil {
 		return "", err
@@ -370,6 +655,17 @@ func backupStore(l layout, version string) (string, error) {
 		return "", fmt.Errorf("the server token: %w", err)
 	}
 	info.Files = append(info.Files, "token")
+	// The agent builds that ran with the store, the copy the last successful start kept; the live ones when there is
+	// no usable copy (ranbuilds.go).
+	src, from := l.ranBuildsDir(), "ran"
+	if rec, err := l.readRanBuilds(); err != nil || rec == nil {
+		src, from = l.agentBuildsDir(), "live"
+	}
+	builds, err := backupAgentBuildsTo(src, filepath.Join(tmp, backupAgentBuildsDir))
+	if err != nil {
+		return "", fmt.Errorf("the agent builds: %w", err)
+	}
+	info.AgentBuilds = &backupAgentBuilds{Files: builds, From: from}
 	b, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return "", err
@@ -377,7 +673,7 @@ func backupStore(l layout, version string) (string, error) {
 	if err := writeFileAtomic(filepath.Join(tmp, backupInfoFile), append(b, '\n'), 0o600); err != nil {
 		return "", err
 	}
-	for _, d := range []string{filepath.Join(tmp, "db"), tmp} {
+	for _, d := range []string{filepath.Join(tmp, "db"), filepath.Join(tmp, backupAgentBuildsDir), tmp} {
 		if err := syncDir(d); err != nil {
 			return "", err
 		}
@@ -388,15 +684,93 @@ func backupStore(l layout, version string) (string, error) {
 	return dst, syncDir(l.backupsDir())
 }
 
+// backupAgentBuildsTo copies the builds of the agent-builds directory dir into the new directory dst, mode kept, and
+// returns their names, sorted: each agent, frpc and Envoy build (buildKind) that is a regular file, a symbolic link
+// followed as the controllers follow it when they stage the build. These are the files whose digests the upgrade
+// read before it stopped anything. A missing dir is an empty copy.
+//
+// Copies, never hard links, though they would cost no space: a link holds the old build only while every writer of
+// the directory replaces a file by rename, and the release archive's install (docs/quickstart.md, cp agent-builds/*
+// "$STATE/agent-builds/") and the rehearsal's harness (internal/rehearsal/stack) write a build over an existing one in
+// place, which would rewrite the linked backup with it. hack/build-agents.sh, hack/fetch-frp.sh --agent-builds and
+// hack/fetch-envoy.sh --agent-builds rename (mv -fT).
+func backupAgentBuildsTo(dir, dst string) ([]string, error) {
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		return nil, err
+	}
+	return copyAgentBuilds(dir, dst)
+}
+
+// copyAgentBuilds is backupAgentBuildsTo into the directory dst, which exists: it copies agentBuildFiles(dir).
+func copyAgentBuilds(dir, dst string) ([]string, error) {
+	files, err := agentBuildFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, f := range files {
+		if err := copyBuildFile(f.path, filepath.Join(dst, f.name), f.mode); err != nil {
+			return nil, err
+		}
+		names = append(names, f.name)
+	}
+	return names, nil
+}
+
+// buildFile is one build a copy of the agent builds writes: its name, its path, and the mode and apparent size of
+// the file the path resolves to.
+type buildFile struct {
+	name, path string
+	mode       os.FileMode
+	size       int64
+}
+
+// agentBuildFiles are the files a copy of the agent-builds directory dir writes, sorted by name: each agent, frpc and
+// Envoy build (buildKind) whose path resolves to a regular file, dir itself and each entry followed when they are
+// symbolic links, as the controllers follow them when they stage a build. A missing dir has none. The copy and the
+// space check both read this list, so they count the same files, resolved the same way.
+func agentBuildFiles(dir string) ([]buildFile, error) {
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []buildFile
+	for _, e := range ents {
+		if buildKind(e.Name()) == "" {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		out = append(out, buildFile{name: e.Name(), path: p, mode: fi.Mode().Perm(), size: fi.Size()})
+	}
+	return out, nil
+}
+
 // copyFileSync streams src to a new file dst (mode 0600) and syncs it to disk.
-func copyFileSync(src, dst string) error {
+func copyFileSync(src, dst string) error { return copyFileSyncMode(src, dst, 0o600) }
+
+// copyFileSyncMode is copyFileSync with dst's mode set to mode, whatever the umask.
+func copyFileSyncMode(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		out.Close()
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
