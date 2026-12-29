@@ -279,6 +279,7 @@ func resolveProviders(ctx context.Context, in stagingInput, stacks []staging.Sta
 				continue
 			}
 			sp.login = loginOf(v.SSH)
+			knowLogin(v.SSH)
 			if in.Open == nil {
 				sp.readErr = fmt.Errorf("Provider %s: no way to reach the cluster", p.Name)
 				continue
@@ -447,7 +448,7 @@ func dirReport(v staging.Verdict) stagingDirReport {
 // runStaging reads, decides, prints and returns the exit code; a prune without --confirm keeps a plan.
 func runStaging(ctx context.Context, in stagingInput, asJSON bool, stdout, stderr io.Writer) int {
 	knownMu.Lock()
-	knownPaths = nil
+	knownPaths, knownLogins = nil, nil
 	knownMu.Unlock()
 	for _, s := range in.Stacks {
 		knowPath(s.StateDir)
@@ -686,11 +687,29 @@ func appendOnce(list []string, s string) []string {
 var absPath = regexp.MustCompile(`(^|[\s'"(=])/[^\s'"]+`)
 
 // knownPaths are the paths a run knows (the state directories, the Providers' credentials files and resolved staging
-// directories), replaced whole first, so a path with a space in it goes too.
+// directories), replaced whole first, so a path with a space in it goes too. knownLogins are the logins' user names
+// and host names, replaced as whole words: an ssh error can carry "user@host:port" or "connect to host <host>", and
+// an operator may post the output.
 var (
-	knownMu    sync.Mutex
-	knownPaths []string
+	knownMu     sync.Mutex
+	knownPaths  []string
+	knownLogins []*regexp.Regexp
 )
+
+// ipAddress is an IPv4 address, or an IPv6 one in brackets, as a dial error prints them ("dial tcp 192.0.2.1:22").
+// A bare IPv6 address isn't matched: its form is also a clock time's.
+var ipAddress = regexp.MustCompile(`\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]`)
+
+// knowLogin records a login's user and host names for withoutPaths.
+func knowLogin(c slurm.SSHConfig) {
+	knownMu.Lock()
+	defer knownMu.Unlock()
+	for _, w := range []string{c.User, c.HostName} {
+		if w != "" {
+			knownLogins = append(knownLogins, regexp.MustCompile(`(?i)(^|[^A-Za-z0-9._-])`+regexp.QuoteMeta(w)+`($|[^A-Za-z0-9_-])`))
+		}
+	}
+}
 
 func knowPath(p string) {
 	if p == "" {
@@ -702,14 +721,21 @@ func knowPath(p string) {
 	sort.Slice(knownPaths, func(i, j int) bool { return len(knownPaths[i]) > len(knownPaths[j]) })
 }
 
-// withoutPaths is an error's text with every known path, then every other absolute path, replaced by <path>.
+// withoutPaths is an error's text with every known path, then every other absolute path, replaced by <path>, and
+// every known login's user and host names and any IP address by <login>.
 func withoutPaths(s string) string {
 	knownMu.Lock()
 	for _, p := range knownPaths {
 		s = strings.ReplaceAll(s, p, "<path>")
 	}
+	for _, re := range knownLogins {
+		for re.MatchString(s) { // each match keeps its neighbours; repeat for adjacent ones
+			s = re.ReplaceAllString(s, "${1}<login>${2}")
+		}
+	}
 	knownMu.Unlock()
-	return absPath.ReplaceAllString(s, "${1}<path>")
+	s = absPath.ReplaceAllString(s, "${1}<path>")
+	return ipAddress.ReplaceAllString(s, "<login>")
 }
 
 func joinStates(ss []staging.State) string {

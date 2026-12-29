@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -598,5 +599,35 @@ func TestStagingConfirmAnUnresolvedProviderMidPrune(t *testing.T) {
 	json.Unmarshal(out.Bytes(), &rep2)
 	if code != exitStopped || len(rep2.Removed) != 2 || !strings.Contains(strings.Join(rep2.Unresolved, " "), "p-far") {
 		t.Fatalf("an unresolved Provider on another login mid-prune: exit %d, removed %v, unresolved %v", code, rep2.Removed, rep2.Unresolved)
+	}
+}
+
+// An ssh error names neither the login nor an address: a Provider whose connection fails with the user, the host
+// name and an IP address in its error is reported with them replaced, in text and JSON (an operator may post the
+// output). It fails a scrub that replaces paths alone.
+func TestStagingNoLoginOrAddress(t *testing.T) {
+	w := newSTWorld(t)
+	stTree(w)
+	for _, asJSON := range []bool{false, true} {
+		in := w.input(false, "")
+		in.Open = func(v slurm.Validated) (stagingBatch, io.Closer, error) {
+			return nil, nil, errors.New("ssh: connect to host Login.Example.org port 22: example-user@login.example.org:22: dial tcp 192.0.2.17:22 [2001:db8::5]:22: connection refused")
+		}
+		var out, errOut bytes.Buffer
+		if code := runStaging(context.Background(), in, asJSON, &out, &errOut); code != exitStopped {
+			t.Fatalf("json %v: exit %d, want 3 for an unresolved Provider", asJSON, code)
+		}
+		all := strings.ToLower(out.String() + errOut.String())
+		for _, leak := range []string{"login.example.org", "example-user", "192.0.2.17", "2001:db8"} {
+			if strings.Contains(all, leak) {
+				t.Errorf("json %v: the output prints %q:\n%s", asJSON, leak, all)
+			}
+		}
+		if !strings.Contains(all, "p-a") || !strings.Contains(all, "connection refused") {
+			t.Errorf("json %v: the Provider or the cause is gone:\n%s", asJSON, all)
+		}
+	}
+	if got := withoutPaths("staged 2026-12-29T08:00:00Z, 12 KiB; sha256:ab12 v0.0.42"); got != "staged 2026-12-29T08:00:00Z, 12 KiB; sha256:ab12 v0.0.42" {
+		t.Errorf("withoutPaths mangled a time, a digest or a version: %q", got)
 	}
 }
