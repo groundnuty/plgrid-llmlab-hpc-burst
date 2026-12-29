@@ -79,10 +79,10 @@ const (
 	llModelEnv = "HPCBURST_LLMLAB_MODEL"
 
 	// llDefaultModel is a small instruct model that LLMLab lists.
-	llDefaultModel = "Qwen/Qwen3-VL-8B-Instruct"
+	llDefaultModel = "speakleash/Bielik-11B-v3.2-Instruct"
 	// llPreferredUnattached is the unattached model taken when LLMLab lists it
 	// and it is not the chat model; otherwise the first other listed model.
-	llPreferredUnattached = "Qwen/Qwen3.6-27B"
+	llPreferredUnattached = "Qwen/Qwen3.8-27B"
 	// llUnlistedModel is a name no list shows.
 	llUnlistedModel = "Unlisted/Not-A-Model"
 

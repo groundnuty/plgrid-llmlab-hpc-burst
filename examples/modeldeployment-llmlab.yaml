@@ -7,14 +7,14 @@
 apiVersion: hpcburst.groundnuty.github.io/v1alpha1
 kind: ModelDeployment
 metadata:
-  name: llmlab-qwen3-vl
+  name: llmlab-bielik
   namespace: default
 spec:
-  model: Qwen/Qwen3-VL-8B-Instruct
+  model: speakleash/Bielik-11B-v3.2-Instruct
   source:
     managed:
       platform: llmlab
-      catalogName: Qwen/Qwen3-VL-8B-Instruct
+      catalogName: speakleash/Bielik-11B-v3.2-Instruct
   instances: 1
   providers:
     names:
