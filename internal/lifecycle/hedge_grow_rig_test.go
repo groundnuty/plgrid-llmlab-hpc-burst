@@ -207,9 +207,10 @@ func replacementStart(t *testing.T, h *hedgeRig, r1Wait time.Duration) string {
 //     hedge and P.
 //   - A's waits 2 h: R1 is planned at 17:50:20 minus (2 h + 50 s + 30 min), 15:19:30, and submitted at 15:19:40, so
 //     its expected start is 17:19:40: B's member comes then, none at 17:19:30.
-//   - no wait on A, none observed at all (P's own 0 s wait is cleared once it is recorded): R1 is made as soon as no
-//     wait is observed, and its expected start is the deadline minus the margin, 17:19:30, hours after its submission
-//     plus 10 min, so the minimum wait never moves it: B's member comes at 17:19:30, none at 17:19:20.
+//   - no wait recorded on A (P's own 0 s wait is cleared from A's status once it is recorded): P's own wait counts all
+//     the same (HBEP-7, Handover and Hedging, amended 2026-12-29), so the row is the next one's: R1 is planned at
+//     17:19:30, and B's member comes at 17:29:40, none at 17:29:30. Before, R1 was made at P's start and its member at
+//     17:19:30.
 //   - one 0 s wait on A (P's own, left in A's status): R1 is planned from it at 17:49:30 minus (0 + 50 s + 30 min) =
 //     17:19:30 and submitted at 17:19:40, so its expected start is its submission, and the minimum wait moves its hedge
 //     time to the submission plus 10 min: B's member comes at 17:29:40, none at 17:29:30. Before the minimum wait it
@@ -248,7 +249,7 @@ func TestAReplacementHedgesByItsWaits(t *testing.T) {
 	}{
 		{"A's waits 2 h", 2 * time.Hour, 20, 10 * time.Hour, hoT(17, 19, 40), time.Time{}},
 		{"A's waits 2 h, R1 starts at 17:09:40", 2 * time.Hour, 20, time.Hour*1 + 50*time.Minute, time.Time{}, time.Time{}},
-		{"no wait on A", 0, 0, 10 * time.Hour, hoT(17, 19, 30), time.Time{}},
+		{"no wait recorded on A: P's own 0 s counts", 0, 0, 10 * time.Hour, hoT(17, 29, 40), hoT(17, 19, 0)},
 		{"one 0 s wait on A", 0, 1, 10 * time.Hour, hoT(17, 29, 40), hoT(17, 19, 0)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -316,8 +317,9 @@ func TestAReplacementHedgesByItsWaits(t *testing.T) {
 // Instances, and R1's hedge time is read as growHedges reads it (needOf, startDeadline, hedgeTime).
 //   - A's 20 waits all 0 s: R1 is planned at 17:19:30 and submitted at 17:19:40, so its expected start, 17:19:40, is not
 //     after the passed deadline (now, 17:19:50): its hedge time is 17:29:40, not now.
-//   - no wait observed on A: R1's expected start is the deadline minus the margin, long past, so its hedge time is its
-//     submission plus 10 min.
+//   - no wait known on A (none recorded, and P and its Allocation gone, so no own wait): the 1 h default is never taken
+//     for an observed wait (amended 2026-12-29), so R1's expected start is the deadline minus the margin, long past,
+//     and its hedge time is its submission plus 10 min.
 //   - A's waits 10 h: R1's expected start, its submission plus 10 h, is after the passed deadline: its hedge time is now.
 func TestAReplacementWhosePredecessorIsGoneWaitsTheMinimumWait(t *testing.T) {
 	for _, c := range []struct {
@@ -331,10 +333,13 @@ func TestAReplacementWhosePredecessorIsGoneWaitsTheMinimumWait(t *testing.T) {
 			stepUntilClock(h.rig, hoT(17, 19, 0), 5*time.Minute, nil)
 			stepUntilClock(h.rig, hoT(17, 19, 50), 10*time.Second, nil) // R1 made at 17:19:30, submitted at 17:19:40
 		}, false},
-		{"no wait observed on A", func(h *hedgeRig) {
+		{"no wait known on A", func(h *hedgeRig) {
 			stepUntilClock(h.rig, hoT(8, 1, 10), 10*time.Second, nil)
 			setWaits(h.rig, rigProvider, 0, 0) // P's own 0 s wait, recorded when its job started, is cleared
-			stepUntilClock(h.rig, hoT(8, 5, 0), 10*time.Second, nil)
+			// P's own wait still plans R1 (amended 2026-12-29): made at 17:19:30, submitted at 17:19:40. With P and its
+			// Allocation gone from the pass below, no wait is known on A.
+			stepUntilClock(h.rig, hoT(17, 19, 0), 5*time.Minute, nil)
+			stepUntilClock(h.rig, hoT(17, 19, 50), 10*time.Second, nil)
 		}, false},
 		{"A's waits 10 h: predicted late", func(h *hedgeRig) {
 			setWaits(h.rig, rigProvider, 20, 10*time.Hour)
@@ -370,6 +375,9 @@ func TestAReplacementWhosePredecessorIsGoneWaitsTheMinimumWait(t *testing.T) {
 				}
 			}
 			ps.insts = kept // P gone
+			if in := h.mustInstance(pName); in != nil {
+				delete(ps.allocs, in.Spec.AllocationRef.Name) // and its Allocation: its own wait goes with it
+			}
 			var need hedgeNeed
 			found := false
 			for _, g := range groupHedges(ps.insts, func(in *v1alpha1.Instance) bool { return countable(in) && !ps.stale[in.UID] }) {

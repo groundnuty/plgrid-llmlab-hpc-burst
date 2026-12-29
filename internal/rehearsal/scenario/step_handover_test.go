@@ -1,8 +1,7 @@
 package scenario_test
 
 // Step (c) of issue #146: a handover with a short lease. The replacement,
-// created at its planned time (with no queue wait observed, the primary's
-// start: HBEP-7, Handover), is ready; the primary drains at its drain start,
+// created at its planned time (HBEP-7, Handover: with no wait recorded it plans from the primary's own wait, and while the start-to-ready time is unmeasured (30 min) the plan clamps to the primary's start on a lease of minutes), is ready; the primary drains at its drain start,
 // status.leaseEnd minus the drain window; a stream still running then ends
 // with its finish reason and [DONE]; and the primary ends Drained, its
 // Allocation ends and its accounting record exists.

@@ -46,15 +46,26 @@ func startToReady(md *v1alpha1.ModelDeployment, class v1alpha1.AcceleratorClass)
 	return defaultStartToReady
 }
 
-// replacementTime is when a primary's replacement is created: its drain start
-// minus (the planning wait + the class's start-to-ready time + the margin),
-// never before the primary's Allocation started. With no wait observed it is
-// the primary's start.
-func replacementTime(drainStart, primaryStart time.Time, waits []v1alpha1.QueueWait, s2r, margin time.Duration) time.Time {
-	wait, ok := p90Wait(waits)
-	if !ok {
-		return primaryStart
+// defaultPlanningWait is a Provider's planning wait while no wait is known on it at all: none recorded, and no started
+// Allocation's own (HBEP-7, Handover, When the replacement is submitted; Hedging, The planning wait; the science
+// agent's ruling on #834, amended 2026-12-29, which replaced "the primary's start"). A constant for now.
+const defaultPlanningWait = time.Hour
+
+// planningWait is a Provider's planning wait, the one definition Handover and hedging read: the p90 of its waits, the
+// largest while fewer than 20 are kept, or defaultPlanningWait when none is known. observed is false for the default,
+// which hedging never takes for an observed wait (A member's expected start).
+func planningWait(waits []v1alpha1.QueueWait) (wait time.Duration, observed bool) {
+	if w, ok := p90Wait(waits); ok {
+		return w, true
 	}
+	return defaultPlanningWait, false
+}
+
+// replacementTime is when a primary's replacement is created: its drain start minus (the planning wait + the class's
+// start-to-ready time + the margin), never before the primary's Allocation started. With no wait known the planning
+// wait is the default (planningWait), never the primary's start.
+func replacementTime(drainStart, primaryStart time.Time, waits []v1alpha1.QueueWait, s2r, margin time.Duration) time.Time {
+	wait, _ := planningWait(waits)
 	t := drainStart.Add(-(wait + s2r + margin))
 	if t.Before(primaryStart) {
 		return primaryStart
@@ -74,4 +85,42 @@ func lateAt(drainStart time.Time, s2r time.Duration) time.Time {
 // example "4h0m0s".
 func formatMinutes(d time.Duration) v1alpha1.Duration {
 	return v1alpha1.Duration(d.Truncate(time.Minute).String())
+}
+
+// planningWaits is a Provider's waits as the pass plans from them: those its status records, and the own wait, its
+// job's submission to its start, of each started Allocation of the deployment on that Provider whose job the status
+// does not yet hold. A Provider records a job's wait in a status write of its own, which the pass can see after the
+// Allocation's start, so a first deployment on a fresh Provider would otherwise plan from none. A queued successor's
+// pend was behind our own cap, not the scheduler's queue, and is no wait (HBEP-7, No-overlap mode; issue #195).
+func (p *pass) planningWaits(pv *providerView) []v1alpha1.QueueWait {
+	var recorded []v1alpha1.QueueWait
+	if pv != nil && pv.prov != nil {
+		recorded = pv.prov.Status.QueueWaits
+	}
+	held := map[string]bool{}
+	for _, w := range recorded {
+		held[w.JobID] = true
+	}
+	waits := recorded
+	names := make([]string, 0, len(p.allocs))
+	for name := range p.allocs {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		a := p.allocs[name]
+		obs := a.Status.AtProvider
+		if pv == nil || a.Labels[v1alpha1.LabelProvider] != pv.name || obs.SubmitTime == nil || obs.StartTime == nil || obs.JobID == "" {
+			continue
+		}
+		if held[obs.JobID] || a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "" {
+			continue
+		}
+		held[obs.JobID] = true
+		if waits == nil || len(waits) == len(recorded) {
+			waits = append([]v1alpha1.QueueWait(nil), recorded...)
+		}
+		waits = append(waits, v1alpha1.QueueWait{JobID: obs.JobID, SubmitTime: *obs.SubmitTime, StartTime: *obs.StartTime})
+	}
+	return waits
 }

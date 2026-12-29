@@ -237,8 +237,11 @@ func hoWantTime(t *testing.T, what string, got *metav1.Time, want time.Time) {
 // item of Handover: the replacement is created at its planned time, never
 // before the primary's Allocation starts, and never twice for one primary.
 //
-//   - No wait observed: the replacement is created at the primary's start,
-//     08:00:20 (the Provider's status loses the primary's own wait of 0 s).
+//   - No wait recorded: the Provider's status loses the primary's own wait of
+//     0 s, which counts all the same (HBEP-7, Handover, amended 2026-12-29):
+//     09:50:20 - (0 + 50 s + 30 min) = 09:19:30. Before, the replacement was
+//     created at the primary's start, 08:00:20. The 1 h default, for no wait
+//     known at all, is TestReplacementTime's and TestPlanningWaitsCountTheOwnWait's.
 //   - 14 waits preloaded (12 of 5 min, one of 10, one of 40) and the primary's
 //     own 0 s make 15, fewer than 20: the largest, 40 min, is used (nearest
 //     rank would be the 14th smallest, 10 min). Before the primary is ready
@@ -258,7 +261,7 @@ func TestHandoverReplacementCreatedAtItsPlannedTime(t *testing.T) {
 		count  int // the Provider's waits once the primary started
 		want   time.Time
 	}{
-		{"no wait observed", nil, true, 0, hoT(8, 0, 20)},
+		{"no wait recorded: the primary's own 0 s", nil, true, 0, hoT(9, 19, 30)},
 		{"fewer than 20 waits: the largest", append(slices.Repeat(hoMinutes(5), 12), hoMinutes(10, 40)...), false, 15, hoT(8, 39, 30)},
 		{"20 waits: the 18th smallest", hoMinutes(7, 13, 2, 19, 11, 4, 16, 9, 1, 14, 6, 18, 3, 12, 17, 8, 15, 5, 10), false, 20, hoT(9, 2, 30)},
 		// 3 waits: the preloaded 3 h, the primary's 0 s and the replacement's
