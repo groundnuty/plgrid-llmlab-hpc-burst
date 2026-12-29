@@ -1,0 +1,297 @@
+package slurm_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
+)
+
+// HBEP-4's Test plan row "What is staged", against the fake Slurm and a fake staging tree, never a real one.
+
+const (
+	stHex  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	stHex2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	stRev  = "0123456789abcdef0123456789abcdef01234567"
+	stRoot = fakeScratch + "/stage"
+)
+
+// stagedTreeRig is a fake login with a staging tree of every kind: a SIF image and its record, a sandbox image (a
+// tree) and its manifest, an orphan record, an image's lock, an aside copy, the agent's temporary and mismatch
+// names, a checkpoint with files and its lock, a pruned checkpoint (only its lock), a bad checkpoint name, a build of
+// each kind, an Allocation's directory and a stray file.
+func stagedTreeRig(t *testing.T) *fakeRig {
+	t.Helper()
+	r := newFakeRig(t, "$SCRATCH/stage")
+	put := func(rel string, n int) {
+		if err := r.plat.WriteFile(stRoot+"/"+rel, make([]byte, n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("images/"+stHex+".sif", 5000)
+	put("images/"+stHex+".sif.sha256", 100)
+	put("images/"+stHex2+".sandbox/bin/sh", 2048)
+	put("images/"+stHex2+".sandbox/etc/os-release", 10)
+	put("images/"+stHex2+".sandbox.manifest", 300)
+	put("images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif.sha256", 100)
+	put("images/."+stHex+".lock", 0)
+	put("images/.pruned-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd-0011223344556677", 4096)
+	put("images/.tmp-"+stHex+"-77", 10)
+	put("images/"+stHex+".sif.mismatch-20261229T000000.000000000Z", 10)
+	put("checkpoints/org/model/"+stRev+"/model.safetensors", 3000)
+	put("checkpoints/org/model/"+stRev+"/config.json", 10)
+	put("checkpoints/org/model/"+stRev+"/original/consolidated.pth", 9000)
+	put("checkpoints/org/model/"+stRev+"/.hpcburst-stage.lock", 0)
+	put("checkpoints/org/pruned/"+stRev+"/.hpcburst-stage.lock", 0)
+	put("checkpoints/org/model/not-a-revision/x", 10)
+	put("agent/"+stHex+"/hb-agent", 4000)
+	put("frpc/"+stHex+"/frpc", 2000)
+	put("envoy/"+stHex+"/envoy", 2000)
+	put("alloc/hb-example-1234-0123456789ab/agent.json", 100)
+	put("alloc/stray", 10)
+	return r
+}
+
+func byPath(items []provider.StagedItem) map[string]provider.StagedItem {
+	m := map[string]provider.StagedItem{}
+	for _, it := range items {
+		m[it.Path] = it
+	}
+	return m
+}
+
+// ListStaged lists each kind with its key, size and staged-at time, recognises only the layout's names, lists no lock
+// file and no pruned checkpoint, and gives no path outside stagingDir.
+func TestListStagedListsEachKind(t *testing.T) {
+	r := stagedTreeRig(t)
+	items, err := r.batch.ListStaged(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byPath(items)
+	want := map[string]provider.StagedKind{
+		"images/" + stHex + ".sif":      provider.StagedImage,
+		"images/" + stHex2 + ".sandbox": provider.StagedImage,
+		"images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif.sha256":               provider.StagedSidecar,
+		"images/.pruned-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd-0011223344556677": provider.StagedAside,
+		"images/.tmp-" + stHex + "-77":                                 provider.StagedUnrecognised,
+		"images/" + stHex + ".sif.mismatch-20261229T000000.000000000Z": provider.StagedUnrecognised,
+		"checkpoints/org/model/" + stRev:                               provider.StagedCheckpoint,
+		"checkpoints/org/model/not-a-revision":                         provider.StagedUnrecognised,
+		"agent/" + stHex:                                               provider.StagedBuild,
+		"frpc/" + stHex:                                                provider.StagedBuild,
+		"envoy/" + stHex:                                               provider.StagedBuild,
+		"alloc/hb-example-1234-0123456789ab":                           provider.StagedAllocation,
+		"alloc/stray":                                                  provider.StagedUnrecognised,
+	}
+	for p, k := range want {
+		it, ok := got[p]
+		if !ok || it.Kind != k {
+			t.Errorf("%s: listed %v as %q, want %q", p, ok, it.Kind, k)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("%d items, want %d: %v", len(got), len(want), items)
+	}
+	for _, it := range items {
+		if strings.HasPrefix(it.Path, "/") || strings.Contains(it.Path, "..") || strings.HasSuffix(it.Path, ".lock") {
+			t.Errorf("listed %q: a path outside stagingDir, or a lock file", it.Path)
+		}
+		if it.SizeKiB < 0 {
+			t.Errorf("%s: no size", it.Path)
+		}
+	}
+	if img := got["images/"+stHex+".sif"]; img.Key != "sha256:"+stHex || img.ImageFormat != "sif" || img.SizeKiB != 5 {
+		t.Errorf("the SIF image: %+v, want key sha256:<hex>, format sif, 5 KiB", img)
+	}
+	if sb := got["images/"+stHex2+".sandbox"]; sb.ImageFormat != "sandbox" || sb.SizeKiB < 3 {
+		t.Errorf("the sandbox image: %+v, want format sandbox and its tree's size", sb)
+	}
+	if ck := got["checkpoints/org/model/"+stRev]; ck.Key != "org/model@"+stRev || ck.SizeKiB < 12 {
+		t.Errorf("the checkpoint: %+v, want key org/model@<rev> and its whole tree's size, original/ included", ck)
+	}
+	if b := got["agent/"+stHex]; b.Key != "agent/"+stHex || b.BuildKind != "agent" {
+		t.Errorf("the agent build: %+v, want key agent/<digest>", b)
+	}
+}
+
+// An image's staged-at time is its record's, not its own: a pull renames the record into place before the image.
+func TestListStagedAnImageIsStagedAtItsRecord(t *testing.T) {
+	r := stagedTreeRig(t)
+	rec := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	if !r.plat.SetModTime(stRoot+"/images/"+stHex+".sif.sha256", rec) || !r.plat.SetModTime(stRoot+"/images/"+stHex+".sif", rec.Add(time.Minute)) {
+		t.Fatal("set the times")
+	}
+	items, err := r.batch.ListStaged(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at := byPath(items)["images/"+stHex+".sif"].StagedAt; !at.Equal(rec) {
+		t.Errorf("staged at %s, want the record's %s", at, rec)
+	}
+}
+
+// A missing staging subdirectory lists nothing, and a staging directory with none of them is an empty listing.
+func TestListStagedAnEmptyStagingDirectory(t *testing.T) {
+	r := newFakeRig(t, "$SCRATCH/stage")
+	if err := r.plat.MkdirAll(stRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	items, err := r.batch.ListStaged(context.Background())
+	if err != nil || len(items) != 0 {
+		t.Fatalf("items %v, err %v; want none and no error", items, err)
+	}
+}
+
+func listed(t *testing.T, r *fakeRig, rel string) provider.StagedItem {
+	t.Helper()
+	items, err := r.batch.ListStaged(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, ok := byPath(items)[rel]
+	if !ok {
+		t.Fatalf("%s is not listed", rel)
+	}
+	return it
+}
+
+// A SIF image is renamed aside and its record removed under its lock, then the aside copy goes; the lock file stays.
+// A sandbox image, a tree whose directories are read-only, goes whole. It fails a removal that takes the lock file or
+// leaves the tree.
+func TestRemoveStagedAnImage(t *testing.T) {
+	r := stagedTreeRig(t)
+	if err := r.plat.MkdirAll(stRoot+"/images/"+stHex2+".sandbox/bin", 0o555); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"images/" + stHex + ".sif", "images/" + stHex2 + ".sandbox"} {
+		if err := r.batch.RemoveStaged(context.Background(), listed(t, r, rel)); err != nil {
+			t.Fatalf("remove %s: %v", rel, err)
+		}
+	}
+	files := r.plat.Files()
+	dirs := r.plat.Dirs()
+	for _, gone := range []string{"/images/" + stHex + ".sif", "/images/" + stHex + ".sif.sha256", "/images/" + stHex2 + ".sandbox.manifest", "/images/" + stHex2 + ".sandbox/bin/sh"} {
+		if _, ok := files[stRoot+gone]; ok {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+	if _, ok := dirs[stRoot+"/images/"+stHex2+".sandbox"]; ok {
+		t.Error("the sandbox tree is still there")
+	}
+	if _, ok := files[stRoot+"/images/."+stHex+".lock"]; !ok {
+		t.Error("the image's lock file was removed")
+	}
+	for p := range files {
+		if strings.Contains(p, "/.pruned-"+stHex) || strings.Contains(p, "/.pruned-"+stHex2) {
+			t.Errorf("an aside copy is left: %s", p)
+		}
+	}
+	if _, ok := files[stRoot+"/checkpoints/org/model/"+stRev+"/model.safetensors"]; !ok {
+		t.Error("an item not removed went too")
+	}
+}
+
+// A checkpoint's files go under its lock, its directory and lock kept, and the pruned directory is then no item. It
+// fails a removal that takes the directory or the lock, and a listing that keeps offering a pruned checkpoint.
+func TestRemoveStagedACheckpointKeepsItsLock(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	if err := r.batch.RemoveStaged(context.Background(), listed(t, r, rel)); err != nil {
+		t.Fatal(err)
+	}
+	files := r.plat.Files()
+	if _, ok := files[stRoot+"/"+rel+"/.hpcburst-stage.lock"]; !ok {
+		t.Error("the checkpoint's lock file was removed")
+	}
+	for _, f := range []string{"model.safetensors", "config.json", "original/consolidated.pth"} {
+		if _, ok := files[stRoot+"/"+rel+"/"+f]; ok {
+			t.Errorf("%s is still there", f)
+		}
+	}
+	items, err := r.batch.ListStaged(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := byPath(items)[rel]; ok {
+		t.Error("the pruned checkpoint is still listed")
+	}
+}
+
+// A copy staged again since the listing (another staged-at time or size) is not removed, nor one gone. It fails a
+// removal that names only a key.
+func TestRemoveStagedOnlyTheCopyListed(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	it := listed(t, r, rel)
+	if err := r.plat.WriteFile(stRoot+"/"+rel+"/tokenizer.json", make([]byte, 4000), 0o644); err != nil {
+		t.Fatal(err) // the agent stages a file into it: the directory's time and size move
+	}
+	if err := r.batch.RemoveStaged(context.Background(), it); !errors.Is(err, provider.ErrStagedChanged) {
+		t.Fatalf("remove a copy staged again: %v, want ErrStagedChanged", err)
+	}
+	if _, ok := r.plat.Files()[stRoot+"/"+rel+"/model.safetensors"]; !ok {
+		t.Fatal("the copy staged again lost a file")
+	}
+	b := listed(t, r, "agent/"+stHex)
+	if err := r.batch.RemoveStaged(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.batch.RemoveStaged(context.Background(), b); !errors.Is(err, provider.ErrStagedChanged) {
+		t.Fatalf("remove a build already gone: %v, want ErrStagedChanged", err)
+	}
+}
+
+// A lock the agent holds past the wait removes nothing (ErrStagedLocked); a file system without flock support
+// removes nothing (ErrStagedNoLock). It fails a removal that goes on without the agent's lock.
+func TestRemoveStagedWaitsForTheAgentsLock(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	it := listed(t, r, rel)
+	r.plat.HoldLock(stRoot + "/" + rel + "/.hpcburst-stage.lock")
+	if err := r.batch.RemoveStaged(context.Background(), it); !errors.Is(err, provider.ErrStagedLocked) {
+		t.Fatalf("remove under a held lock: %v, want ErrStagedLocked", err)
+	}
+	r.plat.ReleaseLock(stRoot + "/" + rel + "/.hpcburst-stage.lock")
+	r.plat.SetFlockUnsupported(true)
+	img := listed(t, r, "images/"+stHex+".sif")
+	if err := r.batch.RemoveStaged(context.Background(), img); !errors.Is(err, provider.ErrStagedNoLock) {
+		t.Fatalf("remove without flock support: %v, want ErrStagedNoLock", err)
+	}
+	files := r.plat.Files()
+	if _, ok := files[stRoot+"/"+rel+"/model.safetensors"]; !ok {
+		t.Error("the checkpoint lost a file under a held lock")
+	}
+	if _, ok := files[stRoot+"/images/"+stHex+".sif"]; !ok {
+		t.Error("the image went without flock support")
+	}
+}
+
+// An orphan record goes only while no image is beside it; an aside copy goes whole. An item of a kind the inventory
+// never removes, and one whose path isn't its key's, is refused.
+func TestRemoveStagedSidecarsAsidesAndRefusals(t *testing.T) {
+	r := stagedTreeRig(t)
+	orphan := listed(t, r, "images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif.sha256")
+	if err := r.plat.WriteFile(stRoot+"/images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif", make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err) // its image is pulled in the meantime
+	}
+	if err := r.batch.RemoveStaged(context.Background(), orphan); !errors.Is(err, provider.ErrStagedChanged) {
+		t.Fatalf("remove a record whose image came: %v, want ErrStagedChanged", err)
+	}
+	aside := listed(t, r, "images/.pruned-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd-0011223344556677")
+	if err := r.batch.RemoveStaged(context.Background(), aside); err != nil {
+		t.Fatal(err)
+	}
+	un := listed(t, r, "images/.tmp-"+stHex+"-77")
+	if err := r.batch.RemoveStaged(context.Background(), un); !errors.Is(err, provider.ErrInvalidRequest) {
+		t.Fatalf("remove an unrecognised item: %v, want ErrInvalidRequest", err)
+	}
+	b := listed(t, r, "frpc/"+stHex)
+	b.Path = "agent/" + stHex
+	if err := r.batch.RemoveStaged(context.Background(), b); !errors.Is(err, provider.ErrInvalidRequest) {
+		t.Fatalf("remove with a path that isn't the key's: %v, want ErrInvalidRequest", err)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"time"
 )
 
 // File is one file of the fake file system.
@@ -53,18 +54,30 @@ type fileSystem interface {
 	// disk one reports a file or a tree over its limits.
 	snapshotFiles() (map[string]File, error)
 	snapshotDirs() map[string]fs.FileMode
+	// The staging inventory's needs (fs_staging.go): an entry's kind, size and modification time; a directory's
+	// children; a rename of a file or a whole tree; a test setup's modification time; and a mode added to a tree.
+	entry(p string) (fsEntry, bool)
+	children(p string) []string
+	renameTree(from, to string) error
+	setMtime(p string, t time.Time) bool
+	chmodTree(p string, add fs.FileMode) error
 }
 
 // fsState is the in-memory file system.
 type fsState struct {
 	files map[string]*File
 	dirs  map[string]fs.FileMode
+	// mtimes are the modification times of files and directories: set when an entry is written or created, and on
+	// a directory when an entry in it is created, renamed or removed, as a POSIX file system does. now is the
+	// platform's clock.
+	mtimes map[string]time.Time
+	now    func() time.Time
 }
 
 var _ fileSystem = (*fsState)(nil)
 
 func newFS() *fsState {
-	return &fsState{files: map[string]*File{}, dirs: map[string]fs.FileMode{"/": 0o755}}
+	return &fsState{files: map[string]*File{}, dirs: map[string]fs.FileMode{"/": 0o755}, mtimes: map[string]time.Time{}, now: time.Now}
 }
 
 func (f *fsState) sum(p string) ([sha256.Size]byte, bool, error) {
@@ -101,16 +114,22 @@ func (f *fsState) head(p string, n int64) ([]byte, bool, error) {
 
 func (f *fsState) write(p string, content []byte, mode fs.FileMode, owner string) error {
 	content = append([]byte(nil), content...)
+	f.touch(p)
 	if file := f.files[p]; file != nil {
 		file.Content = content
 		return nil
 	}
 	f.files[p] = &File{Content: content, Mode: mode, Owner: owner}
+	f.touch(path.Dir(p))
 	return nil
 }
 
 func (f *fsState) put(p string, content []byte, mode fs.FileMode) error {
+	if f.files[p] == nil {
+		f.touch(path.Dir(p))
+	}
 	f.files[p] = &File{Content: append([]byte(nil), content...), Mode: mode.Perm()}
+	f.touch(p)
 	return nil
 }
 
@@ -130,6 +149,12 @@ func (f *fsState) rename(from, to string) error {
 	file := f.files[from]
 	delete(f.files, from)
 	f.files[to] = file
+	if t, ok := f.mtimes[from]; ok {
+		f.mtimes[to] = t
+	}
+	delete(f.mtimes, from)
+	f.touch(path.Dir(from))
+	f.touch(path.Dir(to))
 	return nil
 }
 
@@ -167,6 +192,8 @@ func (f *fsState) mkdirAll(p string, mode fs.FileMode) error {
 			return fmt.Errorf("cannot create directory '%s': File exists", q)
 		case !f.isDir(q):
 			f.dirs[q] = mode
+			f.touch(q)
+			f.touch(path.Dir(q))
 		}
 	}
 	return nil
@@ -178,7 +205,10 @@ func (f *fsState) removeTree(p string) error {
 	if p == "/" {
 		return nil
 	}
+	_, had := f.dirs[p]
+	had = had || f.mtimes[p] != (time.Time{})
 	delete(f.dirs, p)
+	delete(f.mtimes, p)
 	prefix := p + "/"
 	for q := range f.files {
 		if strings.HasPrefix(q, prefix) {
@@ -189,6 +219,14 @@ func (f *fsState) removeTree(p string) error {
 		if strings.HasPrefix(q, prefix) {
 			delete(f.dirs, q)
 		}
+	}
+	for q := range f.mtimes {
+		if strings.HasPrefix(q, prefix) {
+			delete(f.mtimes, q)
+		}
+	}
+	if had {
+		f.touch(path.Dir(p))
 	}
 	return nil
 }

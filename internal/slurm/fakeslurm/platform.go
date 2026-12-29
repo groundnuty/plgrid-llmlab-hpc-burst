@@ -142,6 +142,10 @@ type Platform struct {
 	late     []lateJob
 	gates    map[string][]*Gate
 	to       testOnlyControls // sbatch --test-only's answer (testonly.go)
+	// locks are the lock files flock finds held (HoldLock); flockUnsupported makes flock fail as on a file system
+	// without flock support (fs_staging.go).
+	locks            map[string]bool
+	flockUnsupported bool
 
 	inflight, maxInflight int
 }
@@ -181,7 +185,7 @@ func New(clock Clock, cfg Config) *Platform {
 	}
 	cfg.Partitions = append([]Partition(nil), cfg.Partitions...)
 	p := &Platform{
-		clock: clock, cfg: cfg, zone: zone, nextID: first, fs: newFS(),
+		clock: clock, cfg: cfg, zone: zone, nextID: first, fs: newFSAt(clock),
 		phantoms: map[string]int{}, gates: map[string][]*Gate{},
 	}
 	if cfg.Run != nil {

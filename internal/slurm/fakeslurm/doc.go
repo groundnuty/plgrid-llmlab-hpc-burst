@@ -46,6 +46,11 @@
 //     apart);
 //   - commands: sbatch, srun, squeue, sacct, scancel, scontrol release, printenv,
 //     sha256sum, tail -c <n> and head -c <n> (at most 64 KiB), umask, mkdir -p, chmod, mv -f and mv -fT, rm -f, rm -rf and test -f.
+//   - The staging inventory's (builtins_staging.go; HBEP-4, ListStaged and RemoveStaged): find <path> with
+//     -mindepth, -maxdepth, -type d|f and -printf (%y %s %T@ %P %f %p); du -sk <path>...; flock [-E CODE] -w SECONDS
+//     <file> <command>...; sh -c '<line>'; chmod -R u+w <path>; mv -fT of a whole directory to a new name; and rm with
+//     several paths. Files and directories carry modification times; HoldLock, SetFlockUnsupported and SetModTime
+//     set a test's world.
 //     Anything else is exit 127, "command not found". Options the plugin never
 //     sends are refused (exit 1), so an unexpected flag cannot pass silently;
 //   - srun is "srun [-u] --overlap --jobid=<digits> [--ntasks=1]

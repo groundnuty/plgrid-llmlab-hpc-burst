@@ -46,7 +46,7 @@ func isPlain(c byte) bool {
 	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
 		return true
 	}
-	return strings.IndexByte("._:=,/@%+-", c) >= 0
+	return strings.IndexByte("._:=,/@%+-!", c) >= 0 // "!": test ! -e <path>, an argument, never at a command's start here
 }
 
 // opEnds reports whether an operator that ends just before index i is a whole

@@ -1,0 +1,533 @@
+package slurm
+
+// ListStaged and RemoveStaged (HBEP-4, Core operations; HBEP-11, What is staged): what the staging directory holds,
+// and the removal of one item under the agent's own lock. Every path is built from stagingDir and a name the
+// staging layout allows (pkg/agentapi); nothing a caller typed reaches a command line as a path.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
+)
+
+// stagedLockWait is how long a removal waits for the agent's lock (flock -w), and stagedLockBusy the exit flock gives
+// when the wait runs out (-E), told apart from its other failures.
+const (
+	stagedLockWait = 30
+	stagedLockBusy = 75
+)
+
+// The staging layout's names (pkg/agentapi, layout.go).
+var (
+	hex64           = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	stagedImageName = regexp.MustCompile(`^([0-9a-f]{64})\.(sif|sandbox)$`)
+	stagedSidecar   = regexp.MustCompile(`^([0-9a-f]{64})\.(sif\.sha256|sandbox\.manifest)$`)
+	stagedImageLock = regexp.MustCompile(`^\.[0-9a-f]{64}\.lock$`)
+	stagedAsideName = regexp.MustCompile(`^\.pruned-[0-9a-f]{64}-[0-9a-f]{16}$`)
+)
+
+// findLine lists dir's entries between the depths, one line each: kind, size, modification time, relative path.
+func findLine(dir string, minDepth, maxDepth int) string {
+	return fmt.Sprintf("find %s -mindepth %d -maxdepth %d -printf '%%y %%s %%T@ %%P\\n'", dir, minDepth, maxDepth)
+}
+
+type foundEntry struct {
+	dir   bool
+	size  int64
+	mtime time.Time
+	rel   string
+}
+
+// parseFound reads findLine's output. A line it can't read is an error: the listing is then not read.
+func parseFound(out []byte) ([]foundEntry, error) {
+	var es []foundEntry
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			continue
+		}
+		f := strings.SplitN(line, " ", 4)
+		if len(f) != 4 || (f[0] != "d" && f[0] != "f") {
+			return nil, fmt.Errorf("a listing line has %d fields", len(f))
+		}
+		size, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("a listing line's size: %w", err)
+		}
+		t, err := parseEpoch(f[2])
+		if err != nil {
+			return nil, err
+		}
+		es = append(es, foundEntry{dir: f[0] == "d", size: size, mtime: t, rel: f[3]})
+	}
+	return es, sc.Err()
+}
+
+// parseEpoch reads find's %T@: seconds since the epoch with a fraction.
+func parseEpoch(s string) (time.Time, error) {
+	sec, frac, _ := strings.Cut(s, ".")
+	n, err := strconv.ParseInt(sec, 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("a listing line's time: %w", err)
+	}
+	var ns int64
+	if frac != "" {
+		if len(frac) > 9 {
+			frac = frac[:9]
+		}
+		for len(frac) < 9 {
+			frac += "0"
+		}
+		if ns, err = strconv.ParseInt(frac, 10, 64); err != nil {
+			return time.Time{}, fmt.Errorf("a listing line's time: %w", err)
+		}
+	}
+	return time.Unix(n, ns).UTC(), nil
+}
+
+// runStaging runs one command of the inventory under its own timeout.
+func (b *Batch) runStaging(ctx context.Context, line string) (Result, error) {
+	return b.runner.Run(ctx, Command{Line: line, Timeout: provider.StagingCommandTimeout})
+}
+
+// listDir runs findLine on stagingDir/rel. A directory that isn't there lists nothing: find's failure is told from a
+// missing directory by a test -d of its own.
+func (b *Batch) listDir(ctx context.Context, staging, rel string, minDepth, maxDepth int) ([]foundEntry, error) {
+	dir := staging + "/" + rel
+	res, err := b.runStaging(ctx, findLine(dir, minDepth, maxDepth))
+	if err != nil {
+		return nil, fmt.Errorf("list %s/: %w", rel, err)
+	}
+	if res.ExitCode != 0 {
+		t, err := b.runStaging(ctx, "test -d "+dir)
+		if err == nil && t.ExitCode == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list %s/: exit %d", rel, res.ExitCode)
+	}
+	return parseFound(res.Stdout)
+}
+
+// ListStaged implements provider.Batch: images/ and the builds to depth 1, checkpoints/ to the revision's depth and
+// its files, alloc/ to depth 1, then one du -sk of every item. Lock files are not items; the agent's temporary and
+// moved-aside names, and names the layout doesn't have, are listed unrecognised.
+func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
+	paths, err := b.Paths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s := paths.Staging
+	var items []provider.StagedItem
+	add := func(it provider.StagedItem) { items = append(items, it) }
+
+	imgs, err := b.listDir(ctx, s, agentapi.ImagesDir, 1, 1)
+	if err != nil {
+		return nil, err
+	}
+	sidecars := map[string]foundEntry{}
+	images := map[string]bool{}
+	for _, e := range imgs {
+		if m := stagedImageName.FindStringSubmatch(e.rel); m != nil {
+			images[m[1]] = true
+		}
+		if m := stagedSidecar.FindStringSubmatch(e.rel); m != nil && !e.dir {
+			sidecars[e.rel] = e
+		}
+	}
+	for _, e := range imgs {
+		rel := agentapi.ImagesDir + "/" + e.rel
+		switch m := stagedImageName.FindStringSubmatch(e.rel); {
+		case m != nil && (m[2] == "sandbox") == e.dir:
+			format := agentapi.ImageFormatSIF
+			sidecar := e.rel + ".sha256"
+			if m[2] == "sandbox" {
+				format, sidecar = agentapi.ImageFormatSandbox, e.rel+".manifest"
+			}
+			at := e.mtime
+			if sc, ok := sidecars[sidecar]; ok {
+				at = sc.mtime
+			}
+			add(provider.StagedItem{Kind: provider.StagedImage, Path: rel, Key: "sha256:" + m[1], ImageFormat: format, Digest: "sha256:" + m[1], StagedAt: at})
+		case stagedSidecar.MatchString(e.rel) && !e.dir:
+			m := stagedSidecar.FindStringSubmatch(e.rel)
+			if images[m[1]] {
+				continue // the record of an image listed above
+			}
+			format := agentapi.ImageFormatSIF
+			if strings.HasPrefix(m[2], "sandbox") {
+				format = agentapi.ImageFormatSandbox
+			}
+			add(provider.StagedItem{Kind: provider.StagedSidecar, Path: rel, Key: rel, ImageFormat: format, Digest: "sha256:" + m[1], StagedAt: e.mtime})
+		case stagedImageLock.MatchString(e.rel) && !e.dir:
+			// The agent's lock: never an item, never removed.
+		case stagedAsideName.MatchString(e.rel):
+			add(provider.StagedItem{Kind: provider.StagedAside, Path: rel, Key: rel, StagedAt: e.mtime})
+		default:
+			add(provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime})
+		}
+	}
+
+	ckpts, err := b.listDir(ctx, s, agentapi.CheckpointsDir, 3, 4)
+	if err != nil {
+		return nil, err
+	}
+	revs := map[string]foundEntry{}
+	files := map[string]int{} // a revision directory's entries besides its lock
+	for _, e := range ckpts {
+		parts := strings.Split(e.rel, "/")
+		switch len(parts) {
+		case 3:
+			revs[e.rel] = e
+		case 4:
+			if parts[3] != agentapi.CheckpointLockName {
+				files[strings.Join(parts[:3], "/")]++
+			}
+		}
+	}
+	revNames := make([]string, 0, len(revs))
+	for r := range revs {
+		revNames = append(revNames, r)
+	}
+	sort.Strings(revNames)
+	for _, r := range revNames {
+		e := revs[r]
+		parts := strings.Split(r, "/")
+		repo, rev := parts[0]+"/"+parts[1], parts[2]
+		rel := agentapi.CheckpointsDir + "/" + r
+		switch {
+		case !e.dir || !agentapi.CheckpointRepositoryForm.MatchString(repo) || !agentapi.CheckpointRevisionForm.MatchString(rev):
+			add(provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime})
+		case files[r] == 0:
+			// Only its lock: a pruned checkpoint whose directory the agent's lock keeps. No item.
+		default:
+			add(provider.StagedItem{Kind: provider.StagedCheckpoint, Path: rel, Key: repo + "@" + rev, Repository: repo, Revision: rev, StagedAt: e.mtime})
+		}
+	}
+
+	for _, kind := range []string{provider.BuildAgent, provider.BuildFrpc, provider.BuildEnvoy} {
+		es, err := b.listDir(ctx, s, kind, 1, 1)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range es {
+			rel := kind + "/" + e.rel
+			if e.dir && hex64.MatchString(e.rel) {
+				add(provider.StagedItem{Kind: provider.StagedBuild, Path: rel, Key: kind + "/" + e.rel, BuildKind: kind, Digest: e.rel, StagedAt: e.mtime})
+			} else {
+				add(provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime})
+			}
+		}
+	}
+
+	allocs, err := b.listDir(ctx, s, "alloc", 1, 1)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range allocs {
+		rel := "alloc/" + e.rel
+		if e.dir && CheckValue("tag", e.rel) == nil && !strings.Contains(e.rel, "..") {
+			add(provider.StagedItem{Kind: provider.StagedAllocation, Path: rel, Key: e.rel, Tag: e.rel, StagedAt: e.mtime})
+		} else {
+			add(provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime})
+		}
+	}
+
+	if err := b.stagedSizes(ctx, s, items); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Path < items[j].Path })
+	return items, nil
+}
+
+// stagedSizes fills each item's SizeKiB from one du -sk of every item's path. An item that went between the listing
+// and du keeps -1.
+func (b *Batch) stagedSizes(ctx context.Context, staging string, items []provider.StagedItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	args := make([]string, len(items))
+	for i := range items {
+		items[i].SizeKiB = -1
+		if err := checkRelPath(items[i].Path); err != nil {
+			return fmt.Errorf("%w: a listed path is outside the staging layout", provider.ErrInvalidRequest)
+		}
+		args[i] = staging + "/" + items[i].Path
+	}
+	res, err := b.runStaging(ctx, "du -sk "+strings.Join(args, " "))
+	if err != nil {
+		return fmt.Errorf("disk use of the staged items: %w", err)
+	}
+	if res.ExitCode != 0 && res.ExitCode != 1 { // 1: a path went since the listing
+		return fmt.Errorf("disk use of the staged items: exit %d", res.ExitCode)
+	}
+	sizes := map[string]int64{}
+	sc := bufio.NewScanner(bytes.NewReader(res.Stdout))
+	for sc.Scan() {
+		kib, p, ok := strings.Cut(sc.Text(), "\t")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(kib, 10, 64)
+		if err != nil {
+			return fmt.Errorf("disk use of the staged items: %w", err)
+		}
+		sizes[p] = n
+	}
+	for i := range items {
+		if n, ok := sizes[staging+"/"+items[i].Path]; ok {
+			items[i].SizeKiB = n
+		}
+	}
+	return nil
+}
+
+// stagedPath rebuilds an item's path from its typed key, through the layout's own helpers, and checks it is the path
+// listed: a removal never takes a path from its caller.
+func stagedPath(it provider.StagedItem) (string, error) {
+	var want string
+	switch it.Kind {
+	case provider.StagedImage:
+		if !hex64.MatchString(strings.TrimPrefix(it.Digest, "sha256:")) || !strings.HasPrefix(it.Digest, "sha256:") {
+			return "", fmt.Errorf("%w: an image's digest", provider.ErrInvalidRequest)
+		}
+		want = agentapi.StagedImagePath(it.Digest, it.ImageFormat)
+	case provider.StagedSidecar:
+		if !hex64.MatchString(strings.TrimPrefix(it.Digest, "sha256:")) {
+			return "", fmt.Errorf("%w: a sidecar's digest", provider.ErrInvalidRequest)
+		}
+		want = agentapi.StagedImagePath(it.Digest, it.ImageFormat) + ".sha256"
+		if it.ImageFormat == agentapi.ImageFormatSandbox {
+			want = agentapi.StagedImagePath(it.Digest, it.ImageFormat) + ".manifest"
+		}
+	case provider.StagedCheckpoint:
+		if !agentapi.CheckpointRepositoryForm.MatchString(it.Repository) || !agentapi.CheckpointRevisionForm.MatchString(it.Revision) {
+			return "", fmt.Errorf("%w: a checkpoint's repository or revision", provider.ErrInvalidRequest)
+		}
+		want = agentapi.StagedCheckpointDir(it.Repository, it.Revision)
+	case provider.StagedBuild:
+		if (it.BuildKind != provider.BuildAgent && it.BuildKind != provider.BuildFrpc && it.BuildKind != provider.BuildEnvoy) || !hex64.MatchString(it.Digest) {
+			return "", fmt.Errorf("%w: a build's kind or digest", provider.ErrInvalidRequest)
+		}
+		want = it.BuildKind + "/" + it.Digest
+	case provider.StagedAside:
+		if !strings.HasPrefix(it.Path, agentapi.ImagesDir+"/") || !stagedAsideName.MatchString(path.Base(it.Path)) || path.Dir(it.Path) != agentapi.ImagesDir {
+			return "", fmt.Errorf("%w: an aside copy's name", provider.ErrInvalidRequest)
+		}
+		want = it.Path
+	default:
+		return "", fmt.Errorf("%w: a %s item is not removed here", provider.ErrInvalidRequest, it.Kind)
+	}
+	if want != it.Path {
+		return "", fmt.Errorf("%w: the item's path is not its key's", provider.ErrInvalidRequest)
+	}
+	return want, nil
+}
+
+// RemoveStaged implements provider.Batch. It first reads the item's copy again (its staged-at time and its disk use,
+// as ListStaged read them) and removes nothing when it differs. Then, under the agent's lock where the item has one
+// (flock -w, the wait bounded; a file system without flock support refuses), it removes the item and no lock file:
+//   - an image: renamed aside (images/.pruned-<hex>-<nonce>) and its record removed under images/.<hex>.lock, then
+//     the aside copy made writable (a sandbox tree may hold read-only directories) and removed;
+//   - a checkpoint: every entry of its revision directory but the lock, under the lock, the directory and lock kept;
+//   - a sidecar: removed under its image's lock only while no image is there;
+//   - a build or an aside copy: removed whole;
+//   - an Allocation's directory: RemoveAllocationFiles.
+func (b *Batch) RemoveStaged(ctx context.Context, it provider.StagedItem) error {
+	if it.Kind == provider.StagedAllocation {
+		if it.Path != agentapi.AllocationDir(it.Tag) || it.Key != it.Tag {
+			return fmt.Errorf("%w: the item's path is not its tag's", provider.ErrInvalidRequest)
+		}
+		if err := b.checkStagedCopy(ctx, it); err != nil {
+			return err
+		}
+		return b.RemoveAllocationFiles(ctx, it.Tag)
+	}
+	rel, err := stagedPath(it)
+	if err != nil {
+		return err
+	}
+	paths, err := b.Paths(ctx)
+	if err != nil {
+		return err
+	}
+	s := paths.Staging
+	abs := s + "/" + rel
+	if err := b.checkStagedCopy(ctx, it); err != nil {
+		return err
+	}
+	switch it.Kind {
+	case provider.StagedImage:
+		sidecar := abs + ".sha256"
+		if it.ImageFormat == agentapi.ImageFormatSandbox {
+			sidecar = abs + ".manifest"
+		}
+		aside := s + "/" + agentapi.ImagesDir + "/.pruned-" + strings.TrimPrefix(it.Digest, "sha256:") + "-" + nonce()
+		if err := b.underLock(ctx, s+"/"+agentapi.StagedImageLockPath(it.Digest), "mv -fT "+abs+" "+aside+" && rm -f "+sidecar); err != nil {
+			return err
+		}
+		return b.removeAside(ctx, aside)
+	case provider.StagedCheckpoint:
+		res, err := b.runStaging(ctx, findLine(abs, 1, 1))
+		if err != nil {
+			return fmt.Errorf("list the checkpoint's files: %w", err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("list the checkpoint's files: exit %d", res.ExitCode)
+		}
+		es, err := parseFound(res.Stdout)
+		if err != nil {
+			return err
+		}
+		var victims []string
+		for _, e := range es {
+			if e.rel == agentapi.CheckpointLockName {
+				continue
+			}
+			if CheckValue("name", e.rel) != nil || strings.Contains(e.rel, "/") || strings.Contains(e.rel, "..") {
+				return fmt.Errorf("%w: a checkpoint holds a name outside the safe characters", provider.ErrInvalidRequest)
+			}
+			victims = append(victims, abs+"/"+e.rel)
+		}
+		if len(victims) == 0 {
+			return nil
+		}
+		return b.underLock(ctx, abs+"/"+agentapi.CheckpointLockName, "rm -rf "+strings.Join(victims, " "))
+	case provider.StagedSidecar:
+		img := s + "/" + agentapi.StagedImagePath(it.Digest, it.ImageFormat)
+		err := b.underLock(ctx, s+"/"+agentapi.StagedImageLockPath(it.Digest), "test ! -e "+img+" && rm -f "+abs)
+		var exit *stagedExit
+		if errors.As(err, &exit) && exit.code == 1 {
+			return fmt.Errorf("%w: its image is there now", provider.ErrStagedChanged)
+		}
+		return err
+	case provider.StagedAside:
+		return b.removeAside(ctx, abs)
+	case provider.StagedBuild:
+		res, err := b.runStaging(ctx, removeTreeLine(abs))
+		if err != nil {
+			return fmt.Errorf("remove the build: %w", err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("remove the build: exit %d", res.ExitCode)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: a %s item is not removed here", provider.ErrInvalidRequest, it.Kind)
+}
+
+// stagedExit is a locked command's own non-zero exit.
+type stagedExit struct{ code int }
+
+func (e *stagedExit) Error() string { return fmt.Sprintf("exit %d", e.code) }
+
+// underLock runs line under the lock file with flock -w; a wait that runs out is ErrStagedLocked, and a file system
+// without flock support is ErrStagedNoLock. The line is run by sh -c, its words in the safe characters.
+func (b *Batch) underLock(ctx context.Context, lock, line string) error {
+	cmd := fmt.Sprintf("flock -E %d -w %d %s sh -c '%s'", stagedLockBusy, stagedLockWait, lock, line)
+	res, err := b.runStaging(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("remove under the agent's lock: %w", err)
+	}
+	switch {
+	case res.ExitCode == 0:
+		return nil
+	case res.ExitCode == stagedLockBusy:
+		return provider.ErrStagedLocked
+	case bytes.Contains(res.Stderr, []byte("Function not implemented")), bytes.Contains(res.Stderr, []byte("Operation not supported")):
+		return provider.ErrStagedNoLock
+	}
+	return &stagedExit{code: res.ExitCode}
+}
+
+// removeAside makes an aside copy writable and removes it.
+func (b *Batch) removeAside(ctx context.Context, abs string) error {
+	res, err := b.runStaging(ctx, "chmod -R u+w "+abs+" && rm -rf "+abs)
+	if err != nil {
+		return fmt.Errorf("remove the copy moved aside: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("remove the copy moved aside: exit %d", res.ExitCode)
+	}
+	return nil
+}
+
+// checkStagedCopy reads the item's staged-at time and disk use again, as ListStaged read them (for an image, its
+// record's time when it has one), and is ErrStagedChanged when either differs or the item is gone.
+func (b *Batch) checkStagedCopy(ctx context.Context, it provider.StagedItem) error {
+	paths, err := b.Paths(ctx)
+	if err != nil {
+		return err
+	}
+	abs := paths.Staging + "/" + it.Path
+	at, ok, err := b.stagedTime(ctx, abs)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: it is gone", provider.ErrStagedChanged)
+	}
+	if it.Kind == provider.StagedImage {
+		sidecar := abs + ".sha256"
+		if it.ImageFormat == agentapi.ImageFormatSandbox {
+			sidecar = abs + ".manifest"
+		}
+		if t, found, err := b.stagedTime(ctx, sidecar); err != nil {
+			return err
+		} else if found {
+			at = t
+		}
+	}
+	res, err := b.runStaging(ctx, "du -sk "+abs)
+	if err != nil {
+		return fmt.Errorf("read the item again: %w", err)
+	}
+	kib := int64(-1)
+	if res.ExitCode == 0 {
+		f, _, _ := strings.Cut(string(res.Stdout), "\t")
+		if kib, err = strconv.ParseInt(strings.TrimSpace(f), 10, 64); err != nil {
+			return fmt.Errorf("read the item again: %w", err)
+		}
+	}
+	if !at.Equal(it.StagedAt) || kib != it.SizeKiB {
+		return fmt.Errorf("%w: staged %s, %d KiB now; %s, %d KiB listed", provider.ErrStagedChanged,
+			at.Format(time.RFC3339Nano), kib, it.StagedAt.Format(time.RFC3339Nano), it.SizeKiB)
+	}
+	return nil
+}
+
+// stagedTime is one entry's modification time; found is false when it isn't there.
+func (b *Batch) stagedTime(ctx context.Context, abs string) (time.Time, bool, error) {
+	res, err := b.runStaging(ctx, findLine(abs, 0, 0))
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("read the item again: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return time.Time{}, false, nil
+	}
+	es, err := parseFound(res.Stdout)
+	if err != nil || len(es) != 1 {
+		return time.Time{}, false, fmt.Errorf("read the item again: %d entries", len(es))
+	}
+	return es[0].mtime, true, nil
+}
+
+func nonce() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}

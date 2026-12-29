@@ -15,8 +15,8 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
-// lockName is the checkpoint directory's lock file (lock.go).
-const lockName = ".hpcburst-stage.lock"
+// lockName is the checkpoint directory's lock file (lock.go), which the staging prune shares (agentapi).
+const lockName = agentapi.CheckpointLockName
 
 // Checkpoint implements agent.Stager.
 //

@@ -62,6 +62,15 @@ var commands = map[string]command{
 	"mv":        (*shell).mv,
 	"rm":        (*shell).rm,
 	"test":      (*shell).test,
+	"find":      (*shell).find,
+	"du":        (*shell).du,
+}
+
+// The two commands that run other commands, flock and sh -c, are added at init: in the table's literal they would
+// refer to it through shell.run, an initialization cycle.
+func init() {
+	commands["flock"] = (*shell).flock
+	commands["sh"] = (*shell).shC
 }
 
 // execLine runs the commands of one line with mu held (srun lets go of it
