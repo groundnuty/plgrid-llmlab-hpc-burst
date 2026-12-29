@@ -8,6 +8,7 @@ package e2e
 
 import (
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 )
 
 // Two agents, A and B, get the same decisions on every row of the matrix. The admin gets every row
@@ -175,6 +177,9 @@ func TestAgentRealRequests(t *testing.T) {
 // the cluster, with what the issue says written here.
 func TestAgentRolesAreBoundToTheGroupAndNoOneElse(t *testing.T) {
 	newAgents(t, "agent-a", "agent-b")
+	// The agents' read of the front's routing record, as up and upgrade install it once hpcburst-system exists (beta, #834).
+	ensureRoutingNamespace(t)
+	must(t, launcher.InstallFrontRouting(bg(), cfg, io.Discard), "the launcher's step for the routing record")
 	wantSubjects := []rbacv1.Subject{{APIGroup: "rbac.authorization.k8s.io", Kind: "Group", Name: agentsGroup}}
 
 	var crbs rbacv1.ClusterRoleBindingList
@@ -204,9 +209,10 @@ func TestAgentRolesAreBoundToTheGroupAndNoOneElse(t *testing.T) {
 		}
 	}
 	for role, who := range map[string][]string{
-		"hpcburst-agent-read": {"ClusterRoleBinding hpcburst-agent-read"},
-		"hpcburst-agent":      {"ClusterRoleBinding hpcburst-agent"},
-		"hpcburst-operator":   nil,
+		"hpcburst-agent-read":         {"ClusterRoleBinding hpcburst-agent-read"},
+		"hpcburst-agent":              {"ClusterRoleBinding hpcburst-agent"},
+		"hpcburst-operator":           nil,
+		"hpcburst-front-routing-read": {"RoleBinding hpcburst-system/ hpcburst-front-routing-read"},
 	} {
 		if !slices.Equal(bound[role], who) {
 			t.Errorf("%s is bound by %v, want %v", role, bound[role], who)

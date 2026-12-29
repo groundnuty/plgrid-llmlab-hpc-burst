@@ -81,6 +81,9 @@ type Options struct {
 	KeysReload <-chan os.Signal
 	// keySetHook, set by tests only, sees the key set before the reloads start, to set its hooks.
 	keySetHook func(*clientKeySet)
+	// noRoutingRecord, set by tests only, runs no routing record writer with the Lease: a test that counts the timers
+	// of the fake clock to follow the keeper's beats sets it, since the writer's debounce and refresh are timers too.
+	noRoutingRecord bool
 }
 
 // stopFunc is stopServing's signature, for Options.stop.
@@ -112,6 +115,10 @@ type Front struct {
 	// keys is the client keys in force and their reloads, for /healthz's keys member; nil in a
 	// Front a test builds without Run.
 	keys *clientKeySet
+	// RunID is the run ID drawn at the start (newRunID): the annotation the Lease keeper writes when it first takes the
+	// Lease, and the ID the routing record carries until a retake after a loss draws another (leaseKeeper.beat; HBEP-5,
+	// Request path, The routing record).
+	RunID string
 }
 
 // Run starts the front and serves until ctx ends: it reads its keys, opens
@@ -198,6 +205,22 @@ func Run(ctx context.Context, o Options) error {
 	metrics.enableUsageLog(fwd)
 	router := NewRouter(cfg, o.Clock, o.Transports, o.Recorder, o.Log, metrics)
 	defer router.closePins()
+	// The run ID, drawn once for this start: the Lease keeper writes it on the heartbeat Lease and the routing record
+	// carries it (HBEP-5, Request path, The routing record).
+	runID := newRunID()
+	var recorder *recordWriter
+	var keeper *leaseKeeper
+	if o.Kube != nil {
+		keeper = newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log, runID)
+	}
+	if keeper != nil && !o.noRoutingRecord {
+		// The routing record's writer hears of each change of the view from the router's first rebuild on; it writes
+		// only while the keeper holds the Lease, checked under the keeper's lock (leaseKeeper.heldContext).
+		recorder = newRecordWriter(o.Kube, o.Clock, o.Log, keeper.heldContext, router.routingEntries)
+		router.mu.Lock() // a registration may already rebuild the view on another goroutine (Router.markDirty)
+		router.onRecord = recorder.changed
+		router.mu.Unlock()
+	}
 	watch, err := startWatch(ctx, o, router)
 	if err != nil {
 		return err
@@ -208,7 +231,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	proxy := NewProxy(ProxyOptions{Config: cfg, Host: o.Host, Clock: o.Clock, Router: router, Transports: o.Transports, Keys: keys, Sink: sink, Metrics: metrics, Log: o.Log, Records: records})
 	proxy.keySet = keySet
-	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel, keys: keySet}
+	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel, keys: keySet, RunID: runID}
 	if o.KeysReload != nil {
 		// The reloads run until Run returns, and Run waits for the loop, so nothing outlives it.
 		if o.keySetHook != nil {
@@ -255,13 +278,22 @@ func Run(ctx context.Context, o Options) error {
 	}
 	o.Log.Info("front serving", "client", f.Client.String(), "dialHome", f.Dial.String(), "mode", o.Mode)
 	if o.Kube != nil {
-		// The heartbeat Lease, and with it the ObservationGap of a restart.
-		// It stops with ctx, and Run waits for it so nothing outlives Run.
-		var keeper sync.WaitGroup
-		keeper.Add(1)
+		// The heartbeat Lease, and with it the ObservationGap of a restart, and
+		// the routing record, written while the front holds the Lease. Both stop
+		// with ctx, and Run waits for them so nothing outlives Run.
+		var keeping sync.WaitGroup
+		k := keeper
+		if recorder != nil {
+			k.onTake = recorder.taken
+			keeping.Add(1)
+			go func() {
+				defer keeping.Done()
+				recorder.run(ctx)
+			}()
+		}
+		keeping.Add(1)
 		go func() {
-			defer keeper.Done()
-			k := newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log)
+			defer keeping.Done()
 			k.onHeld = func() {
 				router.flushUsageEvent()
 				// The probe's heartbeat is judged here, apart from its loop.
@@ -271,7 +303,7 @@ func Run(ctx context.Context, o Options) error {
 			}
 			k.run(ctx)
 		}()
-		defer keeper.Wait()
+		defer keeping.Wait()
 	}
 	if o.Ready != nil {
 		o.Ready(f)

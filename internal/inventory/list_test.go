@@ -124,6 +124,16 @@ func TestTheFullViewOfANamespaceIsWrittenByHand(t *testing.T) {
 			{Namespace: "team", Name: "op-wait", ModelDeployment: "md-alice", Action: "Scale", PlanID: inventory.Text("plan-1"), Owner: alice},
 		},
 	}
+	// The fixture holds no routing record (routing_test.go has those): the front's routing is not known, with the reason,
+	// for the record, each deployment and each Instance, and the inventory does not fail.
+	absent := inventory.Unknown("the front's routing record is absent")
+	want.RoutingRecord = absent
+	for i := range want.ModelDeployments {
+		want.ModelDeployments[i].EligibleInstances = absent
+	}
+	for i := range want.Instances {
+		want.Instances[i].Routing = absent
+	}
 	got := list(t, inventory.Options{Namespace: "team"})
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the inventory differs from the rows written by hand.\ngot:\n%s\nwant:\n%s", asJSON(t, got), asJSON(t, want))

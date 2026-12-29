@@ -6,8 +6,9 @@ package rbac
 import _ "embed"
 
 // Agents is agents.yaml: the namespace the agents' ServiceAccounts live in, the ClusterRoles that
-// bound them (hpcburst-agent in its wide form, with the writes the admission policies bound), and the
-// two ClusterRoleBindings that give two of those roles to the agents' group.
+// bound them (hpcburst-agent in its wide form, with the writes the admission policies bound), the
+// two ClusterRoleBindings that give two of those roles to the agents' group, and the Role and
+// RoleBinding of hpcburst-system by which that group reads the front's routing record (beta, #834).
 //
 //go:embed agents.yaml
 var Agents []byte

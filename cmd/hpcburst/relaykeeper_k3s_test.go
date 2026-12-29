@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/relaykeeper"
@@ -73,6 +74,25 @@ func (h *host) runningAllocation(name string) {
 	got.Object["status"] = withStatus["status"]
 	if _, err := res.UpdateStatus(h.t.Context(), got, metav1.UpdateOptions{}); err != nil {
 		h.t.Fatalf("set the Allocation Running: %v", err)
+	}
+}
+
+// pendingAllocation makes an Allocation whose deletion stays pending: created with a finalizer no controller removes,
+// then deleted, so its deletionTimestamp is set.
+func (h *host) pendingAllocation(name string) {
+	h.t.Helper()
+	h.runningAllocation(name)
+	res := h.clients().dyn.Resource(v1alpha1.GroupVersion.WithResource("allocations")).Namespace("default")
+	patch := []byte(`{"metadata":{"finalizers":["test.hpcburst.groundnuty.github.io/hold"]}}`)
+	if _, err := res.Patch(h.t.Context(), name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		h.t.Fatalf("add the finalizer: %v", err)
+	}
+	if err := res.Delete(h.t.Context(), name, metav1.DeleteOptions{}); err != nil {
+		h.t.Fatalf("delete the Allocation: %v", err)
+	}
+	got, err := res.Get(h.t.Context(), name, metav1.GetOptions{})
+	if err != nil || got.GetDeletionTimestamp() == nil {
+		h.t.Fatalf("the Allocation's deletion is not pending: %v", err)
 	}
 }
 

@@ -10,8 +10,14 @@ import (
 	"time"
 
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 )
@@ -46,6 +52,7 @@ func invAlloc(m metav1.ObjectMeta, md, provider string, hardEnd time.Time, pol *
 }
 
 func invInst(m metav1.ObjectMeta, allocation string) *v1alpha1.Instance {
+	m.UID = types.UID("uid-" + m.Name) // as the API server gives one: the routing record names an Instance by it
 	in := &v1alpha1.Instance{ObjectMeta: m}
 	in.Spec.AllocationRef = v1alpha1.ObjectReference{Name: allocation}
 	in.Status.Phase = v1alpha1.InstanceReady
@@ -102,6 +109,30 @@ func invWorld() []client.Object {
 		invOp("team", "op-wait", "md-alice", userA, v1alpha1.OperationPhaseAwaitingApproval, "plan-1"),
 		invOp("team", "op-planned", "md-alice", userA, v1alpha1.OperationPhasePlanned, "plan-0"),
 		invOp("other", "op-other", "md-other", userB, v1alpha1.OperationPhaseAwaitingApproval, "plan-2"),
+
+		// The front's routing record (beta; #834), written 60 s before the command's clock, and its heartbeat Lease, renewed
+		// 10 s before it, of the same run: inst-a1 is an eligible member, inst-old a member that is not eligible, as it has
+		// no healthy worker, and paused too.
+		invRecord(t0.Add(30*time.Second),
+			`{"namespace":"team","uid":"uid-inst-a1","name":"inst-a1","deployment":"md-alice","member":true,"eligible":true,"paused":false,"reason":""}`,
+			`{"namespace":"team","uid":"uid-inst-old","name":"inst-old","deployment":"md-old","member":true,"eligible":false,"paused":true,"reason":"no_healthy_worker"}`),
+		invLease(t0.Add(80 * time.Second)),
+	}
+}
+
+// invRun is the run ID of the record and the Lease of invWorld.
+const invRunID = "0123456789abcdef0123456789abcdef"
+
+func invRecord(written time.Time, entries ...string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "hpcburst-system", Name: "hpcburst-front-routing"},
+		Data: map[string]string{"record.json": `{"run":"` + invRunID + `","written":"` + written.UTC().Format(time.RFC3339) + `","instances":[` + strings.Join(entries, ",") + `]}`}}
+}
+
+func invLease(renewed time.Time) *coordinationv1.Lease {
+	d := int32(30)
+	return &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hpcburst-system", Name: "front", Annotations: map[string]string{"hpcburst.groundnuty.github.io/front-run": invRunID}},
+		Spec:       coordinationv1.LeaseSpec{LeaseDurationSeconds: &d, RenewTime: &metav1.MicroTime{Time: renewed}},
 	}
 }
 
@@ -286,4 +317,50 @@ func (f failingLists) List(ctx context.Context, list client.ObjectList, opts ...
 		return errors.New("boom")
 	}
 	return f.Client.List(ctx, list, opts...)
+}
+
+// The command's PRODUCTION client scheme holds the two kinds the inventory gets for the front's routing (beta; #834): a
+// client refuses a Get of a kind its scheme lacks before sending it, and the inventory would then say "not known" for
+// ever with exit 0. The tests' fake clients are built on this same scheme (newWorld), so this pins it for both.
+func TestTheCallersSchemeRecognizesTheRoutingRecordAndTheLease(t *testing.T) {
+	s, err := scheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gvk := range []schema.GroupVersionKind{
+		{Group: "", Version: "v1", Kind: "ConfigMap"},
+		{Group: "coordination.k8s.io", Version: "v1", Kind: "Lease"},
+	} {
+		if !s.Recognizes(gvk) {
+			t.Errorf("the command's scheme does not recognize %s", gvk)
+		}
+	}
+}
+
+// A routing record the caller may not read, or whose read fails, is "not known" with the reason, and the inventory
+// still lists everything else and exits 0 (HBEP-10, Inventory: "a refusal or a failed read is "not known", and never
+// fails the inventory").
+func TestInventoryARoutingRecordItCannotReadIsNotKnownAndExitsZero(t *testing.T) {
+	for _, c := range []struct {
+		name, want string
+		err        error
+	}{
+		{"refused", "front routing record: unknown (the caller may not read the front's routing record)",
+			apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "hpcburst-front-routing", errors.New("RBAC"))},
+		{"failed", "front routing record: unknown (the front's routing record could not be read (the API server is away))", errors.New("the API server is away")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t, invWorld(), interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok {
+					return c.err
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			}})
+			w.now = t0.Add(90 * time.Second)
+			if code := w.run("", "inventory"); code != exitOK {
+				t.Fatalf("exit %d, want 0; stderr %q", code, w.errs.String())
+			}
+			contains(t, c.name, w.out.String(), c.want, "team/md-alice:", "team/inst-a1:", "    routing: unknown (", "ready 1, eligible unknown (")
+		})
+	}
 }

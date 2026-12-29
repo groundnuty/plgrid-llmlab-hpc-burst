@@ -33,7 +33,8 @@ const (
 
 // List reads the inventory through c and returns its rows. It reads and never writes: c is a Reader, so
 // nothing here can create, update, patch or delete. now is the command's clock, read once by the caller;
-// every age counts from it.
+// every age counts from it. A failed list fails it; the front's routing record and its Lease, which it gets
+// by name, are "not known" when they cannot be read, and never fail it (routing.go).
 //
 // With Options.Owner it selects by owner (docs/agent-cli.md). Allocations and Instances are selected by
 // the label owner-hash, as a label selector the API server applies. ModelDeployments are selected by the
@@ -80,6 +81,10 @@ func List(ctx context.Context, c client.Reader, o Options, now time.Time) (*Inve
 	if o.AllNamespaces {
 		inv.Scope.Namespace = ""
 	}
+	// The front's routing record and its heartbeat Lease, each read by name; what cannot be read is a reason, never a
+	// failure of the inventory.
+	rt := readRouting(ctx, c, now)
+	inv.RoutingRecord = rt.row()
 	maxIdles := profileMaxIdles(provs.Items, profs.Items)
 	// Whether an Allocation hosts an Instance is read from every Instance in scope, never from the owner's selection
 	// alone: an Instance that predates the owner label is not in that selection, and an Allocation of the owner's
@@ -110,10 +115,14 @@ func List(ctx context.Context, c client.Reader, o Options, now time.Time) (*Inve
 		if o.Owner != "" && md.Annotations[v1alpha1.AnnotationOwner] != o.Owner {
 			continue
 		}
-		inv.ModelDeployments = append(inv.ModelDeployments, deploymentRow(md, uses[key(md.Namespace, md.Name)]))
+		row := deploymentRow(md, uses[key(md.Namespace, md.Name)])
+		row.EligibleInstances = rt.eligible(md)
+		inv.ModelDeployments = append(inv.ModelDeployments, row)
 	}
 	for i := range insts.Items {
-		inv.Instances = append(inv.Instances, instanceRow(&insts.Items[i]))
+		row := instanceRow(&insts.Items[i])
+		row.Routing = rt.instance(&insts.Items[i])
+		inv.Instances = append(inv.Instances, row)
 	}
 	for i := range provs.Items {
 		inv.Providers = append(inv.Providers, providerRow(&provs.Items[i], now))

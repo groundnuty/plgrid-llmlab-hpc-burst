@@ -45,6 +45,7 @@ type lkFix struct {
 	rec    *MemoryRecorder
 	ref    *leaseRef
 	logs   *syncBuffer
+	run    string // the run ID the keeper writes
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -60,7 +61,7 @@ func newLkFix(t *testing.T, prior *coordinationv1.Lease, reactors ...func(*kubef
 	for _, r := range reactors {
 		r(cs)
 	}
-	f := &lkFix{t: t, cs: cs, clk: clock.NewFake(t0), rec: &MemoryRecorder{}, ref: &leaseRef{}, logs: &syncBuffer{}, done: make(chan struct{})}
+	f := &lkFix{t: t, cs: cs, clk: clock.NewFake(t0), rec: &MemoryRecorder{}, ref: &leaseRef{}, logs: &syncBuffer{}, run: newRunID(), done: make(chan struct{})}
 	return f
 }
 
@@ -69,7 +70,7 @@ func (f *lkFix) start() {
 	log := slog.New(slog.NewTextHandler(f.logs, nil))
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
-	k := newLeaseKeeper(f.cs, f.clk, f.rec, f.ref, log)
+	k := newLeaseKeeper(f.cs, f.clk, f.rec, f.ref, log, f.run)
 	go func() { defer close(f.done); k.run(ctx) }()
 	f.t.Cleanup(f.stop)
 }
@@ -359,7 +360,7 @@ func usageKeeper(t *testing.T, h *scFix, reactors ...func(*kubefake.Clientset)) 
 	clk := clock.NewFake(t0)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	k := newLeaseKeeper(cs, clk, h.rec, h.router.lease, discardLog())
+	k := newLeaseKeeper(cs, clk, h.rec, h.router.lease, discardLog(), newRunID())
 	k.onHeld = h.router.flushUsageEvent
 	go func() { defer close(done); k.run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })

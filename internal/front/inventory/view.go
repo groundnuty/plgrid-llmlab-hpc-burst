@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/routingrecord"
 )
 
 // Snapshot is the front's copy of the objects it reads.
@@ -61,6 +62,27 @@ type View struct {
 	// Problems are objects the build could not use, one sentence each, for
 	// the log. They carry names, never credentials.
 	Problems []string
+	// Routes is every Instance of the snapshot, sorted by Key, with its place in
+	// routing as the control plane decides it: the front's routing record, once
+	// the router adds its pauses (HBEP-5, Request path, The routing record).
+	Routes []*Route
+}
+
+// Route is one watched Instance's place in routing as the control plane decides
+// it. Member and Eligible are the build's own results for the Instance: whether
+// it is a member of its deployment's group, and the control plane's part of its
+// eligibility (Instance.Eligible). Reason is the first of HBEP-5's fixed list
+// that holds, computed condition by condition in that order (reasonOf), and
+// empty when none does; the router adds the last one, paused.
+type Route struct {
+	Key        string // namespace/name
+	Namespace  string
+	Name       string
+	UID        types.UID
+	Deployment string // the name of the ModelDeployment that controls it; "" when none does
+	Member     bool
+	Eligible   bool
+	Reason     routingrecord.Reason
 }
 
 // Model is everything attached to one model name.

@@ -213,6 +213,11 @@ func newOpsEnv(t *testing.T) *opsEnv {
 	if err := admin.c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: rigNS}}); err != nil {
 		t.Fatal(err)
 	}
+	// agents.yaml holds the agents' Role and RoleBinding in hpcburst-system for the front's routing record (beta; #834), which
+	// the launcher applies once it has made that namespace; this world makes it first, as up does before it installs them.
+	if err := admin.c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: v1alpha1.ControllerNamespace}}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
 	createManifests(ctx, t, cp.Config, rbac.Agents)
 	for _, m := range [][]byte{cfgadmission.CapacityGuard, cfgadmission.OwnerPin, cfgadmission.ApproverPin} {
 		createManifests(ctx, t, cp.Config, m)
