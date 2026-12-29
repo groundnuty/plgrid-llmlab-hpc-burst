@@ -76,7 +76,7 @@ func (s *Stager) Image(ctx context.Context, image, digest string, format agentap
 		return agent.ImageResult{}, stepFailed("creating the image directory under the staging directory", err)
 	}
 	hex := strings.TrimPrefix(digest, "sha256:")
-	lockPath := filepath.Join(dir, "."+hex+".lock")
+	lockPath := filepath.Join(s.c.StagingDir, filepath.FromSlash(agentapi.StagedImageLockPath(digest)))
 	s.removeStaleTemps(dir, hex, lockPath)
 
 	ok := agent.ImageResult{Path: final, Verified: true}

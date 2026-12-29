@@ -215,7 +215,7 @@ func (c AgentConfig) Validate() error {
 	if c.ProtocolVersion != ProtocolVersion {
 		bad("protocolVersion %q: want %q", c.ProtocolVersion, ProtocolVersion)
 	}
-	if len(c.Tag) > 56 || !tagForm.MatchString(c.Tag) {
+	if !IsTag(c.Tag) {
 		bad("tag %q is not a job tag, hb-<name>-<12 hex>, at most 56 characters", c.Tag)
 	}
 	if c.Mode == DialHomeHostDialed {
@@ -321,3 +321,7 @@ func loopbackHost(h string) bool {
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
 }
+
+// IsTag reports whether s is a job tag as v1alpha1.JobTag makes one: hb-<n>-<12 hex>, at most 56 characters. The
+// staging inventory recognises an Allocation's directory, alloc/<tag>, only by it (HBEP-11, What is staged).
+func IsTag(s string) bool { return len(s) <= 56 && tagForm.MatchString(s) }
