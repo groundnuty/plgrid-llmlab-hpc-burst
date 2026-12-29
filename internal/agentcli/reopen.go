@@ -33,9 +33,6 @@ type reopenView struct {
 	ModelDeployment string `json:"modelDeployment"`
 	// Written is true when this run wrote the annotation.
 	Written bool `json:"written"`
-	// Refused is true when the deployment cannot be reopened as it is: a serving window's end, which is final, or a
-	// spec.endTime that has passed. Why names the fix.
-	Refused bool `json:"refused"`
 	// Reopen is the annotation's value, the recorded end's time, when it names one.
 	Reopen string `json:"reopen,omitempty"`
 	Why    string `json:"why"`
@@ -62,19 +59,20 @@ func (rt *cli) reopen(ctx context.Context, o *options, name string, stdout, stde
 	}
 	now := rt.now().UTC()
 	v := reopenView{SchemaVersion: schemaVersion, ModelDeployment: ns + "/" + name}
+	// refused is the reason the deployment cannot be reopened as it is, with its fix: a refusal, on stderr with exit 1,
+	// as every refusal of these commands is (docs/agent-cli.md).
+	refused := ""
 	rec := md.Status.Ended
 	switch {
 	case rec == nil:
 		v.Why = "its end is not recorded: there is nothing to reopen, and nothing was written"
 	case rec.Reason == v1alpha1.EndRecordServingWindow:
-		v.Refused = true
-		v.Why = "its serving window ended at " + deploymentspec.FormatRecordedEnd(rec.Time.Time) +
+		refused = "its serving window ended at " + deploymentspec.FormatRecordedEnd(rec.Time.Time) +
 			", which is final: no reopen clears it; to serve again, delete it and apply the same YAML (the same deployment ID, so its staging is reused), or create a new ModelDeployment"
 	case md.Status.LastReopen != nil && md.Status.LastReopen.Time.Equal(rec.Time.Time):
 		v.Why = "its recorded end at " + deploymentspec.FormatRecordedEnd(rec.Time.Time) + " was already reopened: nothing was written"
 	case md.Spec.EndTime != nil && !md.Spec.EndTime.After(now):
-		v.Refused = true
-		v.Why = "its spec.endTime " + md.Spec.EndTime.UTC().Format(time.RFC3339) +
+		refused = "its spec.endTime " + md.Spec.EndTime.UTC().Format(time.RFC3339) +
 			" has passed, so a reopen would record a new end at once: set spec.endTime later, or remove it, then run hpcburst reopen again; nothing was written"
 	default:
 		at := deploymentspec.FormatRecordedEnd(rec.Time.Time)
@@ -102,16 +100,12 @@ func (rt *cli) reopen(ctx context.Context, o *options, name string, stdout, stde
 		v.Why = "the reopen annotation names its recorded end at " + at +
 			": the controller clears the record at its next pass, raises Reopened and writes status.lastReopen, and the deployment follows its spec"
 	}
-	exit := exitOK
-	if v.Refused {
-		exit = exitFail
+	if refused != "" {
+		return failf(stderr, exitFail, "ModelDeployment %s: %s", v.ModelDeployment, refused)
 	}
 	if o.asJSON {
-		if code := emitCode(stderr, emitJSON(stdout, v)); code != exitOK {
-			return code
-		}
-		return exit
+		return emitCode(stderr, emitJSON(stdout, v))
 	}
 	fmt.Fprintf(stdout, "ModelDeployment %s: %s\n", v.ModelDeployment, v.Why)
-	return exit
+	return exitOK
 }

@@ -80,8 +80,16 @@ func TestReopenWritesNothingOrRefuses(t *testing.T) {
 			if got := w.writes(); len(got) != 0 {
 				t.Errorf("writes %v, want none", got)
 			}
-			if !strings.Contains(w.out.String(), c.want) {
-				t.Errorf("stdout %q, want %q", w.out.String(), c.want)
+			// A refusal's reason is on stderr, as every refusal of these commands is; a no-op's is on stdout.
+			got := w.out.String()
+			if c.exit != exitOK {
+				got = w.errs.String()
+				if w.out.Len() != 0 {
+					t.Errorf("a refusal printed on stdout: %q", w.out.String())
+				}
+			}
+			if !strings.Contains(got, c.want) {
+				t.Errorf("output %q, want %q", got, c.want)
 			}
 		})
 	}
