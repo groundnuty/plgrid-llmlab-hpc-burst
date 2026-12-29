@@ -81,6 +81,9 @@ type Options struct {
 	KeysReload <-chan os.Signal
 	// keySetHook, set by tests only, sees the key set before the reloads start, to set its hooks.
 	keySetHook func(*clientKeySet)
+	// noRoutingRecord, set by tests only, runs no routing record writer with the Lease: a test that counts the timers
+	// of the fake clock to follow the keeper's beats sets it, since the writer's debounce and refresh are timers too.
+	noRoutingRecord bool
 }
 
 // stopFunc is stopServing's signature, for Options.stop.
@@ -206,7 +209,7 @@ func Run(ctx context.Context, o Options) error {
 	// carries it (HBEP-5, Request path, The routing record).
 	runID := newRunID()
 	var recorder *recordWriter
-	if o.Kube != nil {
+	if o.Kube != nil && !o.noRoutingRecord {
 		// The routing record's writer hears of each change of the view from the router's first rebuild on; it writes
 		// only once the keeper below holds the Lease.
 		recorder = newRecordWriter(o.Kube, o.Clock, o.Log, runID, router.lease.held, router.routingEntries)
@@ -273,15 +276,18 @@ func Run(ctx context.Context, o Options) error {
 		// the routing record, written while the front holds the Lease. Both stop
 		// with ctx, and Run waits for them so nothing outlives Run.
 		var keeper sync.WaitGroup
-		keeper.Add(2)
-		go func() {
-			defer keeper.Done()
-			recorder.run(ctx)
-		}()
-		go func() {
-			defer keeper.Done()
-			k := newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log, f.RunID)
+		k := newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log, f.RunID)
+		if recorder != nil {
 			k.onTake = recorder.taken
+			keeper.Add(1)
+			go func() {
+				defer keeper.Done()
+				recorder.run(ctx)
+			}()
+		}
+		keeper.Add(1)
+		go func() {
+			defer keeper.Done()
 			k.onHeld = func() {
 				router.flushUsageEvent()
 				// The probe's heartbeat is judged here, apart from its loop.

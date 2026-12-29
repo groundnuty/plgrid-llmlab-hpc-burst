@@ -120,8 +120,8 @@ func (w *recordWriter) poke() {
 	}
 }
 
-// run makes each write that is due until ctx ends, and arms the refresh after each, so a write follows at most
-// routingrecord.RefreshEvery after the last, whatever its outcome.
+// run makes each write that is due until ctx ends. Each write arms the refresh again (write), so a write follows at
+// most routingrecord.RefreshEvery after the last, whatever its outcome.
 func (w *recordWriter) run(ctx context.Context) {
 	w.armRefresh()
 	defer func() {
@@ -140,7 +140,17 @@ func (w *recordWriter) run(ctx context.Context) {
 		case <-w.kick:
 		}
 		w.write(ctx)
-		w.armRefresh()
+	}
+}
+
+// stopDebounce stops a debounce that waits: the write about to be made carries every change made so far, and a
+// change made after this re-arms it.
+func (w *recordWriter) stopDebounce() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.debounce != nil {
+		w.debounce.Stop()
+		w.debounce = nil
 	}
 }
 
@@ -153,21 +163,20 @@ func (w *recordWriter) armRefresh() {
 	w.refresh = w.clk.AfterFunc(routingrecord.RefreshEvery, w.poke)
 }
 
-// write writes the record when the front holds its Lease, and does nothing otherwise: the write that taking the Lease
+// write writes the record when the front holds its Lease, and makes none otherwise: the write that taking the Lease
 // makes follows. It reads the ConfigMap and updates it with the resourceVersion it read; a failure, the ConfigMap absent
-// included, is logged, and the next change or refresh writes again. It never creates the ConfigMap: the launcher does.
+// included, is logged, and the next change or refresh writes again: it is never retried at once. It never creates the
+// ConfigMap: the launcher does. Whatever the outcome, the refresh is armed again from now.
 func (w *recordWriter) write(ctx context.Context) {
-	if !w.held() {
-		if w.written != nil {
-			w.written(errNotHeld)
+	err := errNotHeld
+	if w.held() {
+		w.stopDebounce()
+		if err = w.put(ctx); err != nil {
+			w.log.Error("the routing record was not written; the next change or refresh writes it", "configmap", v1alpha1.FrontRoutingConfigMap,
+				"namespace", v1alpha1.ControllerNamespace, "error", err.Error())
 		}
-		return
 	}
-	err := w.put(ctx)
-	if err != nil {
-		w.log.Error("the routing record was not written; the next change or refresh writes it", "configmap", v1alpha1.FrontRoutingConfigMap,
-			"namespace", v1alpha1.ControllerNamespace, "error", err.Error())
-	}
+	w.armRefresh()
 	if w.written != nil {
 		w.written(err)
 	}
