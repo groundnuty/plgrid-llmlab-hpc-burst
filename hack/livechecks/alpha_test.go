@@ -179,6 +179,8 @@ case $mode in
   stack-sleep|stack-die|stack-timeout)
     st=${STUB_STACK_STATE:-state=$STUB_STATE/stack/st}
     mkdir -p "$STUB_STATE/stack/st"
+    # The stack's kubeconfig, which the cleanup's release of the run's Allocations reads (STUB_NO_KUBECONFIG: a stack that has none).
+    [ -n "${STUB_NO_KUBECONFIG:-}" ] || : > "$STUB_STATE/stack/st/kubeconfig"
     printf '%s\n' "$st" > "$HPCBURST_ALPHA_OUT/stack-state-dir"; chmod 600 "$HPCBURST_ALPHA_OUT/stack-state-dir"
     leave
     case $mode in
@@ -782,10 +784,10 @@ func TestPlanNamesTheAlphaRowsWhenTheStackChanges(t *testing.T) {
 
 // The script's timeout for a queued row is the row's run time plus the wait in the queue the operator allows, once for each of
 // its jobs, so a long wait does not eat the run's time (the real-engine row has the same two clocks). The expected
-// values are the shape's timeout column, 150 minutes for the handover and 25 for the accounting rows, plus the waits.
+// values are the shape's timeout column, 152 minutes for the handover and 25 for the accounting rows, plus the waits.
 func TestTheTimeoutIsTheRunTimePlusTheWaitInTheQueue(t *testing.T) {
 	for _, c := range []struct{ row, test, want string }{
-		{"alpha-athena-handover", "TestAlphaAthenaHandover", "-test.timeout 171m"}, // 150 + 2 * 600/60 + 1
+		{"alpha-athena-handover", "TestAlphaAthenaHandover", "-test.timeout 173m"}, // 152 + 2 * 600/60 + 1
 		{"gpu-accounting-athena", "TestGPUAccounting", "-test.timeout 36m"},        // 25 + 600/60 + 1
 		// Under a start-wait bound the bound is the first clock: 32 + 0 + 1, whatever the wait the operator allows.
 		{"gpu-accounting-helios", "TestGPUAccounting", "-test.timeout 33m"},
@@ -818,22 +820,22 @@ func TestTheTimeoutIsTheRunTimePlusTheWaitInTheQueue(t *testing.T) {
 // slot); an explicit LIVE_PENDING_MAX_SECONDS overrides either, longer or shorter. The bound reaches the test as its
 // first clock and the script's timeout is the row's run time (the shape's timeout column) plus the bound for each of the
 // row's jobs (review of PR 284, B5), plus one. The values are worked out by hand from the issue and the shapes:
-// 213 + 2 * 30 + 1 = 274, 166 + 30 + 1 = 197, 150 + 2 * 120 + 1 = 391, 166 + 120 + 1 = 287, 213 + 2 * 10 + 1 = 234,
-// 166 + 90 + 1 = 257, 166 + 10 + 1 = 177. They are not read from the script's table or its constants.
+// 222 + 2 * 30 + 1 = 283, 175 + 30 + 1 = 206, 152 + 2 * 120 + 1 = 393, 175 + 120 + 1 = 296, 222 + 2 * 10 + 1 = 243,
+// 175 + 90 + 1 = 266, 175 + 10 + 1 = 186. They are not read from the script's table or its constants.
 func TestThePendingBoundDefaultsAndOverrides(t *testing.T) {
 	for _, c := range []struct {
 		name, row, test, setting, wantEnv, wantTimeout string
 	}{
-		{"no-overlap, default", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "274m"},
-		{"the hour on Helios, default", "tunnel-hour-helios", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "197m"},
-		{"the handover, default", "alpha-athena-handover", "TestAlphaAthenaHandover", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=7200", "391m"},
-		{"the hour on Athena, default", "tunnel-hour-athena", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=7200", "287m"},
-		{"no-overlap, a shorter wait asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "234m"},
-		{"the hour on Helios, a longer wait asked for", "tunnel-hour-helios", "TestTunnelHour", "5400", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=5400", "257m"},
-		{"the hour on Athena, a shorter wait asked for", "tunnel-hour-athena", "TestTunnelHour", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "177m"},
-		// A part of a minute rounds each wait up, so a wait never eats the run's time: 213 + 2 * 1 + 1 = 216, 213 + 2 * 2 + 1 = 218.
-		{"no-overlap, 59 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "59", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=59", "216m"},
-		{"no-overlap, 90 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "90", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=90", "218m"},
+		{"no-overlap, default", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "283m"},
+		{"the hour on Helios, default", "tunnel-hour-helios", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "206m"},
+		{"the handover, default", "alpha-athena-handover", "TestAlphaAthenaHandover", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=7200", "393m"},
+		{"the hour on Athena, default", "tunnel-hour-athena", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=7200", "296m"},
+		{"no-overlap, a shorter wait asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "243m"},
+		{"the hour on Helios, a longer wait asked for", "tunnel-hour-helios", "TestTunnelHour", "5400", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=5400", "266m"},
+		{"the hour on Athena, a shorter wait asked for", "tunnel-hour-athena", "TestTunnelHour", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "186m"},
+		// A part of a minute rounds each wait up, so a wait never eats the run's time: 222 + 2 * 1 + 1 = 225, 222 + 2 * 2 + 1 = 227.
+		{"no-overlap, 59 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "59", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=59", "225m"},
+		{"no-overlap, 90 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "90", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=90", "227m"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newAlphaWorld(t)
@@ -1224,15 +1226,15 @@ func TestTheScriptsMostJobsAreThePackagesRows(t *testing.T) {
 // The tunnel rows' lease is the owner's choice, given with the go: LIVE_TUNNEL_LEASE_MINUTES, 106 (the lead an
 // Instance needs plus a minute) to 240. The shape, the hold note, the timeout and the test's environment follow
 // it. The expected values are by hand: 106 minutes is 01:46:00, a hold of 1 h 50 min once rounded up to ten
-// minutes, and a timeout of 106 + 29 + the 30 minutes of the queue wait on QOS now (issue #222) + 1 = 166; the default
-// 137 minutes is 02:17:00, 2 h 20 min and 137 + 29 + 30 + 1 = 197; the longest, 240 + 29 + 30 + 1 = 300.
+// minutes, and a timeout of 106 + 38 + the 30 minutes of the queue wait on QOS now (issue #222) + 1 = 175; the default
+// 137 minutes is 02:17:00, 2 h 20 min and 137 + 38 + 30 + 1 = 206; the longest, 240 + 38 + 30 + 1 = 309.
 func TestTheTunnelLeaseIsTheOwnersChoice(t *testing.T) {
 	for _, c := range []struct {
 		name, setting, limit, hold, timeout, env string
 	}{
-		{"the default", "", "02:17:00", "2 h 20 min", "197m", "HPCBURST_ALPHA_LEASE_MINUTES=137"},
-		{"the short lease", "106", "01:46:00", "1 h 50 min", "166m", "HPCBURST_ALPHA_LEASE_MINUTES=106"},
-		{"the longest", "240", "04:00:00", "4 h 00 min", "300m", "HPCBURST_ALPHA_LEASE_MINUTES=240"},
+		{"the default", "", "02:17:00", "2 h 20 min", "206m", "HPCBURST_ALPHA_LEASE_MINUTES=137"},
+		{"the short lease", "106", "01:46:00", "1 h 50 min", "175m", "HPCBURST_ALPHA_LEASE_MINUTES=106"},
+		{"the longest", "240", "04:00:00", "4 h 00 min", "309m", "HPCBURST_ALPHA_LEASE_MINUTES=240"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newAlphaWorld(t)

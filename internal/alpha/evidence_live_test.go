@@ -35,6 +35,10 @@ func (r *liveRun) keepStackLogs() {
 // directory. It runs while the API still answers and the jobs still run; a read that fails is logged and the others go on. Best effort:
 // a run that failed before it had an Instance, a transport or an API has nothing to keep.
 func (r *liveRun) keepAgentLogs(ctx context.Context) {
+	if r.keepLogsFn != nil {
+		r.keepLogsFn(ctx)
+		return
+	}
 	if r.c == nil || r.batch == nil || r.tr == nil || r.cfg.Out == "" || r.w.md == nil {
 		return
 	}

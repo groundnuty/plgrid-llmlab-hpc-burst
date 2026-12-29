@@ -59,7 +59,7 @@ The controller records the agent build's sha256 with every job it submits. The s
 
 Release v0.1.0-alpha.5 is a GitHub pre-release, built from the `v0.1.0-alpha.5` tag, so you can unpack its archive instead of building. The archive is for Linux on x86_64 and replaces the two blocks above. It holds the files of that tag, Sano's profile and examples (Nanbeige4.3-3B and Inkling-2-Mini among them) included, so what reaches `main` after it is not in it. [Its notes](releases/v0.1.0-alpha.5.md) say what it adds since [v0.1.0-alpha.4](releases/v0.1.0-alpha.4.md) and what was measured. To build that release from source instead, check out the `v0.1.0-alpha.5` tag in a clone and follow [Build from source](#build-from-source) above.
 
-You need no clone of the repository. Besides the binaries, the archive carries the `config/crd`, `profiles/` and `examples/` that the later steps read ([HBEP-15](../hbep/0015-dependencies-and-provenance/README.md), Releases). Make an empty directory, download `hpcburst-v0.1.0-alpha.5-linux-amd64.tar.gz` and `SHA256SUMS` from the release page into it, and run the rest of this page from there. Check the archive, unpack it in place, check every file it unpacked, and put k3s, frps and the agent builds where the launcher and the controller read them:
+You need no clone of the repository. Besides the binaries, the archive carries the `config/crd`, `config/systemd` (the example systemd user unit), `profiles/` and `examples/` that the later steps read ([HBEP-15](../hbep/0015-dependencies-and-provenance/README.md), Releases). Make an empty directory, download `hpcburst-v0.1.0-alpha.5-linux-amd64.tar.gz` and `SHA256SUMS` from the release page into it, and run the rest of this page from there. Check the archive, unpack it in place, check every file it unpacked, and put k3s, frps and the agent builds where the launcher and the controller read them:
 
 ```
 sha256sum -c --ignore-missing SHA256SUMS
@@ -212,6 +212,8 @@ Deleting a ModelDeployment drains its Instances, which lets requests in flight f
 ```
 bin/hpcburst down --state-dir "$STATE"
 ```
+
+To start and stop the host with systemd, and at boot, use the example user unit `config/systemd/hpcburst.service` ([Starting at boot](operations.md#starting-at-boot-beta)).
 
 `down` stops the processes it started and confirms that nothing of theirs still listens. It does not call the clusters, so a job left behind runs to its time limit. Check your queue (`squeue`) if the lists were not empty.
 
