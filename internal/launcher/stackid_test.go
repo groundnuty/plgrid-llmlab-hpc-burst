@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,5 +165,20 @@ func TestRestoreByTheBackupsStackID(t *testing.T) {
 	}
 	if rec, err := ReadRestoreRecord(dst.dir); err != nil || rec == nil || rec.StackIDRecorded {
 		t.Errorf("an old record: %+v, %v; want stackIDRecorded false", rec, err)
+	}
+}
+
+// An up refused after preflight, on the store's version rule (a store with no record of the release that wrote it),
+// writes no stack id: the id comes only after the last refusal. It needs no k3s binary; the refusal at the very last
+// check, the ports, is TestAnUpRefusedAtItsLastCheckWritesNoStackID's, with the pinned binary.
+func TestAnUpRefusedOnTheStoreVersionWritesNoStackID(t *testing.T) {
+	l := storeLayout(t)
+	putStore(t, l, "v1", "tok1", "")
+	_, err := Up(context.Background(), UpOptions{StateDir: l.dir, BinDir: t.TempDir(), PortBase: 29840})
+	if err == nil || !strings.Contains(err.Error(), "refusing to start") || !strings.Contains(err.Error(), "no record of the k3s release") {
+		t.Fatalf("up over a store with no release record: %v; want the store-version refusal", err)
+	}
+	if _, err := os.Stat(l.stackIDFile()); !os.IsNotExist(err) {
+		t.Errorf("a refused up wrote %s: %v", l.stackIDFile(), err)
 	}
 }
