@@ -43,7 +43,11 @@ func (r *recordingUpgrade) stop(context.Context, *State, time.Duration, io.Write
 func (r *recordingUpgrade) start(_ context.Context, spec launchSpec, front Front, _ time.Duration, _ io.Writer) (*State, time.Duration, error) {
 	r.add("start")
 	putStore(r.t, r.l, "v2", "tok", "")
-	st := &State{Schema: stateSchema, Version: spec.bin.Version.String(), Ports: spec.ports, Procs: []ProcRec{{Name: "k3s", PID: os.Getpid()}},
+	rec, err := newRec("k3s", os.Getpid())
+	if err != nil {
+		return nil, 0, err
+	}
+	st := &State{Schema: stateSchema, Version: spec.bin.Version.String(), Ports: spec.ports, Procs: []ProcRec{rec},
 		Front: front, Controllers: spec.controllers, FrontRun: spec.frontRun, Frps: spec.frps}
 	return st, time.Millisecond, r.l.saveState(st)
 }

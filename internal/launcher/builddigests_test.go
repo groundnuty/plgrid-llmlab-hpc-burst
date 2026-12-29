@@ -103,7 +103,11 @@ func (f *buildFixture) state(t *testing.T) *State {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &State{Schema: stateSchema, Version: "v1.35.9+k3s1", Ports: ports, Procs: []ProcRec{{Name: "k3s", PID: os.Getpid()}},
+	rec, err := newRec("k3s", os.Getpid()) // a record loadState accepts; nothing ever signals it
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &State{Schema: stateSchema, Version: "v1.35.9+k3s1", Ports: ports, Procs: []ProcRec{rec},
 		Controllers: &ControllerConfig{Binary: f.ctl}, FrontRun: &FrontRunConfig{Binary: f.front, Config: "/etc/hb/front.json"}}
 }
 
