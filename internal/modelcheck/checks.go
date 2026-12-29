@@ -274,36 +274,41 @@ func imageCheck(imgs []ImageObs, enabled bool) (f []Finding, facts string) {
 	}
 	var parts []string
 	for _, im := range imgs {
-		what := "the image check, the " + im.Colour + " image"
-		other := ""
-		for _, c := range Colours {
-			if c.Word != im.Colour {
-				other = c.Word
-			}
-		}
-		c, bad := readChat(what, im.Reply)
-		if bad != nil {
-			f = append(f, bad...)
-			parts = append(parts, im.Colour+": "+readFacts(im.Reply))
-			continue
-		}
-		if c.Finish == "length" {
-			f = append(f, Finding{Text: what + ": " + reasoningCutWords})
-			parts = append(parts, im.Colour+": finish_reason \"length\"")
-			continue
-		}
-		low := strings.ToLower(c.Content)
-		own := regexp.MustCompile(`\b` + regexp.QuoteMeta(im.Colour) + `\b`).MatchString(low)
-		foreign := other != "" && regexp.MustCompile(`\b`+regexp.QuoteMeta(other)+`\b`).MatchString(low)
-		parts = append(parts, fmt.Sprintf("the %s image: HTTP 200, names %s: %t, names %s: %t", im.Colour, im.Colour, own, other, foreign))
-		if !own {
-			f = append(f, Finding{Text: what + ": the answer does not name " + im.Colour})
-		}
-		if foreign {
-			f = append(f, Finding{Text: what + ": the answer names " + other + " as well"})
-		}
+		g, part := imageReply(im)
+		f = append(f, g...)
+		parts = append(parts, part)
 	}
 	return f, strings.Join(parts, "; ")
+}
+
+// imageReply judges one image request's reply: its message.content, lowercased, holds its own colour as a word and not the other's; a reply cut at max_tokens is its own
+// failure. part is what it shows, for the facts.
+func imageReply(im ImageObs) (f []Finding, part string) {
+	what := "the image check, the " + im.Colour + " image"
+	other := ""
+	for _, c := range Colours {
+		if c.Word != im.Colour {
+			other = c.Word
+		}
+	}
+	c, bad := readChat(what, im.Reply)
+	if bad != nil {
+		return bad, im.Colour + ": " + readFacts(im.Reply)
+	}
+	if c.Finish == "length" {
+		return []Finding{{Text: what + ": " + reasoningCutWords}}, im.Colour + ": finish_reason \"length\""
+	}
+	low := strings.ToLower(c.Content)
+	own := regexp.MustCompile(`\b` + regexp.QuoteMeta(im.Colour) + `\b`).MatchString(low)
+	foreign := other != "" && regexp.MustCompile(`\b`+regexp.QuoteMeta(other)+`\b`).MatchString(low)
+	part = fmt.Sprintf("the %s image: HTTP 200, names %s: %t, names %s: %t", im.Colour, im.Colour, own, other, foreign)
+	if !own {
+		f = append(f, Finding{Text: what + ": the answer does not name " + im.Colour})
+	}
+	if foreign {
+		f = append(f, Finding{Text: what + ": the answer names " + other + " as well"})
+	}
+	return f, part
 }
 
 // fingerprintCheck: the text check's reply must carry a non-empty system_fingerprint.
@@ -504,15 +509,8 @@ func AttachIdentityChecks(o Obs) (f []Finding, facts string) {
 	replies, unjudged := 0, 0
 	if o.Attach != nil {
 		unjudged = o.Attach.Unjudged
-		for _, id := range o.Attach.ReplyIDs {
-			replies++
-			switch {
-			case !DisplayIDRE.MatchString(id):
-				texts = append(texts, "a reply's Hpcburst-Deployment-Id header is missing or is not a deployment ID's display form")
-			case display != "" && id != display:
-				texts = append(texts, "a reply's Hpcburst-Deployment-Id header names another deployment ID than the Instance's")
-			}
-		}
+		replies = len(o.Attach.ReplyIDs)
+		texts = append(texts, replyIDProblems(o.Attach.ReplyIDs, display)...)
 	}
 	f = dedupeFindings(failing(texts...))
 	agree := len(f) == 0
@@ -527,6 +525,20 @@ func AttachIdentityChecks(o Obs) (f []Finding, facts string) {
 		facts += "; the deployment ID recomputed from the deployment's current serving spec equals the Instance's: true"
 	}
 	return f, facts
+}
+
+// replyIDProblems are the identity check's leg over the replies' Hpcburst-Deployment-Id headers: each is a display form, and the Instance's (display) when it has one.
+func replyIDProblems(ids []string, display string) []string {
+	var texts []string
+	for _, id := range ids {
+		switch {
+		case !DisplayIDRE.MatchString(id):
+			texts = append(texts, "a reply's Hpcburst-Deployment-Id header is missing or is not a deployment ID's display form")
+		case display != "" && id != display:
+			texts = append(texts, "a reply's Hpcburst-Deployment-Id header names another deployment ID than the Instance's")
+		}
+	}
+	return texts
 }
 
 // dedupe keeps the first of each string, in order.
