@@ -209,10 +209,16 @@ func TestReviewScaleDownDrainsAReadyReplacement(t *testing.T) {
 	md := mdSpec(hoMD)
 	md.Spec.Instances = 2
 	rg.create(md)
-	// With no queue wait observed, each replacement is created at its primary's start.
+	// With a recorded wait longer than the 4 h lease, each replacement is created at its primary's start (before
+	// 2026-12-29 no wait observed did this; now that plans from the primary's own wait or the 1 h default).
 	for i := 0; i < 30 && rg.readyCount(hoMD) < 4; i++ {
 		rg.clock.Advance(10 * time.Second)
-		hoStepNoWaits(rg)
+		if err := rg.prov.Sync(rg.ctx); err != nil {
+			t.Fatalf("provider sync: %v", err)
+		}
+		hoSetWaits(rg, 5*time.Hour)
+		rg.syncAgents()
+		rg.reconcileAll()
 	}
 	if n := rg.readyCount(hoMD); n != 4 {
 		t.Fatalf("%d ready, want two primaries and two ready replacements", n)

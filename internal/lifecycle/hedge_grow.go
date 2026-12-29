@@ -87,10 +87,7 @@ func (p *pass) startDeadline(n hedgeNeed) (deadline time.Time, margin time.Durat
 // hedgeTime is a member's hedge time (HBEP-7, Hedging (beta), A member's hedge time), from its Allocation's
 // submission time and its Provider's queue waits (hedgeTimeOf).
 func (p *pass) hedgeTime(m *v1alpha1.Instance, deadline time.Time, margin time.Duration, replacement bool) time.Time {
-	var waits []v1alpha1.QueueWait
-	if pv := p.pvOf(m.Labels); pv != nil && pv.prov != nil {
-		waits = pv.prov.Status.QueueWaits
-	}
+	waits := p.planningWaits(p.pvOf(m.Labels))
 	var submit *time.Time
 	if a := p.allocOf(m); a != nil && a.Status.AtProvider.SubmitTime != nil {
 		t := a.Status.AtProvider.SubmitTime.Time
@@ -109,8 +106,9 @@ func (p *pass) hedgeTime(m *v1alpha1.Instance, deadline time.Time, margin time.D
 const hedgeMinWait = 10 * time.Minute
 
 // hedgeTimeOf is the hedge-time rule on its inputs: the expected start is the submission time, or now while there is
-// none, plus the planning wait (p90Wait); with no wait observed it is the deadline minus margin for a replacement
-// and the deadline for a missing primary. The hedge time is now when the expected start is after the deadline: the
+// none, plus the planning wait (planningWait); with no wait known it is the deadline minus margin for a replacement
+// and the deadline for a missing primary: the default planning wait is never taken for an observed wait, so a guessed
+// default never places a second Allocation (HBEP-7, Hedging, A member's expected start; amended 2026-12-29). The hedge time is now when the expected start is after the deadline: the
 // member is predicted late, and the minimum wait does not apply to it. Otherwise it is the expected start, but never
 // before the submission time, or now while there is none, plus hedgeMinWait: a member still pending then has
 // outlived the prediction, and one that is merely starting normally isn't late.
@@ -120,7 +118,7 @@ func hedgeTimeOf(now time.Time, submit *time.Time, waits []v1alpha1.QueueWait, d
 		base = *submit
 	}
 	var expected time.Time
-	if wait, ok := p90Wait(waits); ok {
+	if wait, observed := planningWait(waits); observed {
 		expected = base.Add(wait)
 	} else if replacement {
 		expected = deadline.Add(-margin)

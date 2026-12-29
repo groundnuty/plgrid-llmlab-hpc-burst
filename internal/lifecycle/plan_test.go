@@ -118,8 +118,11 @@ func TestReplacementTime(t *testing.T) {
 		s2r   time.Duration
 		want  time.Time
 	}{
-		// No wait observed: the primary's start (08:00).
-		{"no waits", drain, nil, s2r, time.Date(2026, 11, 2, 8, 0, 0, 0, time.UTC)},
+		// No wait known: the 1 h default, never the primary's start (HBEP-7, amended 2026-12-29). 12:00 - (60 + 15 +
+		// 30) min = 12:00 - 105 min = 10:15. Before, it was 08:00, the primary's start.
+		{"no waits: the 1 h default", drain12, nil, s2r, time.Date(2026, 11, 2, 10, 15, 0, 0, time.UTC)},
+		// The default clamps as any wait does: 10:00 - (60 + 15 + 30) min = 08:15, after 08:00.
+		{"no waits on a short lease", drain, nil, s2r, time.Date(2026, 11, 2, 8, 15, 0, 0, time.UTC)},
 		// Two waits, fewer than 20: the largest, 20 min. 10:00 - (20 + 15 + 30)
 		// min = 10:00 - 65 min = 08:55.
 		{"fewer than 20 use the largest", drain, planWaits(10, 20), s2r, time.Date(2026, 11, 2, 8, 55, 0, 0, time.UTC)},
@@ -139,6 +142,22 @@ func TestReplacementTime(t *testing.T) {
 				t.Fatalf("replacementTime = %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// The planning wait is the one definition Handover and hedging read: the p90 (the largest below 20), observed; with
+// none, the 1 h default, not observed (HBEP-7, Hedging, The planning wait; amended 2026-12-29).
+func TestPlanningWait(t *testing.T) {
+	if w, observed := planningWait(nil); w != time.Hour || observed {
+		t.Errorf("no waits: %s, observed %t; want the 1 h default, not observed", w, observed)
+	}
+	if w, observed := planningWait(planWaits(10, 20)); w != 20*time.Minute || !observed {
+		t.Errorf("two waits: %s, observed %t; want the largest, 20 min, observed", w, observed)
+	}
+	// The default clamps at the primary's start like any wait: 10:00 - (60 + 15 + 30) min = 08:15, before 09:00.
+	drain, primary := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC), time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
+	if got := replacementTime(drain, primary, nil, 15*time.Minute, 30*time.Minute); !got.Equal(primary) {
+		t.Errorf("no waits on a lease too short for the default: %s, want the primary's start 09:00", got.Format(time.TimeOnly))
 	}
 }
 

@@ -264,11 +264,7 @@ func (p *pass) replacements() error {
 		s2r := startToReady(p.md, pv.class)
 		repl := p.replacementOf(in)
 		if repl == nil {
-			var waits []v1alpha1.QueueWait
-			if pv.prov != nil {
-				waits = pv.prov.Status.QueueWaits
-			}
-			t := replacementTime(ds, a.Status.AtProvider.StartTime.Time, waits, s2r, pv.settings.handoverMargin)
+			t := replacementTime(ds, a.Status.AtProvider.StartTime.Time, p.planningWaits(pv), s2r, pv.settings.handoverMargin)
 			if p.now.Before(t) {
 				p.at(t)
 			} else {

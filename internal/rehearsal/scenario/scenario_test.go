@@ -317,8 +317,8 @@ func (r *rig) describe() string {
 
 // TestRehearsalDirect is criterion 2 in direct mode. Steps (b), (d), (e) and
 // (f) run on the primary before its drain start, then the handover (c), then
-// the scale to 0 (g). The replacement is ready from the start (HBEP-7: with
-// no queue wait observed it is created at the primary's start), so the
+// the scale to 0 (g). The replacement is ready from the start (HBEP-7:
+// with no wait recorded it plans from the primary's own wait, and while the start-to-ready time is unmeasured (30 min) the plan clamps to the primary's start on a lease of minutes), so the
 // requests carry a conversation key the ring maps to the primary.
 //
 //livecheck:none CI's rehearsal job runs it (hack/rehearsal.sh)

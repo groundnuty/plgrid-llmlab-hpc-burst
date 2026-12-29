@@ -825,9 +825,10 @@ func (r *liveRun) clusterNow(ctx context.Context) (time.Time, error) {
 	return ParseClusterClock(res.Stdout)
 }
 
-// oneJob keeps a row of one job (MostJobs 1, the tunnel rows) to one job. With
-// no queue wait observed, the lifecycle controller creates a primary's
-// replacement at the primary's start (HBEP-7, Handover), which such a row must
+// oneJob keeps a row of one job (MostJobs 1, the tunnel rows) to one job. A
+// short lease's plan can clamp a primary's replacement to the primary's start
+// (HBEP-7, Handover: from the primary's own wait or the 1 h default, and a
+// 30 min start-to-ready time until one is measured), which such a row must
 // not have: on Helios it would pend in the owner's one-job slot. A deployment
 // that ends at or before a primary's drain start gets no replacement
 // (internal/lifecycle/handover.go, replacements), so the deployment is created
