@@ -7,13 +7,13 @@
       "namespace": "team", "name": "md-alice",
       "owner": "system:serviceaccount:hpcburst-agents:agent-a", "purpose": "nightly run",
       "instances": 2, "readyInstances": 1, "endTime": "2026-11-22T10:00:00Z",
-      "providers": ["sano"]
+      "providers": ["sano"], "eligibleInstances": 1
     },
     {
       "namespace": "team", "name": "md-old",
       "owner": {"unknown": "no owner annotation"}, "purpose": {"unknown": "no purpose annotation"},
       "instances": 1, "readyInstances": {"unknown": "the controller has not reported on the ModelDeployment yet"},
-      "providers": ["helios"]
+      "providers": ["helios"], "eligibleInstances": 0
     }
   ],
   "allocations": [
@@ -41,12 +41,14 @@
     {
       "namespace": "team", "name": "inst-a1",
       "owner": "system:serviceaccount:hpcburst-agents:agent-a", "purpose": "nightly run",
-      "phase": "ready", "allocation": "alloc-a1"
+      "phase": "ready", "allocation": "alloc-a1",
+      "routing": {"member": true, "eligible": true, "paused": false}
     },
     {
       "namespace": "team", "name": "inst-old",
       "owner": {"unknown": "no owner annotation"}, "purpose": {"unknown": "no purpose annotation"},
-      "phase": "ready", "allocation": "alloc-old"
+      "phase": "ready", "allocation": "alloc-old",
+      "routing": {"member": true, "eligible": false, "paused": true, "reason": "no_healthy_worker"}
     }
   ],
   "providers": [
@@ -58,5 +60,6 @@
       "namespace": "team", "name": "op-wait", "modelDeployment": "md-alice", "action": "Scale", "planID": "plan-1",
       "owner": "system:serviceaccount:hpcburst-agents:agent-a"
     }
-  ]
+  ],
+  "routingRecord": {"writtenAt": "2026-11-20T10:00:30Z", "age": "1m0s"}
 }

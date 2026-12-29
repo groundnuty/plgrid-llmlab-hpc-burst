@@ -40,7 +40,7 @@ func TestAgentManifestIsTheFileOfTheRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	all := m.all()
+	all := m.everything()
 	if len(onDisk) != len(all) {
 		t.Fatalf("the file holds %d objects, the embedded copy %d", len(onDisk), len(all))
 	}
@@ -240,7 +240,10 @@ func TestAgentObjectsRefuseAManifestThatHoldsSomethingElse(t *testing.T) {
 	}
 	stray := m.roles[0].DeepCopy()
 	stray.SetName("hpcburst-extra")
-	if _, err := agentManifestOf(append(m.all(), stray)); err == nil || !strings.Contains(err.Error(), "hpcburst-extra") {
+	if _, err := agentManifestOf(append(m.everything(), stray)); err == nil || !strings.Contains(err.Error(), "hpcburst-extra") {
 		t.Errorf("a manifest with an extra ClusterRole: %v, want a refusal naming it", err)
+	}
+	if _, err := agentManifestOf(m.everything()); err != nil {
+		t.Fatalf("the manifest as it is: %v", err)
 	}
 }

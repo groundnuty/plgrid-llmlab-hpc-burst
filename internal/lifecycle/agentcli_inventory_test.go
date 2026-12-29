@@ -22,7 +22,11 @@ import (
 	"testing"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -223,6 +227,36 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 		t.Fatalf("the earlier rows left %v waiting, want row1 among them and the Planned row5 not", got)
 	}
 
+	// The front's routing record and its heartbeat Lease, as the front leaves them (beta; HBEP-10, Inventory; #834): agent A's
+	// Instance is an eligible member of inv-a. The agents read both through the Role hpcburst-front-routing-read, which this
+	// world installed from agents.yaml with the rest; the Lease's long duration keeps it fresh for the row.
+	adminCS, err := kubernetes.NewForConfig(e.admin.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var instA v1alpha1.Instance
+	if err := e.admin.c.Get(e.ctx, client.ObjectKey{Namespace: rigNS, Name: "inst-inv-a"}, &instA); err != nil {
+		t.Fatal(err)
+	}
+	const run = "0123456789abcdef0123456789abcdef"
+	record := `{"run":"` + run + `","written":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","instances":[` +
+		`{"namespace":"` + rigNS + `","uid":"` + string(instA.UID) + `","name":"inst-inv-a","deployment":"inv-a","member":true,"eligible":true,"paused":false,"reason":""}]}`
+	if _, err := adminCS.CoreV1().ConfigMaps(v1alpha1.ControllerNamespace).Create(e.ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: v1alpha1.ControllerNamespace, Name: "hpcburst-front-routing"}, Data: map[string]string{"record.json": record},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adminCS.CoordinationV1().Leases(v1alpha1.ControllerNamespace).Create(e.ctx, &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: v1alpha1.ControllerNamespace, Name: "front", Annotations: map[string]string{"hpcburst.groundnuty.github.io/front-run": run}},
+		Spec:       coordinationv1.LeaseSpec{LeaseDurationSeconds: ptrTo(int32(3600)), RenewTime: &metav1.MicroTime{Time: time.Now()}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = adminCS.CoreV1().ConfigMaps(v1alpha1.ControllerNamespace).Delete(e.ctx, "hpcburst-front-routing", metav1.DeleteOptions{})
+		_ = adminCS.CoordinationV1().Leases(v1alpha1.ControllerNamespace).Delete(e.ctx, "front", metav1.DeleteOptions{})
+	})
+
 	// Agent A, the full view of the namespace, with every request recorded.
 	log := &requestLog{}
 	logged := asA
@@ -293,11 +327,18 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 
 	// The command only reads: every request is a GET, but the one SelfSubjectReview that says who the caller is. The two lists
 	// that the owner owns carry no selector in the full view.
-	posts, lists := 0, map[string]int{}
+	// Besides the six lists, the front's routing record and its heartbeat Lease are each read ONCE, by name, in hpcburst-system
+	// (beta; HBEP-10, Inventory; #834), and neither kind is listed.
+	const recordPath, leasePath = "/api/v1/namespaces/hpcburst-system/configmaps/hpcburst-front-routing", "/apis/coordination.k8s.io/v1/namespaces/hpcburst-system/leases/front"
+	posts, lists, byName := 0, map[string]int{}, map[string]int{}
 	for _, r := range log.all() {
 		switch {
 		case r.method == http.MethodPost && strings.HasSuffix(r.path, "/selfsubjectreviews"):
 			posts++
+		case r.method == http.MethodGet && (r.path == recordPath || r.path == leasePath):
+			byName[r.path]++
+		case r.method == http.MethodGet && isDiscovery(r.path):
+			// the client's discovery of the API's groups, for its REST mapping of the core and coordination kinds: a read
 		case r.method == http.MethodGet:
 			lists[r.path[strings.LastIndex(r.path, "/")+1:]]++
 		default:
@@ -307,10 +348,31 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 	if posts != 1 {
 		t.Errorf("%d SelfSubjectReviews, want 1", posts)
 	}
-	for _, kind := range []string{"modeldeployments", "allocations", "instances", "operations", "providers", "platformprofiles"} {
+	wantKinds := []string{"modeldeployments", "allocations", "instances", "operations", "providers", "platformprofiles"}
+	for _, kind := range wantKinds {
 		if lists[kind] != 1 {
 			t.Errorf("%d reads of %s, want 1 (%v)", lists[kind], kind, lists)
 		}
+	}
+	if len(lists) != len(wantKinds) {
+		t.Errorf("the inventory listed %v, want the six kinds alone", lists)
+	}
+	if byName[recordPath] != 1 || byName[leasePath] != 1 || len(byName) != 2 {
+		t.Errorf("the reads by name were %v, want the routing record and the front's Lease once each", byName)
+	}
+	// Agent A read the record with its own token: its Instance is an eligible member, its deployment counts one eligible, B's
+	// Instance, which the record lacks, is not in it, and the record's age is known.
+	if rr, _ := full["routingRecord"].(map[string]any); rr["writtenAt"] == nil || rr["age"] == nil {
+		t.Errorf("the routing record is %v, want its write time and age", full["routingRecord"])
+	}
+	if r, _ := insts["inst-inv-a"]["routing"].(map[string]any); r["member"] != true || r["eligible"] != true || r["paused"] != false || r["reason"] != nil {
+		t.Errorf("agent A's Instance's routing is %v, want an eligible member", insts["inst-inv-a"]["routing"])
+	}
+	if u, _ := insts["inst-inv-b"]["routing"].(map[string]any); u["unknown"] != "not in the front's record" {
+		t.Errorf("agent B's Instance's routing is %v, want not in the front's record", insts["inst-inv-b"]["routing"])
+	}
+	if mds["inv-a"]["eligibleInstances"] != float64(1) || mds["inv-b"]["eligibleInstances"] != float64(0) {
+		t.Errorf("the eligible counts are %v and %v, want 1 and 0", mds["inv-a"]["eligibleInstances"], mds["inv-b"]["eligibleInstances"])
 	}
 
 	// --owner A: A's deployment, its Allocation and Instance, A's waiting Operations, and not the person's deployment, which has
@@ -357,6 +419,7 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 
 	// --owner B, as agent B: its own, and none of A's.
 	onlyB := w.inventoryAs(t, asB, "--owner", invUserB)
+	defer w.inventoryRefused(t, asA, adminCS)
 	if got := invKeys(onlyB.rows(t, "modelDeployments")); !slices.Equal(got, []string{"inv-b"}) {
 		t.Errorf("--owner B lists the deployments %v, want [inv-b]", got)
 	}
@@ -366,4 +429,48 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 	if got := invKeys(onlyB.rows(t, "operationsAwaitingApproval")); len(got) != 0 {
 		t.Errorf("--owner B lists the Operations %v, but B made none that wait", got)
 	}
+}
+
+// inventoryRefused takes the agents' read of the routing record away (the RoleBinding deleted), waits until the API server
+// refuses agent A, and runs the inventory as A: the refusal is "not known" with its reason, for the record, the deployments
+// and the Instances, and the command exits 0 (inventoryAs fails on any other exit).
+func (w *cliWorld) inventoryRefused(t *testing.T, asA agentcli.Env, adminCS kubernetes.Interface) {
+	t.Helper()
+	e := w.e
+	if err := adminCS.RbacV1().RoleBindings(v1alpha1.ControllerNamespace).Delete(e.ctx, "hpcburst-front-routing-read", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	aCS, err := kubernetes.NewForConfig(e.a.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		r, err := aCS.AuthorizationV1().SelfSubjectAccessReviews().Create(e.ctx, &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: v1alpha1.ControllerNamespace, Verb: "get", Resource: "configmaps", Name: "hpcburst-front-routing"}}}, metav1.CreateOptions{})
+		if err == nil && !r.Status.Allowed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the API server still lets agent A read the routing record after its binding was deleted: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond) // the authorizer's cache, not a wait on time
+	}
+	d := w.inventoryAs(t, asA)
+	const refused = "the caller may not read the front's routing record"
+	if u, _ := d["routingRecord"].(map[string]any); u["unknown"] != refused {
+		t.Errorf("after the refusal the routing record is %v, want unknown: %s", d["routingRecord"], refused)
+	}
+	if u, _ := d.rows(t, "modelDeployments")["inv-a"]["eligibleInstances"].(map[string]any); u["unknown"] != refused {
+		t.Errorf("after the refusal agent A's deployment's eligible count is %v", d.rows(t, "modelDeployments")["inv-a"]["eligibleInstances"])
+	}
+	if u, _ := d.rows(t, "instances")["inst-inv-a"]["routing"].(map[string]any); u["unknown"] != refused {
+		t.Errorf("after the refusal agent A's Instance's routing is %v", d.rows(t, "instances")["inst-inv-a"]["routing"])
+	}
+}
+
+// isDiscovery reports whether a path is one of the API's discovery documents (/api, /api/v1, /apis, /apis/<group>/<version>),
+// which a client reads to map a kind to its resource.
+func isDiscovery(p string) bool {
+	return p == "/api" || p == "/api/v1" || p == "/apis" || (strings.HasPrefix(p, "/apis/") && strings.Count(p, "/") <= 3)
 }

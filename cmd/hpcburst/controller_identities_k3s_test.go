@@ -21,6 +21,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -261,6 +262,56 @@ func TestControllerIdentitiesOnARealK3s(t *testing.T) {
 		t.Errorf("the agent's Operation create is logged as %+v, want level RequestResponse with a body, under %s", e, agentID.Username)
 	}
 
+	// ---- the front's routing record (beta; HBEP-5, Request path, The routing record; HBEP-11, Controllers; #834): up created
+	// the ConfigMap, and the real front, under its own role, writes its record carrying the run ID it wrote on its Lease;
+	// agent-a's inventory, with the agent's own kubeconfig, reads both through the agents' Role and finds the record current.
+	// The record's requests are logged at Metadata, unlike the Lease's, so a verb the front's role lacked would be a 403 here. ----
+	routingRecord := func() (run, leaseRun string, ok bool) {
+		cm, err := leases.CoreV1().ConfigMaps("hpcburst-system").Get(ctx, "hpcburst-front-routing", metav1.GetOptions{})
+		if err != nil {
+			return "", "", false
+		}
+		l, err := leases.CoordinationV1().Leases("hpcburst-system").Get(ctx, "front", metav1.GetOptions{})
+		if err != nil {
+			return "", "", false
+		}
+		var rec struct {
+			Run string `json:"run"`
+		}
+		if json.Unmarshal([]byte(cm.Data["record.json"]), &rec) != nil {
+			return "", "", false
+		}
+		return rec.Run, l.Annotations["hpcburst.groundnuty.github.io/front-run"], true
+	}
+	waitFor(t, 60*time.Second, "the real front's routing record, of the run on its Lease", func() bool {
+		run, leaseRun, ok := routingRecord()
+		return ok && run != "" && run == leaseRun
+	})
+	routingKnown := func() (map[string]any, bool) {
+		inv := cli(t, "inventory", "--json", "-n", "default", "--kubeconfig", agentID.Kubeconfig)
+		if inv.code != exitOK {
+			t.Fatalf("agent-a's inventory exited %d: %s", inv.code, inv.err)
+		}
+		var doc struct {
+			RoutingRecord map[string]any `json:"routingRecord"`
+		}
+		parseJSON(t, inv.out, &doc)
+		return doc.RoutingRecord, doc.RoutingRecord["writtenAt"] != nil && doc.RoutingRecord["unknown"] == nil
+	}
+	if rr, ok := routingKnown(); !ok {
+		t.Errorf("agent-a's inventory shows the routing record as %v, want it current", rr)
+	}
+	_, evs = readAudit(t, auditPath, true)
+	if findAuditBy(evs, "update", "configmaps", "hpcburst-front-routing", frontUser) == nil {
+		t.Error("the audit log holds no update of the routing record by the front")
+	}
+	for _, e := range evs {
+		if e.ResponseStatus.Code == 403 && (e.ObjectRef.Resource == "configmaps" || e.ObjectRef.Resource == "leases") &&
+			(strings.HasPrefix(e.User.Username, controllerSA) || e.User.Username == agentID.Username) {
+			t.Errorf("a routing record or Lease request was refused (403): %s %s %q by %s", e.Verb, e.ObjectRef.Resource, e.ObjectRef.Name, e.User.Username)
+		}
+	}
+
 	// ---- status: each identity valid, with its expiry and no warning ----
 	r := cli(t, h.args("status", "--json", "--no-gc-probe")...)
 	var st struct {
@@ -300,6 +351,12 @@ func TestControllerIdentitiesOnARealK3s(t *testing.T) {
 	}
 	ids2 := up()
 	check(ids2)
+	// agent-a, made before this up, still reads the record through the group's binding once the new front has written its
+	// own; the old record, of the earlier run, was kept by up and is told apart by its run ID until then.
+	waitFor(t, 60*time.Second, "agent-a's inventory to show the new front's record as current", func() bool {
+		_, ok := routingKnown()
+		return ok
+	})
 	for i, id := range ids2 {
 		tok, _ := tokenOf(t, id.Kubeconfig)
 		if tok == oldTokens[id.Name] {

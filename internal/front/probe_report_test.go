@@ -252,6 +252,9 @@ func TestRunReportsAStalledProbeAndItsReturn(t *testing.T) {
 	f, _ := runProbeFront(t, m, func(o *Options) {
 		o.Clock, o.Recorder, o.Kube = clk, rec, cs
 		o.Config.ProbeTimeout = Duration(5 * time.Minute) // the held probe outlasts the test
+		// The test follows the keeper's beats by the fake clock's timers; the routing record's writer, whose
+		// debounce and refresh are timers too, has tests of its own (record_test.go).
+		o.noRoutingRecord = true
 	}, in)
 	leaseHeld := func() bool {
 		_, err := cs.CoordinationV1().Leases(leaseNS).Get(context.Background(), leaseObj, metav1.GetOptions{})

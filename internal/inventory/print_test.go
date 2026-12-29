@@ -2,6 +2,7 @@ package inventory_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -138,5 +139,127 @@ func TestTheTextShowsARecordedEnd(t *testing.T) {
 	}
 	if strings.Contains(b.String(), "ends 2026-12-27T15:02:00Z") {
 		t.Errorf("the text shows the ignored end time:\n%s", b.String())
+	}
+}
+
+// The front's routing (beta; #834), as the printer shows it, by hand from docs/agent-cli.md: the record's write time and
+// age in the header, each deployment's eligible count beside its ready count, and under each Instance whether it is an
+// eligible member, a member that is not eligible and why, or not a member and why, the reason as HBEP-5 words it, with
+// "paused" when the front pauses it for another reason; or why it is not known. The JSON holds the same facts, the reason
+// left out of an eligible member.
+func TestTheTextAndTheJSONShowTheFrontsRouting(t *testing.T) {
+	inv := &inventory.Inventory{
+		SchemaVersion: 1, ObservedAt: "2026-11-20T10:01:30Z", Scope: inventory.Scope{Namespace: "team"},
+		RoutingRecord: inventory.RecordWritten("2026-11-20T10:00:00Z", inventory.Span(90*time.Second)),
+		ModelDeployments: []inventory.DeploymentRow{
+			{Namespace: "team", Name: "md-alice", Owner: inventory.Text(alice), Purpose: inventory.Text("nightly run"), Instances: 2,
+				ReadyInstances: inventory.Count(2), EligibleInstances: inventory.Count(1), Providers: []string{"sano"}},
+		},
+		Allocations: []inventory.AllocationRow{},
+		Instances: []inventory.InstanceRow{
+			{Namespace: "team", Name: "i-1", Owner: inventory.Text(alice), Purpose: inventory.Text("p"), Phase: inventory.Text("ready"), Allocation: "a-1",
+				Routing: inventory.Routed(inventory.InstanceRouting{Member: true, Eligible: true})},
+			{Namespace: "team", Name: "i-2", Owner: inventory.Text(alice), Purpose: inventory.Text("p"), Phase: inventory.Text("ready"), Allocation: "a-2",
+				Routing: inventory.Routed(inventory.InstanceRouting{Member: true, Reason: "agent_unreachable"})},
+			{Namespace: "team", Name: "i-3", Owner: inventory.Text(alice), Purpose: inventory.Text("p"), Phase: inventory.Text("ready"), Allocation: "a-3",
+				Routing: inventory.Routed(inventory.InstanceRouting{Member: true, Paused: true, Reason: "paused"})},
+			{Namespace: "team", Name: "i-4", Owner: inventory.Text(alice), Purpose: inventory.Text("p"), Phase: inventory.Text("ready"), Allocation: "a-4",
+				Routing: inventory.Routed(inventory.InstanceRouting{Member: true, Paused: true, Reason: "no_healthy_worker"})},
+			{Namespace: "team", Name: "i-5", Owner: inventory.Text(alice), Purpose: inventory.Text("p"), Phase: inventory.Text("draining"), Allocation: "a-5",
+				Routing: inventory.Routed(inventory.InstanceRouting{Reason: "past_drain_start"})},
+			{Namespace: "team", Name: "i-6", Owner: inventory.Text(alice), Purpose: inventory.Text("p"), Phase: inventory.Text("ready"), Allocation: "a-6",
+				Routing: inventory.Unknown("not in the front's record")},
+		},
+		Providers: []inventory.ProviderRow{}, Operations: []inventory.OperationRow{},
+	}
+	var b bytes.Buffer
+	if err := inventory.WriteText(&b, inv); err != nil {
+		t.Fatal(err)
+	}
+	want := `inventory at 2026-11-20T10:01:30Z, namespace team
+front routing record: written at 2026-11-20T10:00:00Z, age 1m30s
+ModelDeployments:
+  team/md-alice: owner example-alice, purpose "nightly run"
+    instances 2 (ready 2, eligible 1), no end time, Providers sano
+Allocations:
+  none
+Instances:
+  team/i-1: owner example-alice, purpose "p", phase ready, Allocation a-1
+    routing: eligible member
+  team/i-2: owner example-alice, purpose "p", phase ready, Allocation a-2
+    routing: member, not eligible (agent unreachable)
+  team/i-3: owner example-alice, purpose "p", phase ready, Allocation a-3
+    routing: member, not eligible (paused)
+  team/i-4: owner example-alice, purpose "p", phase ready, Allocation a-4
+    routing: member, not eligible (no healthy worker), paused
+  team/i-5: owner example-alice, purpose "p", phase draining, Allocation a-5
+    routing: not a member (past its drain start)
+  team/i-6: owner example-alice, purpose "p", phase ready, Allocation a-6
+    routing: unknown (not in the front's record)
+Providers:
+  none
+Operations awaiting approval:
+  none
+`
+	if got := b.String(); got != want {
+		t.Errorf("the text differs.\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	b.Reset()
+	if err := inventory.WriteJSON(&b, inv); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		RoutingRecord    json.RawMessage `json:"routingRecord"`
+		ModelDeployments []struct {
+			EligibleInstances json.RawMessage `json:"eligibleInstances"`
+		} `json:"modelDeployments"`
+		Instances []struct {
+			Routing json.RawMessage `json:"routing"`
+		} `json:"instances"`
+	}
+	if err := json.Unmarshal(b.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	compact := func(raw json.RawMessage) string {
+		var c bytes.Buffer
+		if err := json.Compact(&c, raw); err != nil {
+			t.Fatal(err)
+		}
+		return c.String()
+	}
+	if got, want := compact(doc.RoutingRecord), `{"writtenAt":"2026-11-20T10:00:00Z","age":"1m30s"}`; got != want {
+		t.Errorf("routingRecord %s, want %s", got, want)
+	}
+	if got := compact(doc.ModelDeployments[0].EligibleInstances); got != "1" {
+		t.Errorf("eligibleInstances %s, want 1", got)
+	}
+	for i, want := range []string{
+		`{"member":true,"eligible":true,"paused":false}`,
+		`{"member":true,"eligible":false,"paused":false,"reason":"agent_unreachable"}`,
+		`{"member":true,"eligible":false,"paused":true,"reason":"paused"}`,
+		`{"member":true,"eligible":false,"paused":true,"reason":"no_healthy_worker"}`,
+		`{"member":false,"eligible":false,"paused":false,"reason":"past_drain_start"}`,
+		`{"unknown":"not in the front's record"}`,
+	} {
+		if got := compact(doc.Instances[i].Routing); got != want {
+			t.Errorf("instance %d's routing %s, want %s", i, got, want)
+		}
+	}
+
+	// Not known: the header says why, and the count reads unknown with the same reason.
+	notKnown := inventory.Unknown("the front's heartbeat Lease is stale: it has no renewTime")
+	inv.RoutingRecord, inv.ModelDeployments[0].EligibleInstances = notKnown, notKnown
+	b.Reset()
+	if err := inventory.WriteText(&b, inv); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"front routing record: unknown (the front's heartbeat Lease is stale: it has no renewTime)\n",
+		"    instances 2 (ready 2, eligible unknown (the front's heartbeat Lease is stale: it has no renewTime)), no end time, Providers sano\n",
+	} {
+		if !strings.Contains(b.String(), line) {
+			t.Errorf("the text lacks %q:\n%s", line, b.String())
+		}
 	}
 }

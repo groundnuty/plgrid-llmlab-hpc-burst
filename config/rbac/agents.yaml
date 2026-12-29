@@ -1,5 +1,7 @@
 # The agents' namespace, the three ClusterRoles that bound them, and the two bindings that give two of
-# those roles to every agent (HBEP-10, Identities and roles; issue #589, PRs 2 and 3).
+# those roles to every agent (HBEP-10, Identities and roles; issue #589, PRs 2 and 3); and, at the end, the
+# Role and RoleBinding in hpcburst-system by which every agent reads the front's routing record (beta, #834),
+# which the launcher applies apart from the rest (see there).
 #
 # hpcburst up installs every object here on every start and resets each to this file: a role's
 # rules, a binding's subjects (a binding whose roleRef differs is deleted and made again, since
@@ -111,6 +113,45 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: hpcburst-agent
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:serviceaccounts:hpcburst-agents
+---
+# The agents' read of the front's routing record (beta, proposed; HBEP-10, Identities and roles, and Inventory; HBEP-11,
+# Controllers; #834): GET of the ConfigMap hpcburst-front-routing and of the Lease front, each by name and nothing else,
+# in hpcburst-system, for hpcburst inventory's routability. It is bound ONCE, by the RoleBinding of the same name, to the
+# agents' GROUP, so an identity made before it, or by another install, holds it too.
+#
+# These two are namespaced in hpcburst-system, which this file does not create and which does not exist yet when up
+# applies the rest of this file (before the controllers): the launcher applies them, reset to this file, at every up and
+# every upgrade right AFTER it creates that namespace, with the controllers' identities and the front's empty ConfigMap
+# (InstallFrontRouting in internal/launcher/agents.go). They are not part of the narrow and wide forms above, and status's
+# check of the agents' roles does not read them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hpcburst-front-routing-read
+  namespace: hpcburst-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["hpcburst-front-routing"]
+    verbs: ["get"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["front"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hpcburst-front-routing-read
+  namespace: hpcburst-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hpcburst-front-routing-read
 subjects:
   - apiGroup: rbac.authorization.k8s.io
     kind: Group

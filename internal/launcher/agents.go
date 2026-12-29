@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/config/rbac"
 )
 
@@ -61,13 +62,24 @@ type agentManifest struct {
 	namespace *unstructured.Unstructured
 	roles     []*unstructured.Unstructured
 	bindings  []*unstructured.Unstructured
+	// routingRole and routingBinding are the Role and RoleBinding of hpcburst-system by which the agents' group reads
+	// the front's routing record (beta; HBEP-10, Identities and roles; #834). They are not among all(): that namespace
+	// does not exist yet when up applies the rest, and InstallFrontRouting applies them once it does.
+	routingRole    *unstructured.Unstructured
+	routingBinding *unstructured.Unstructured
 }
 
-// all returns the objects in apply order: the namespace, the roles, then the bindings.
+// all returns the objects InstallAgentAccess applies, in apply order: the namespace, the ClusterRoles, then the
+// ClusterRoleBindings.
 func (m *agentManifest) all() []*unstructured.Unstructured {
 	out := []*unstructured.Unstructured{m.namespace}
 	out = append(out, m.roles...)
 	return append(out, m.bindings...)
+}
+
+// everything returns every object of the file, in its order: all(), then the routing record's Role and RoleBinding.
+func (m *agentManifest) everything() []*unstructured.Unstructured {
+	return append(m.all(), m.routingRole, m.routingBinding)
 }
 
 // agentObjects decodes the embedded manifest and checks its shape (agentManifestOf).
@@ -80,22 +92,31 @@ func agentObjects() (*agentManifest, error) {
 }
 
 // agentManifestOf sorts decoded objects into an agentManifest. It refuses anything but the namespace,
-// the three roles and the two bindings, each once, so that a change to the file that the launcher
-// does not understand stops here and not at a start.
+// the three roles and the two bindings, and the routing record's Role and RoleBinding (routingReadOf), each
+// once, so that a change to the file that the launcher does not understand stops here and not at a start.
 func agentManifestOf(objs []*unstructured.Unstructured) (*agentManifest, error) {
 	m := &agentManifest{}
 	for _, o := range objs {
+		inSystem := o.GetNamespace() == v1alpha1.ControllerNamespace && o.GetName() == v1alpha1.FrontRoutingReadRole &&
+			o.GetAPIVersion() == "rbac.authorization.k8s.io/v1"
 		switch {
 		case o.GetKind() == "Namespace" && m.namespace == nil && o.GetName() == AgentsNamespace:
 			m.namespace = o
-		case o.GetKind() == "ClusterRole" && o.GetAPIVersion() == "rbac.authorization.k8s.io/v1":
+		case o.GetKind() == "ClusterRole" && o.GetAPIVersion() == "rbac.authorization.k8s.io/v1" && o.GetNamespace() == "":
 			m.roles = append(m.roles, o)
-		case o.GetKind() == "ClusterRoleBinding" && o.GetAPIVersion() == "rbac.authorization.k8s.io/v1":
+		case o.GetKind() == "ClusterRoleBinding" && o.GetAPIVersion() == "rbac.authorization.k8s.io/v1" && o.GetNamespace() == "":
 			m.bindings = append(m.bindings, o)
+		case o.GetKind() == "Role" && inSystem && m.routingRole == nil:
+			m.routingRole = o
+		case o.GetKind() == "RoleBinding" && inSystem && m.routingBinding == nil:
+			m.routingBinding = o
 		default:
-			return nil, fmt.Errorf("the agents manifest holds an unexpected %s %s, want the namespace %s, the ClusterRoles %v and the ClusterRoleBindings %v",
-				o.GetKind(), o.GetName(), AgentsNamespace, agentRoleNames, agentBindingNames)
+			return nil, fmt.Errorf("the agents manifest holds an unexpected %s %s/%s, want the namespace %s, the ClusterRoles %v, the ClusterRoleBindings %v, and the Role and RoleBinding %s of %s, each once",
+				o.GetKind(), o.GetNamespace(), o.GetName(), AgentsNamespace, agentRoleNames, agentBindingNames, v1alpha1.FrontRoutingReadRole, v1alpha1.ControllerNamespace)
 		}
+	}
+	if err := routingReadOf(m.routingRole, m.routingBinding); err != nil {
+		return nil, err
 	}
 	names := func(os []*unstructured.Unstructured) []string {
 		var n []string
@@ -110,6 +131,66 @@ func agentManifestOf(objs []*unstructured.Unstructured) (*agentManifest, error) 
 			names(m.roles), names(m.bindings), AgentsNamespace, sorted(agentRoleNames), sorted(agentBindingNames))
 	}
 	return m, nil
+}
+
+// routingRead is what the agents' Role in hpcburst-system may grant, by hand from HBEP-10 (Identities and roles):
+// get of the ConfigMap hpcburst-front-routing and of the Lease front, each by name, and nothing else.
+var routingRead = []string{
+	" configmaps get " + v1alpha1.FrontRoutingConfigMap,
+	"coordination.k8s.io leases get " + v1alpha1.LeaseFront,
+}
+
+// routingReadOf checks the routing record's Role and RoleBinding (HBEP-10, Identities and roles; beta, #834): the Role
+// grants exactly routingRead, rule by rule each of one group, one resource, one name and the verb get, with no
+// aggregationRule; the RoleBinding names that Role and the agents' group, and nothing else.
+func routingReadOf(role, binding *unstructured.Unstructured) error {
+	if role == nil || binding == nil {
+		return fmt.Errorf("the agents manifest lacks the Role or the RoleBinding %s of %s, by which the agents read the front's routing record", v1alpha1.FrontRoutingReadRole, v1alpha1.ControllerNamespace)
+	}
+	if _, ok := role.Object["aggregationRule"]; ok {
+		return fmt.Errorf("the Role %s has an aggregationRule", role.GetName())
+	}
+	rules, _, err := unstructured.NestedSlice(role.Object, "rules")
+	if err != nil {
+		return fmt.Errorf("the Role %s's rules: %w", role.GetName(), err)
+	}
+	var got []string
+	for i, r := range rules {
+		rm, _ := r.(map[string]any)
+		one := func(key string) (string, bool) {
+			vals, _ := rm[key].([]any)
+			if len(vals) != 1 {
+				return "", false
+			}
+			s, ok := vals[0].(string)
+			return s, ok
+		}
+		g, okG := one("apiGroups")
+		res, okR := one("resources")
+		name, okN := one("resourceNames")
+		verb, okV := one("verbs")
+		_, urls := rm["nonResourceURLs"]
+		if !okG || !okR || !okN || !okV || verb != "get" || urls {
+			return fmt.Errorf("the Role %s's rule %d is %v: each rule is one group, one resource, one name and the verb get", role.GetName(), i+1, rm)
+		}
+		got = append(got, g+" "+res+" "+verb+" "+name)
+	}
+	slices.Sort(got)
+	if want := sorted(routingRead); !slices.Equal(got, want) {
+		return fmt.Errorf("the Role %s grants %q, want %q: get of the routing record and of the front's Lease, by name, and nothing else", role.GetName(), got, want)
+	}
+	ref, _, _ := unstructured.NestedStringMap(binding.Object, "roleRef")
+	if ref["kind"] != "Role" || ref["name"] != v1alpha1.FrontRoutingReadRole || ref["apiGroup"] != "rbac.authorization.k8s.io" {
+		return fmt.Errorf("the RoleBinding %s names the role %v, want the Role %s", binding.GetName(), ref, v1alpha1.FrontRoutingReadRole)
+	}
+	subjects, _, _ := unstructured.NestedSlice(binding.Object, "subjects")
+	if len(subjects) != 1 {
+		return fmt.Errorf("the RoleBinding %s has %d subjects, want only the group %s", binding.GetName(), len(subjects), AgentsGroup)
+	}
+	if sm, _ := subjects[0].(map[string]any); sm["kind"] != "Group" || sm["name"] != AgentsGroup || sm["apiGroup"] != "rbac.authorization.k8s.io" || sm["namespace"] != nil {
+		return fmt.Errorf("the RoleBinding %s names the subject %v, want only the group %s", binding.GetName(), sm, AgentsGroup)
+	}
+	return nil
 }
 
 func sorted(s []string) []string {
@@ -141,7 +222,7 @@ func (m *agentManifest) narrowed() (*agentManifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &agentManifest{namespace: m.namespace, bindings: m.bindings}
+	out := &agentManifest{namespace: m.namespace, bindings: m.bindings, routingRole: m.routingRole, routingBinding: m.routingBinding}
 	for _, r := range m.roles {
 		if r.GetName() == AgentRoleName {
 			r = narrow
@@ -282,6 +363,69 @@ func resetFields(ctx context.Context, dyn dynamic.Interface, gvr schema.GroupVer
 	})
 	if err != nil {
 		return fmt.Errorf("set the %s %s to the manifest's: %w", want.GetKind(), want.GetName(), err)
+	}
+	return nil
+}
+
+var configMapGVR = schemaGVR("", "v1", "configmaps")
+
+// InstallFrontRouting is what up and upgrade do for the front's routing record right after they create the namespace
+// hpcburst-system (beta, proposed; HBEP-5, Request path, The routing record; HBEP-10, Identities and roles; HBEP-11,
+// Controllers; #834). It creates the ConfigMap v1alpha1.FrontRoutingConfigMap there, empty, when it is absent, and
+// leaves one that exists as it is, so the front's record survives every up and upgrade: the front's role cannot create
+// it, since a role cannot narrow a create by name. And it applies the agents' Role and RoleBinding of agents.yaml by
+// which every agent reads the record and the front's Lease, reset to the file first as the agents' other objects are:
+// the Role's rules and no aggregationRule, the binding's subjects, and a binding whose roleRef differs deleted and made
+// again. The namespace must exist (ensureControllerNamespace).
+func InstallFrontRouting(ctx context.Context, cfg *rest.Config, log io.Writer) error {
+	m, err := agentObjects()
+	if err != nil {
+		return err
+	}
+	dyn, mapper, err := newApplier(cfg)
+	if err != nil {
+		return err
+	}
+	return installFrontRouting(ctx, dyn, m, func(o *unstructured.Unstructured) error { return applyOne(ctx, dyn, mapper, o) }, log)
+}
+
+func installFrontRouting(ctx context.Context, dyn dynamic.Interface, m *agentManifest, apply func(*unstructured.Unstructured) error, log io.Writer) error {
+	cm := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]any{"name": v1alpha1.FrontRoutingConfigMap, "namespace": v1alpha1.ControllerNamespace}}}
+	switch _, err := dyn.Resource(configMapGVR).Namespace(v1alpha1.ControllerNamespace).Create(ctx, cm, metav1.CreateOptions{FieldManager: fieldManager}); {
+	case apierrors.IsAlreadyExists(err):
+		logf(log, "the ConfigMap %s/%s exists: kept as it is", v1alpha1.ControllerNamespace, v1alpha1.FrontRoutingConfigMap)
+	case err != nil:
+		return fmt.Errorf("create the front's routing record, the ConfigMap %s/%s: %w", v1alpha1.ControllerNamespace, v1alpha1.FrontRoutingConfigMap, err)
+	default:
+		logf(log, "created the ConfigMap %s/%s, empty", v1alpha1.ControllerNamespace, v1alpha1.FrontRoutingConfigMap)
+	}
+	if err := resetFields(ctx, dyn, roleGVR, m.routingRole, "rules", "aggregationRule"); err != nil {
+		return err
+	}
+	want := m.routingBinding
+	res := resourceOf(dyn, roleBindingGVR, want)
+	cur, err := res.Get(ctx, want.GetName(), metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("read the RoleBinding %s: %w", want.GetName(), err)
+	case !sameField(cur, want, "roleRef"):
+		uid := cur.GetUID()
+		if err := res.Delete(ctx, want.GetName(), metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete the RoleBinding %s, whose roleRef differs from the manifest's: %w", want.GetName(), err)
+		}
+		logf(log, "deleted RoleBinding %s: its roleRef differs from the manifest's, and a roleRef cannot change", want.GetName())
+	default:
+		if err := resetFields(ctx, dyn, roleBindingGVR, want, "subjects"); err != nil {
+			return err
+		}
+	}
+	for _, o := range []*unstructured.Unstructured{m.routingRole, m.routingBinding} {
+		if err := apply(o); err != nil {
+			return err
+		}
+		logf(log, "applied %s %s/%s", o.GetKind(), o.GetNamespace(), o.GetName())
 	}
 	return nil
 }

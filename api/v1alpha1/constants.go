@@ -206,6 +206,24 @@ const LeaseLifecycle = "lifecycle"
 // ControllerNamespace (HBEP-8, Events: Observers; HBEP-11).
 const LeaseFront = "front"
 
+// AnnotationFrontRun is the annotation on the front's heartbeat Lease that holds
+// the front's run ID: 128 random bits the front draws at each start, written in
+// the same write that takes the Lease and in each renewal. The front's routing
+// record holds the same ID, so a record of another run is told apart from the
+// current one (HBEP-5, Request path, The routing record; beta, #834).
+const AnnotationFrontRun = Group + "/front-run"
+
+// FrontRoutingConfigMap is the name of the front's routing record, a ConfigMap in
+// ControllerNamespace that the launcher creates empty and the front alone writes
+// (HBEP-5, Request path, The routing record; HBEP-11, Controllers; beta, #834).
+const FrontRoutingConfigMap = "hpcburst-front-routing"
+
+// FrontRoutingReadRole is the name of the agents' Role in ControllerNamespace,
+// and of its RoleBinding to the agents' group, that lets an agent get the
+// routing record and the front's Lease by name (HBEP-10, Identities and roles;
+// beta, #834).
+const FrontRoutingReadRole = "hpcburst-front-routing-read"
+
 // ProviderLeaseName returns the name of a Provider's leader Lease: one per
 // Provider, named after it (HBEP-11, Controllers). The "provider-" prefix
 // keeps a Provider named "lifecycle" from sharing the lifecycle controller's

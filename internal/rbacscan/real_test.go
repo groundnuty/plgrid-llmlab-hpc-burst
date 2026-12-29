@@ -102,6 +102,9 @@ func TestTheScanSeesEachIdentityAtWork(t *testing.T) {
 		{lifecycle, "cmd/hpcburst-controller/tunnel.go", "pluginFeed", "cache.GetInformer"}, // through the interface tunnel.go declares
 		{provider, "internal/providerctl/keeper.go", "", ""},
 		{front, "internal/front/records.go", "listRecords", ""},
+		// The routing record's read and update (beta; HBEP-5, Request path, The routing record; #834): the front's
+		// Role grants them on the one ConfigMap's name, and a scan that lost them would call that rule unused.
+		{front, "internal/front/record.go", "put", ""},
 	} {
 		found := false
 		for _, st := range res.Sites {
