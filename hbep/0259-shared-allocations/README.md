@@ -4,6 +4,8 @@
 
 This HBEP tells the story of several models sharing one Allocation, the Slurm job that holds GPUs. Each model declares how much of a GPU its Instance needs. The framework puts an Instance into an Allocation that has room before it submits a new job, caps each engine at its declared share, and lets another model claim the room a smaller one leaves free. The HBEP names what a deployment declares, what the framework derives, the requirements, and which HBEP will own each. The mechanism comes in amendments after it.
 
+**Phase 1, fixed sharing, is implementable** (amended 2026-12-29): deployments that declare shares and name each other share one Allocation, each engine capped at its share. Claiming free room and repurposing (phases 2 and 3) stay design, not built until a later amendment.
+
 ## Motivation
 
 HBEP-3 decided the cardinality long ago: "One Allocation may host several Instances at once when its resources allow. Alpha places one Instance per Allocation" (HBEP-3, open question 8). HBEP-7 still builds only the alpha case: "one Instance per Allocation" (HBEP-7, Summary). This issue, #259, opened at the owner's request on 6 Nov 2026, holds the larger "pilot job" idea, which includes repurposing across models.
@@ -72,13 +74,14 @@ These are steps S0 to S5.
 
 ### Open questions
 
-1. **The unit of a share:** GPU memory per GPU (proposed), or a fraction of a GPU. Memory survives a change of GPU model; a fraction doesn't.
-2. **Who packs:** the lifecycle controller (proposed), which already plans Allocations, or the Provider's controller.
-3. **The agent:** one allocation agent per Allocation, running several engines and their tunnel processes. One agent per Instance is ruled out: it would break the Allocation's single relay socket and the agent's identity for requeue detection (HBEP-6, HBEP-7).
-4. **Claiming:** automatic for deployments that opt in (proposed), or each claim approved (HBEP-10).
-5. **Engine start order:** one at a time, each with an explicit cache size, or in parallel with explicit caps.
-6. **Contended room:** who gets free room when several deployments want it. The oldest waiting request first (proposed).
-7. **Mixed accelerators:** whether an Instance may span GPUs of one Allocation with different free memory.
+Decided by the science agent's rulings on the review round (#259, comment 8182252240), unless marked open:
+1. **The unit of a share:** GPU memory per GPU. **Decided.** Memory survives a change of GPU model; a fraction doesn't.
+2. **Who packs:** the lifecycle controller, which already plans Allocations. **Decided.**
+3. **The agent:** one allocation agent per Allocation, running several Instances' engines and tunnel processes. **Decided.** One agent per Instance is ruled out: it would break the Allocation's single relay socket and the agent's identity for requeue detection (HBEP-6, HBEP-7).
+4. **Claiming:** automatic for deployments that opt in, without approval (proposed, phase 2; not built until its amendment).
+5. **Engine start order:** one at a time on a shared device, each after the previous is ready. **Decided:** concurrent starts corrupt the engine's memory profiling.
+6. **Contended room:** the oldest waiting request first (proposed, phase 2).
+7. **Mixed accelerators:** phase 1 shares only Instances of one GPU; an Instance across GPUs of different free memory is open, for a later phase.
 
 ## Design details
 
@@ -93,18 +96,111 @@ These are steps S0 to S5.
 | S4, S5 | HBEP-7 | freeing a share; handover per Instance |
 
 **Phases:**
-1. **Fixed sharing:** deployments that declare shares and name each other share one Allocation. That covers the owner's Nanbeige-plus-Inkling case with the smallest change.
-2. **Claiming:** any opted-in deployment may claim free room in a running Allocation.
-3. **Repurposing:** HBEP-7's repurposing, already decided, generalised to shares.
+1. **Fixed sharing (implementable, amended 2026-12-29):** deployments that declare shares and name each other share one Allocation. That covers the owner's Nanbeige-plus-Inkling case, and the operator's two small models on one A100 (comment 8178158373), with the smallest change. Its design is the next section.
+2. **Claiming (proposed; not built until a later amendment):** any opted-in deployment may claim free room in a running Allocation.
+3. **Repurposing (proposed; not built until a later amendment):** HBEP-7's repurposing, already decided, generalised to shares.
+
+Only phase 1 is implementable. Phases 2 and 3, S3 and R6 stay design: no code may be built from them until an amendment makes them implementable.
+
+### Phase 1: fixed sharing (implementable)
+
+Amended 2026-12-29, by the science agent's rulings on the review round (#259, comment 8182252240). Each rule below reduces to today's behaviour for a deployment that declares no share.
+
+**The declaration** (HBEP-3, HBEP-11; proposed names):
+- **The GPU share,** `spec.share` on a ModelDeployment (proposed name): `gpuMemory`, a quantity per GPU of its Instance, and `with`, the names of the ModelDeployments in its namespace it shares with. With no `spec.share`, a deployment runs exactly as today.
+- **The host share,** `spec.resources` (proposed name): `cpusPerGpu` and `memPerGpu`, named as the profile's partition fields, and **never above the profile's** (checked by the controller against the profile). It is the one field family for a deployment's host needs. In phase 1 a deployment with a share sets it, and it is what that Instance needs inside the job; without a share it is refused at admission in this amendment. #834's per-deployment host share (lower only), the unshared case, reuses the same field under its own ruling.
+- **Validation at admission** (CEL, each rule with its `hack/mutate-cel.sh` row). A deployment with a share sets `spec.resources`; sets neither `gpu-memory-utilization` nor `kv-cache-memory-bytes` in its flags (the framework sets the cap); has one GPU per Instance (`tensor-parallel-size` and `pipeline-parallel-size` absent or 1); has `workersPerInstance` 1; and has `overAllocation` 0. A deployment without a share has no `spec.resources` (until #834's lower-only item rules on it).
+- **Validation by the controller, against the profile** (CEL can't see it; a refusal is `SpecUnsupported`): the shares placed on one device sum to at most the profile's `gpuMemory` for the class minus a headroom of 5% of it (proposed), and the members' `spec.resources` (`cpusPerGpu`, `memPerGpu` times their GPUs) to at most what the job requests (the profile's `cpusPerGpu` and `memPerGpu`, capped as today). The job is still submitted with whole GPUs and its profile's CPUs and memory; nothing is resized after submission.
+
+**Placement** (HBEP-7):
+- **The group.** Deployments that name each other in `share.with` form a group, within one namespace. The first of them to reconcile creates the Allocation, sized as today for one GPU, on a Provider every member allows, and places its own Instance. Each other member joins by claiming room on it. A name not returned (a deployment that doesn't name this one back), a member in another namespace, or no Provider all members allow leaves a deployment to run alone, capped at its share, in an Allocation of its own.
+- **The share record.** An Allocation's claimed room is the annotation `hpcburst.groundnuty.github.io/shares`, a JSON list of {deployment, Instance, GPU index, `gpuMemory`, `cpusPerGpu`, `memPerGpu`}, the lifecycle controller's own mark, as its idle-since anchor is (so no new permission, and no second writer of the Allocation's status). It is written only by compare-and-swap on the Allocation's resourceVersion, for a claim and for the release gate alike, so decisions on one Allocation are serialised across every deployment that shares it, whatever the lifecycle controller's work queue runs at once. A claim is written before the Instance is created. A pass of a deployment that finds an entry naming an Instance of its own that doesn't exist removes it, by the same compare-and-swap, before it places again, so a controller restart between the two leaves no room held.
+- **Who sees whom.** Every decision about an Allocation (release, warm placement, keep, the idle anchor) counts the live Instances on it across every deployment, by its share record and `spec.allocationRef`, not only the deciding deployment's own.
+- **Ownership** (R2a): the Allocation's deployments are its Instances'. Its retention is the longest of theirs (keeping is the cautious direction). It is released only when it hosts no live Instance, under that retention.
+
+**The cap** (HBEP-7, The allocation agent):
+- The Instance's `launch` carries the share in bytes; the agent computes `gpu-memory-utilization` = share ÷ the device's total memory, as the agent registered it (`agentapi.GPU.MemoryMiB`), rounded down to four decimals. The flag isn't a deployment-ID input (HBEP-3), so a share never changes an ID.
+- vLLM documents `gpu-memory-utilization` as a per-process budget of the device's total memory, covering the weights, activations and the cache. It is a budget the engine keeps to, not a wall: the test plan checks that it holds.
+- **Verification** compares the engine's reported `gpu_memory_utilization` with the injected cap, as numbers: an engine that didn't take its cap fails verification, as a settings contradiction.
+
+**Start order and builds:**
+- Engines on one device start one at a time: each waits until the previous one is ready. Concurrent starts corrupt vLLM's memory profiling, which reads the device's free memory.
+- Image builds in one job are serialised, and an Instance joining a running Allocation has its image staged first, so a cold build's peak (HBEP-7, The allocation agent: staging) never meets a loaded co-tenant's host memory.
+
+**The agent** (HBEP-7, HBEP-6):
+- **Several Instances.** The desired state lists the Instances an Allocation hosts, each with its `launch`, its share and its device index, and the agent's report lists each one's state. The warm-up budget of a report is divided among its Instances, so a report stays within its 4 MiB bound.
+- **Its own namespace.** Each Instance's run directory, sockets, logs, chat template, router and home are under `<runDir>/<instance UID>/`, so two Instances' `worker-0` never meet.
+- **Devices.** An Instance's device is named in its desired state; two Instances of a shared Allocation may name the same one.
+- **Tunnels.** Each Instance gets its own frpc (and its bulk path's) and forwarder, as HBEP-6 already counts them; the Allocation's relays in host-dialed mode stay shared.
+- **Mixed versions.** An agent that can run several Instances says so when it registers (a capability, proposed name `instances`). A shared placement goes only onto an Allocation whose agent declared it; an older agent's Allocation is never shared, and the desired state it gets keeps today's single Instance.
+
+**Failures and release** (HBEP-7, Health and restarts; Keep on failure):
+- **The top rung.** In a shared Allocation, the new-Allocation rung ends the failed Instance and moves it to a new Allocation, never back to the one it failed on; the shared Allocation is released only if nothing else on it serves. The move needs a slot like any new primary, and waits for one as today (`SubmitLimitReached`, or no-overlap mode's own rule).
+- **A shared Allocation is never kept after a failure** while another Instance on it lives.
+- **Crashes are correlated across the Instances of one device:** an exit that coincides with a co-tenant's doesn't count toward the crash-loop hold.
+
+**Handover** (HBEP-7, Handover; Per-user limits):
+- **One slot.** A shared Allocation reserves one replacement slot for all its Instances.
+- **One time.** Their joint replacement is due at the earliest of their planned times; it packs the live, unheld members only (a held or ended deployment gets no replacement, as today), and each member's Instance otherwise hands over by HBEP-7's rules.
+- **Packing onto a pending replacement.** A member's replacement may join a sibling's replacement Allocation while it is pending, by claiming room on it.
+
+**The throughput gate** (HBEP-4, HBEP-7): a shared Instance records only, until an expected-performance entry keyed by its share and its device's co-tenancy exists. `ReferenceKey` gains both.
+
+**Signals and accounting** (HBEP-8, HBEP-9): verification records carry the share and the injected cap; an Allocation's GPU-hours are split among its Instances by their GPU memory shares over the time each held its share.
+
+**Phase 1 excludes** (proposed, for the science agent's ruling): hedging, over-allocation extras, the one-off serving window, `releaseWhenUnusable` and multi-GPU or multi-worker Instances for a deployment with a share; and a shared Allocation is never a fair-share step's target (HBEP-7, Fair yielding), though its GPUs count toward the Provider's total once.
+
+**Cases:**
+- **A member never appears:** the others run in the group's Allocation; its room stays free.
+- **A member ends** (its end time, a scale-down, or a failure that isn't retried): its share is freed. In phase 1 freed room is used only by the group's own members (a member's restart or replacement), never claimed by another deployment.
+- **A member's Instance fails its top rung:** it moves to a new Allocation; the others serve on.
+- **A member is held** (the crash-loop hold): it places nothing; the others serve on, and the joint replacement leaves it out.
+- **The job ends or fails:** every Instance in it goes down at once (shared fate), and each deployment provisions again by its own rules.
+
+**A stated limit, the front's cap:** a shared Instance's front cap is unchanged (`routing.instanceCap`, else `maxNumSeqs` × workers; HBEP-5). Each engine's own KV report already bounds its token budget, and qualification refuses an Instance whose cache can't hold `targetSessions` × `contextTokens.typical` (HBEP-7). So a share too small for its declared shape fails at start, and an operator who wants a tighter count sets `routing.instanceCap`.
 
 ### Test plan
 
 - **CI:** with the engine double, two Instances in one Allocation, each verified and serving; one killed and restarted while the other serves on; a third deployment claiming the room the first leaves.
 - **Live, Sano:** Nanbeige4.3-3B and Inkling-2-Mini in one 1-GPU Allocation. Each passes its modelserve checks (#822) through the front, and killing one engine leaves the other serving.
+- **Phase 1, CI** (the engine double, amended 2026-12-29):
+  - a group of two placed on one Allocation, the second by a claim; the share record written by compare-and-swap, a concurrent claim by another pass losing and retrying;
+  - a restart between a claim and its Instance's creation, leaving no room held;
+  - each Instance's engine started with its cap, the second only after the first is ready, and verification failing an engine that reports another cap;
+  - two Instances' sockets, logs and templates apart under their UIDs, on one device;
+  - one Instance's top rung moving it to a new Allocation while the other serves, and the shared Allocation released only when it is empty;
+  - a drain of one member leaving the Allocation in place for the other;
+  - one replacement slot and one joint replacement, at the earliest member's time;
+  - a shared Instance's gate recording only;
+  - an older agent's Allocation never shared;
+  - each admission refusal (a cap in the flags, more than one GPU, workers above 1, overAllocation above 0) and the controller's refusal of an oversized share.
+- **Phase 1, the engine's own checks** (a test item, not an assumption): vLLM v0.35.0's behaviour when a second engine starts beside a running one: its start-time check of free memory against its budget, if it has one, and that each engine stays within its `gpu-memory-utilization` under load.
 
 ### Graduation criteria
 
-None while provisional. The amendments carry their own criteria.
+- **Phase 1, beta:** the live Sano row above passes, with the two engines on one A100, each verified, serving its modelserve checks through the front, and one engine killed while the other serves on.
+- Phases 2 and 3 carry their own criteria in their amendments.
+
+### Compatibility and upgrades
+
+- **API:** `spec.share` and `spec.resources` are new optional fields; a deployment without them is unchanged. The share record is a new annotation on an Allocation, absent on every Allocation from before; no RBAC changes.
+- **Mixed versions:** a running Allocation keeps its own agent build across an upgrade (HBEP-6). An agent that doesn't declare the capability to run several Instances is never given a co-tenant, and its desired state keeps the single Instance.
+- **Downgrade:** a controller without phase 1 ignores the share record, reads a shared Allocation's first Instance only, and would release it under the others. So a downgrade first ends the deployments that share (or scales them to 0), and only then rolls back.
+
+### Security
+
+- **No new credential.** Each Instance keeps its own key and its own tunnel; an Instance's key and Hub token reach only its own engine's environment, never a co-tenant's.
+- **No isolation between co-tenants beyond their caps:** they run as one user in one job, so they can read each other's files in the job's directories. Only deployments of one namespace, which name each other, share.
+
+## Operational readiness
+
+1. **Working:** each shared Instance reports ready and serves its modelserve checks through the front; `hpcburst inventory` shows both on one Allocation. Not working: an Instance not ready, or a verification failed on its cap.
+2. **A restart mid-operation:** the share record is level state on the Allocation; a claim whose Instance was never created is removed by the next pass.
+3. **Success while failing:** an engine that ignores its cap still serves until its co-tenant is starved; verification compares the reported cap with the injected one, and the test plan checks the cap holds under load.
+4. **Provider limits:** whole GPUs per job (no GRES sharding or MPS), and the per-user GPU and job limits, which a shared Allocation counts once.
+5. **At capacity:** a share that doesn't fit is refused before placement; an engine's cache fills as today, within its own cap.
+6. **Idle cost:** none beyond today's; a group's Allocation holds one GPU for all its members.
+7. **Switching it off:** remove `spec.share` and `spec.resources` from the deployments, and each runs alone from its next placement; the shared Allocation ends when its last Instance does.
 
 ## Drawbacks
 
@@ -136,8 +232,9 @@ None new. The engine's own memory cap (vLLM's `--gpu-memory-utilization`, or an 
 
 ## Implementation history
 
+- 2026-12-29: phase 1 implementable, by the science agent's rulings on the review round (comment 8182252240); the amendment below.
 - 2026-12-16: provisional, from the owner's direction of the same day. Revised by its Gemini Carbon round (PR #825): staging after placement; GPU memory in the profile; whole-GPU submission with checked host shares; per-Instance tunnels; Allocation ownership by its Instances; claiming without approval as an amendment of repurposing; the remaining-lease gate; and shared replacement Allocations.
 
 ## Amendments
 
-None.
+- **2026-12-29: phase 1, fixed sharing, implementable** (Summary; Open questions; Design details, Phases, Phase 1, Test plan, Graduation criteria; Compatibility and upgrades; Security; Operational readiness). By the science agent's rulings on the review round of 29 Dec 2026 (comment 8182252240), which found the one-Instance-per-Allocation invariant in the agent's protocol and supervision, the controller's ownership, release and failure paths, slot accounting and the throughput gate. The declaration (`spec.share`, and `spec.resources`, the host share designed once for #834's lower-only item to reuse, with their admission rules); placement as a group, by compare-and-swap on the Allocation's share record (an annotation), with every decision counting every deployment's live Instances; the cap computed by the agent from the registered device memory, verified as a number; one engine at a time on a device and serialised builds; several Instances per agent, each in its own namespace, device and tunnel, and only on an agent that declares it; the top rung moving an Instance away and the release gate; one replacement slot and one joint replacement time; a shared Instance's gate recording only; GPU-hours split by share; phase 1's proposed exclusions; the front's cap as a stated limit; vLLM's own start-time memory check as a test item. Phases 2 and 3 stay design. Its riders: HBEP-3, HBEP-4, HBEP-6, HBEP-7, HBEP-8, HBEP-9 and HBEP-11, each dated the same day.
