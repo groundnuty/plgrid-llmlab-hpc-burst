@@ -536,3 +536,110 @@ func TestProvenIDTwoDeploymentsOfOneSpecShareNoProof(t *testing.T) {
 		t.Errorf("pb has %d hold records after its first failed start, want 1", n)
 	}
 }
+
+// slowOne makes md with one Instance that a slow engine keeps starting, and returns the rig.
+func slowOne(t *testing.T) *rig {
+	t.Helper()
+	rg := newRig(t)
+	rg.engine = func(string) afake.Engine { return afake.Engine{StartDelay: 6 * time.Hour} }
+	md := mdSpec("md")
+	md.Spec.OverAllocation = ptrTo(int32(0))
+	rg.create(md)
+	startUntil(rg, "md", 5*time.Minute, "an Instance started", func() bool {
+		for _, a := range rg.allocations("md") {
+			if a.Status.AtProvider.StartTime != nil {
+				return len(rg.instances("md")) == 1
+			}
+		}
+		return false
+	})
+	return rg
+}
+
+// An Instance that becomes ready in step 6 and drains in step 7, so no later pass sees it ready: the step-6
+// observation writes its ID's proof and removes the ID's mark in the pass's own view, and the pass's next status write
+// persists them.
+func TestProvenIDReadyInStepSixIsKeptWhenItDrainsInStepSeven(t *testing.T) {
+	rg := slowOne(t)
+	p := rg.passOf("md")
+	i0 := p.insts[0]
+	if err := p.becomeReady(i0, passAlloc(p, i0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.startDrain(i0); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.updateMDStatus(p.md.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	if got := provenOf(rg); len(got) != 1 || got[0].Instance != i0.Name || got[0].ID != i0.Spec.DeploymentID {
+		t.Fatalf("the proof is %+v; want %s's, written by the step-6 observation", got, i0.Name)
+	}
+
+	// A mark on an entry whose Instance becomes ready in step 6 and drains in step 7 is removed the same way.
+	rg2, p2 := provenTwo(t)
+	m := rg2.md("md")
+	m.Status.ProvenIDs[0].Retry = &v1alpha1.ProvenRetry{Instance: "md-gone", InstanceUID: types.UID("gone"), Reason: v1alpha1.ReasonStartTimeout, RecordedTime: metav1.NewTime(rigStart)}
+	if err := rg2.c.Status().Update(rg2.ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	p2 = rg2.passOf("md")
+	in := p2.insts[0]
+	if err := p2.becomeReady(in, passAlloc(p2, in)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p2.startDrain(in); err != nil {
+		t.Fatal(err)
+	}
+	if err := p2.updateMDStatus(p2.md.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	if r := provenOf(rg2)[0].Retry; r != nil {
+		t.Errorf("the mark %+v stays although an Instance of the ID became ready in step 6", r)
+	}
+}
+
+// During a rollout (the current ID changed while the old ID's Instance runs): an Instance of the old ID that first
+// becomes ready after its ID stopped being current gets no entry; and an entry of the old ID whose Instance is ready
+// loses its mark at the next pass's observations, though the old ID is not current.
+func TestProvenIDAnOldIDsInstanceDuringARollout(t *testing.T) {
+	rg := slowOne(t)
+	old := rg.instances("md")[0].Spec.DeploymentID
+	rg.mutateMD("md", func(md *v1alpha1.ModelDeployment) {
+		// A serving flag, a deployment-ID input, that the engine double's verification accepts (identity_test.go).
+		md.Spec.Source.Served.Flags = append(md.Spec.Source.Served.Flags, v1alpha1.EngineFlag{Name: "dtype", Value: "bfloat16"})
+	})
+	p := rg.passOf("md")
+	i0 := p.insts[0]
+	class, _ := p.holdClassOf(i0)
+	if cid := p.ids[class]; cid == nil || cid.id == "" || cid.id == old {
+		t.Fatalf("the current ID did not change: %+v", cid)
+	}
+	if err := p.becomeReady(i0, passAlloc(p, i0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.updateMDStatus(p.md.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	// No entry at all: not the old ID's, and not the current ID's, which an Instance of another ID cannot prove.
+	if got := provenOf(rg); len(got) != 0 {
+		t.Fatalf("entries %+v after an old ID's Instance first became ready, after its ID stopped being current; want none", got)
+	}
+
+	// The old ID's entry (seeded) with a mark, while its Instance is already ready: the next pass's observations remove it.
+	m := rg.md("md")
+	m.Status.ProvenIDs = append(m.Status.ProvenIDs, v1alpha1.ProvenID{AcceleratorClass: class, ID: old, Instance: "md-earlier",
+		ReadyTime: metav1.NewTime(rigStart), LastCurrentTime: metav1.NewTime(rigStart),
+		Retry: &v1alpha1.ProvenRetry{Instance: "md-gone", InstanceUID: types.UID("gone"), Reason: v1alpha1.ReasonQualificationFailed, RecordedTime: metav1.NewTime(rigStart)}})
+	if err := rg.c.Status().Update(rg.ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	p = rg.passOf("md")
+	if err := p.reconcileProofs(); err != nil {
+		t.Fatal(err)
+	}
+	got := provenOf(rg)
+	if i := provenIndex(got, class, old); i < 0 || got[i].Retry != nil {
+		t.Errorf("the old ID's entry is %+v; want it kept with its mark removed: an Instance of it is ready", got)
+	}
+}
