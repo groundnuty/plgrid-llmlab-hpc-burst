@@ -164,13 +164,17 @@ func (d *drySteps) deployment() DeploymentSpec {
 }
 
 func (d *drySteps) gate(n int) string      { return filepath.Join(d.root, fmt.Sprintf("release-%d", n)) }
+func (d *drySteps) started(n int) string   { return filepath.Join(d.root, fmt.Sprintf("started-%d", n)) }
 func (d *drySteps) now() time.Time         { return d.clock.Now() }
 func (d *drySteps) tick(x time.Duration)   { d.clock.Advance(x) }
 func (d *drySteps) fault(name string) bool { return d.cfg.DryFault == name }
 
-// gateWrap is the batch script of a job that runs until its release file appears.
+// gateWrap is the batch script of a job that runs until its release file appears. Before it waits, the shell
+// writes its own PID to its started file, renamed into place, so "the job's shell runs" is a file that exists,
+// written by that shell (holdForKill waits for it).
 func (d *drySteps) gateWrap(n int) string {
-	return fmt.Sprintf("while [ ! -e %s ]; do sleep 0.02; done", d.gate(n))
+	st := d.started(n)
+	return fmt.Sprintf("echo $$ > %s.tmp && mv %s.tmp %s; while [ ! -e %s ]; do sleep 0.02; done", st, st, st, d.gate(n))
 }
 
 // tag makes an Allocation's job tag the way the controller does and, unless
@@ -205,8 +209,19 @@ func (d *drySteps) submit(tag, partition, qos string) (n int, id string) {
 	if _, err := strconv.Atoi(id); err != nil {
 		d.t.Fatalf("sbatch printed %q", res.Stdout)
 	}
-	holdForKill(n)
+	holdForKill(n, d.started(n), func() string { return d.queueView() })
 	return n, id
+}
+
+// queueView is the fake scheduler's view of the run's jobs as squeue's table gives it (state, and a pending job's reason), for the
+// held-at-job marker: a parent that finds no job shell at the hold prints it, so the miss names its cause (the job
+// pending, and why, or already ended) rather than leaving an empty log.
+func (d *drySteps) queueView() string {
+	res, err := d.sess.Run(context.Background(), slurm.Command{Line: "squeue"})
+	if err != nil {
+		return fmt.Sprintf("squeue: %v", err)
+	}
+	return fmt.Sprintf("squeue (exit %d):\n%s%s", res.ExitCode, res.Stdout, res.Stderr)
 }
 
 // holdEnv makes a dry run hold right after its n-th submission, n being the
@@ -216,11 +231,31 @@ func (d *drySteps) submit(tag, partition, qos string) (n int, id string) {
 // the fake starts a job within the sbatch that made it eligible. Unset, it does nothing.
 const holdEnv = "ALPHA_DRY_HOLD_AT_JOB"
 
-func holdForKill(n int) {
+// The hold completes only once the job's own shell has written its started file (gateWrap), so a parent that
+// sees held-at-job knows the shell runs: an ordering, not a wait. Until then the child keeps the fake scheduler's
+// view (view) in hold-pending, so a job that never starts leaves the parent, at its deadline, the cause: pending,
+// and why, or ended. Each file is written to a temporary name and renamed into place, so it is read whole.
+func holdForKill(n int, started string, view func() string) {
 	if os.Getenv(holdEnv) != strconv.Itoa(n) {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(os.TempDir(), "held-at-job"), nil, 0o600)
+	put := func(name, text string) {
+		p := filepath.Join(os.TempDir(), name)
+		_ = os.WriteFile(p+".tmp", []byte(text), 0o600)
+		_ = os.Rename(p+".tmp", p)
+	}
+	var last time.Time
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Since(last) >= time.Second {
+			put("hold-pending", view())
+			last = time.Now()
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	put("held-at-job", view())
 	time.Sleep(time.Hour)
 }
 

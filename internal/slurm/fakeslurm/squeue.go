@@ -243,7 +243,7 @@ func squeueJobOf(j *job, minute time.Duration) squeueJob {
 		alloc = tresStr(j)
 	}
 	return squeueJob{
-		Account: j.account, AccrueTime: nvTime(e.submit), BatchFlag: true, Comment: "",
+		Account: j.account, AccrueTime: nvTime(e.submit), BatchFlag: true, Comment: j.comment,
 		CPUs: nv(int64(j.cpus)), CPUsPerTask: nv(int64(j.cpus)),
 		DerivedExitCode: exitCodeFor(state), EligibleTime: nvTime(e.submit), EndTime: end,
 		ExitCode: exitCodeFor(state), Flags: []string{}, Hold: prio.Number == 0 && state == Pending,

@@ -207,6 +207,18 @@ spec:
           method: measured
           source: "scontrol show config: MinJobAge = 300 sec"
           date: "2026-10-30"
+        squeue_comment:
+          value: true
+          method: measured
+          source: "sbatch --hold --comment=hpcburst:000000000000 (a held 1-minute cpu_s job, cancelled at once), then squeue -j <that job> --noheader -o %k (#834)"
+          date: "2026-12-29"
+          note: "squeue printed 'hpcburst:000000000000', the job's --comment: the queue listing shows the stack's marker, which is where hpcburst can-submit reads it (HBEP-4, The Slurm dialect). The test id is no stack's."
+        accounting_store_flags:
+          value: "(null)"
+          method: measured
+          source: "scontrol show config: AccountingStoreFlags = (null) (#834)"
+          date: "2026-12-29"
+          note: "No job_comment flag, so accounting keeps no job comment: the stack's marker is read from the queue listing only (HBEP-4, Alternatives, The tag in --comment)."
         requeue:
           value:
             job_requeue: 1

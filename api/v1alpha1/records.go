@@ -211,6 +211,29 @@ func NewWorkerVerificationRecord(namespace, modelDeployment, deploymentID string
 	return rec, nil
 }
 
+// StackMarkerPrefix starts the comment every job the framework submits carries, --comment=hpcburst:<stack id>
+// (stable; HBEP-4, The Slurm dialect; HBEP-11, The launcher, names the stack).
+const StackMarkerPrefix = "hpcburst:"
+
+// stackIDPattern is a stack id: 12 lowercase hex characters, which the launcher writes once to <state>/stack-id.
+var stackIDPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
+
+// ValidStackID reports whether id is a stack id: 12 lowercase hex characters.
+func ValidStackID(id string) bool { return stackIDPattern.MatchString(id) }
+
+// StackMarker is the comment a job of the stack with the given id carries: hpcburst:<id>.
+func StackMarker(id string) string { return StackMarkerPrefix + id }
+
+// StackIDOfComment returns the stack id a job's comment names, and whether the comment is a marker at all: exactly
+// hpcburst: followed by a valid stack id. Any other comment, a site's own included, is no marker.
+func StackIDOfComment(comment string) (string, bool) {
+	id, ok := strings.CutPrefix(comment, StackMarkerPrefix)
+	if !ok || !ValidStackID(id) {
+		return "", false
+	}
+	return id, true
+}
+
 // JobTag returns an Allocation's job tag, hb-<n>-<h> (HBEP-3, Allocation and
 // job identity): <n> is the Allocation's name cut to its first 40 characters,
 // and <h> the first 12 hex characters of the SHA-256 of the UTF-8 string

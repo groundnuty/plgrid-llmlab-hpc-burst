@@ -382,6 +382,9 @@ type wiring struct {
 	// keeperSocket is the relay keeper's socket in beta's keeper mode, ""
 	// in alpha (--relay-keeper-socket).
 	keeperSocket string
+	// stackID is the state directory's stack id (stable; launcher.ReadStackID), "" when it has none: every
+	// submission's --comment carries it.
+	stackID string
 }
 
 // providerGrace is each Provider manager's shutdown grace. The Provider
@@ -554,7 +557,7 @@ func (c component) Start(ctx context.Context) error {
 func mount(mgr manager.Manager, w wiring, backend agentapi.Backend) error {
 	newPlatform := w.newPlatform
 	if newPlatform == nil {
-		newPlatform = providerctl.SSHPlatform(providerctl.SSHPlatformOptions{ControlDir: sshControlDir(w.host)})
+		newPlatform = providerctl.SSHPlatform(providerctl.SSHPlatformOptions{ControlDir: sshControlDir(w.host), StackID: w.stackID})
 	}
 	w.newPlatform = newPlatform
 	batch := &providerctl.Supervisor{

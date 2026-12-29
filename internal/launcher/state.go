@@ -62,6 +62,9 @@ func (l layout) host(ports Ports) agentapi.Host {
 	return agentapi.Host{StateDir: l.dir, PortBase: ports.Base()}
 }
 
+// agentBuildsDir is the host layout's agent-builds directory (agentapi.Host.AgentBuildsDir), which needs no port.
+func (l layout) agentBuildsDir() string { return filepath.Join(l.dir, agentapi.AgentBuildsDirName) }
+
 // storeVersionFile records which k3s release last wrote the store. down never removes it.
 func (l layout) storeVersionFile() string { return filepath.Join(l.dir, "store-version.json") }
 

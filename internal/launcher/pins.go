@@ -132,6 +132,25 @@ func (b Binary) Close() {
 	}
 }
 
+// pinnedVersion is the pinned release that version names for this machine's architecture, the k3s
+// revision filled in, without opening the binary: an upgrade is judged by it before anything is
+// hashed or stopped.
+func pinnedVersion(version string) (Version, error) {
+	pins, err := parsePins(pinsFile)
+	if err != nil {
+		return Version{}, err
+	}
+	v, err := ParseVersion(version)
+	if err != nil {
+		return Version{}, err
+	}
+	pin, err := pinFor(pins, v, runtime.GOARCH)
+	if err != nil {
+		return Version{}, err
+	}
+	return pin.Version, nil
+}
+
 // ResolveBinary finds the pinned binary for the version under binDir (binDir/k3s-X.Y.Z/k3s,
 // which is where hack/fetch-k3s.sh puts it), opens it, and checks the sha256 of what it opened
 // against the pin. A missing file, or one with another hash, is an error: nothing unpinned ever
@@ -209,9 +228,11 @@ func compareVersions(a, b Version) int {
 }
 
 // checkUpgradePath allows one step up (HBEP-11: "one minor version at a time"): to the next
-// minor, or a newer patch or k3s revision of the same minor. A downgrade is never an upgrade: it
-// is only possible by restoring a backup taken before the upgrade (hpcburst restore).
-func checkUpgradePath(from, to Version) error {
+// minor, or a newer patch or k3s revision of the same minor; and the release the host runs when
+// the build changed (HBEP-11, amended 2026-12-29, a build-only upgrade), which is then the whole
+// upgrade. A downgrade is never an upgrade: it is only possible by restoring a backup taken before
+// the upgrade (hpcburst restore).
+func checkUpgradePath(from, to Version, buildChanged bool) error {
 	switch {
 	case to.Major != from.Major:
 		return fmt.Errorf("upgrade %s to %s changes the major version; only one minor step up is supported", from, to)
@@ -219,8 +240,10 @@ func checkUpgradePath(from, to Version) error {
 		return nil
 	case to.Minor == from.Minor && compareVersions(to, from) > 0:
 		return nil
+	case to.Minor == from.Minor && compareVersions(to, from) == 0 && buildChanged:
+		return nil
 	case to.Minor == from.Minor && compareVersions(to, from) == 0:
-		return fmt.Errorf("the host already runs %s", from)
+		return fmt.Errorf("nothing to upgrade, nothing was stopped: the host already runs k3s %s, and its build (hpcburst, the controller and front binaries the host runs, the agent builds) is the one the last successful start kept in %s; put a new build in place first, at the paths the host runs, or name a newer release with --to", from, LastUpFileName)
 	case compareVersions(to, from) < 0:
 		return fmt.Errorf("%s is older than %s: a downgrade is not an upgrade; it is only possible by restoring a backup taken before the upgrade (hpcburst restore --backup DIR)", to, from)
 	}
