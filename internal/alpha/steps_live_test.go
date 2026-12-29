@@ -128,6 +128,12 @@ func portsFor(name string, p stack.Ports) stack.Ports {
 		p.Base, p.ClientAddr = 28620, "127.0.0.1:28633"
 		return p
 	}
+	// The serving-window row runs in its own block, 28640-28659 (IMPL-COMMON's for #834's serving-window row), so its live run can't collide
+	// with a stand-in: up's block from 28640, the client listener at base+13, the dial-home listener the settings name.
+	if name == SanoServingWindowName {
+		p.Base, p.ClientAddr = 28640, "127.0.0.1:28653"
+		return p
+	}
 	if name == BetaBulkName {
 		p.ClientAddr = "127.0.0.1:29716"
 		if p.DialHomeListen != "" {
@@ -312,6 +318,10 @@ func (f failedSteps) ModelServe(context.Context, Plan) (ModelServeObs, error) {
 }
 func (f failedSteps) OperatorCommands(context.Context, Plan) (OperatorObs, error) {
 	return OperatorObs{}, f.err
+}
+
+func (f failedSteps) ServingWindow(context.Context, Plan) (ServingWindowObs, error) {
+	return ServingWindowObs{}, f.err
 }
 func (f failedSteps) Ledger() Ledger              { return &BatchLedger{} }
 func (f failedSteps) Close(context.Context) error { return nil }
@@ -734,7 +744,11 @@ func (r *liveRun) createServed(p Plan) {
 	t := r.t
 	t.Helper()
 	md := r.deployment(p.Row)
-	p.Logf("%s: the deployment's first end is %s after the cluster's clock read before its creation", p.Row.Name, md.Spec.EndTime.Sub(r.clusterAtCreate).Round(time.Second))
+	if md.Spec.EndTime != nil {
+		p.Logf("%s: the deployment's first end is %s after the cluster's clock read before its creation", p.Row.Name, md.Spec.EndTime.Sub(r.clusterAtCreate).Round(time.Second))
+	} else {
+		p.Logf("%s: the deployment has no end time: its serving window ends it (endTimeAtCreate)", p.Row.Name)
+	}
 	r.created = time.Now()
 	stack.Create(t, r.c, md)
 	if r.guard != nil {
@@ -794,6 +808,9 @@ func (r *liveRun) deployment(row Row) *v1alpha1.ModelDeployment {
 		t.Fatalf("the cluster's clock before the deployment: %v", err)
 	}
 	r.clusterAtCreate = now
+	if !endTimeAtCreate(row) {
+		return md // a windowed deployment has no replacement of its own; an end time would stop one anyway, and hide that (endTimeAtCreate)
+	}
 	var end time.Time
 	switch row.MostJobs {
 	case 1:
@@ -813,7 +830,7 @@ func (r *liveRun) deployment(row Row) *v1alpha1.ModelDeployment {
 
 // applyPlan is the world's deployment with the row's plan applied, but for the end: the row's Provider alone, its lease, its routing block with the
 // request deadline and, for a row with a hand-set cap (Row.InstanceCap, the baseline row's), the cap, one Instance and no hedge; for the no-overlap rows
-// ReleaseWhenIdle with its idle limit. It is a function of its own so that a test reads what the run would create (deployment_test.go): today's rows
+// ReleaseWhenIdle with its idle limit; and the row's servingWindow (Row.ServingWindow). It is a function of its own so that a test reads what the run would create (deployment_test.go): today's rows
 // replaced the whole routing block with the deadline alone, which would lose the cap.
 func applyPlan(base *v1alpha1.ModelDeployment, row Row, provider string) *v1alpha1.ModelDeployment {
 	md := base.DeepCopy()
@@ -829,6 +846,9 @@ func applyPlan(base *v1alpha1.ModelDeployment, row Row, provider string) *v1alph
 	}
 	if plan.ReleaseWhenIdle {
 		md.Spec.RetentionPolicy = &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: dur(plan.IdleLimit)}
+	}
+	if plan.ServingWindow > 0 {
+		md.Spec.ServingWindow = dur(plan.ServingWindow)
 	}
 	return md
 }
@@ -1116,9 +1136,10 @@ func (r *liveRun) firstReady(p Plan) (v1alpha1.Instance, error) {
 	if err := r.firstJobStarted(p); err != nil {
 		return v1alpha1.Instance{}, err
 	}
-	if p.Row.MostJobs == 1 {
+	if p.Row.MostJobs == 1 && endTimeAtCreate(p.Row) {
 		// At once: the deployment's first end holds only until a job that
-		// waited the whole first clock could have moved it (FirstClock).
+		// waited the whole first clock could have moved it (FirstClock). A
+		// windowed row's deployment has no end to move (endTimeAtCreate).
 		var first v1alpha1.Instance
 		r.waitFor(stack.WaitDeadline, "the first Instance's lease end", func() bool {
 			for _, x := range r.instances() {
