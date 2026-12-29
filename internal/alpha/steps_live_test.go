@@ -719,6 +719,11 @@ func instanceCapOf(row Row) *int32 {
 // llmlabObjects are the baseline row's managed leg, read from the shipped files: the LLMLab PlatformProfile, the managed Provider of
 // examples/provider-llmlab.yaml with the run's credentials file, and the managed ModelDeployment of examples/modeldeployment-llmlab.yaml, whose names the
 // row's constants hold (LLMLabProviderName, LLMLabDeploymentName). The credentials path never reaches a log.
+//
+// The model is the row's own, BaselineModel, set here over the example's: the example names a model LLMLab still serves
+// (speakleash/Bielik-11B-v3.2-Instruct), while the row's served side stays on BaselineModel until its re-target, which waits on a Hub token for
+// Bielik's gated repository (the science agent's ruling of 29 Dec 2026 on #764). When BaselineModel becomes the example's model, this override goes,
+// and TestTheManagedLegIsTheShippedExamples pins the example's model and catalogName to BaselineModel again.
 func llmlabObjects(repo string, cfg Config) ([]client.Object, *v1alpha1.ModelDeployment, error) {
 	read := func(rel string, into any) error {
 		b, err := os.ReadFile(filepath.Join(repo, rel))
@@ -742,6 +747,11 @@ func llmlabObjects(repo string, cfg Config) ([]client.Object, *v1alpha1.ModelDep
 		return nil, nil, fmt.Errorf("the LLMLab examples name %q and %q, not the row's %q and %q", prov.Name, md.Name, LLMLabProviderName, LLMLabDeploymentName)
 	}
 	prov.Spec.CredentialsRef = &v1alpha1.CredentialsReference{File: cfg.LLMLabCredentials}
+	if md.Spec.Source.Managed == nil {
+		return nil, nil, fmt.Errorf("the LLMLab example %q is not a managed deployment", md.Name)
+	}
+	md.Spec.Model = BaselineModel
+	md.Spec.Source.Managed.CatalogName = BaselineModel
 	md.Namespace = "default"
 	md.Spec.Providers = v1alpha1.ProviderSelection{Names: []string{prov.Name}}
 	return []client.Object{&pp, &prov}, &md, nil
