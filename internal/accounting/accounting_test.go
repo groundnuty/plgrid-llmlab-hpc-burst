@@ -1,6 +1,7 @@
 package accounting
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -311,4 +312,37 @@ func TestARecordWithAnUnknownUnitIsUnknown(t *testing.T) {
 		{"g1", "a1", v1alpha1.BillingUnitCPUHour, 0.0, 0, 1, nil},
 		{"g1", "a1", v1alpha1.BillingUnitGPUHour, 2.0, 1, 0, nil},
 	})
+}
+
+// RecordedProviders names each Provider the records hold once, sorted; a record
+// that does not parse, or names no Provider, leaves the others' names and an error
+// naming it, since it might name a Provider the caller would then miss. Expectations
+// by hand: prov-b and prov-a from three good records (prov-b twice), and with
+// acct-bad (not JSON) and acct-empty (no provider) the same two names and an error
+// naming acct-empty, the last unreadable one.
+func TestRecordedProviders(t *testing.T) {
+	rev := func(name, raw string) appsv1.ControllerRevision {
+		return appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "example-ns"},
+			Data: runtime.RawExtension{Raw: []byte(raw)}}
+	}
+	good := []appsv1.ControllerRevision{
+		rev("acct-1", `{"provider":"prov-b","partition":"p","tag":"t","basis":"allocated"}`),
+		rev("acct-2", `{"provider":"prov-a","partition":"p","tag":"t","basis":"allocated"}`),
+		rev("acct-3", `{"provider":"prov-b","partition":"p","tag":"t","basis":"allocated"}`),
+	}
+	got, err := RecordedProviders(good)
+	if err != nil || strings.Join(got, ",") != "prov-a,prov-b" {
+		t.Fatalf("RecordedProviders = %v, %v; want [prov-a prov-b] and no error", got, err)
+	}
+	bad := append(append([]appsv1.ControllerRevision{}, good...), rev("acct-bad", `not json`), rev("acct-empty", `{"partition":"p"}`))
+	got, err = RecordedProviders(bad)
+	if strings.Join(got, ",") != "prov-a,prov-b" {
+		t.Errorf("with unreadable records: names %v, want [prov-a prov-b]", got)
+	}
+	if err == nil || err.Error() != "the accounting record example-ns/acct-empty could not be read" {
+		t.Errorf("with unreadable records: error %v, want one naming example-ns/acct-empty", err)
+	}
+	if got, err := RecordedProviders(nil); got != nil || err != nil {
+		t.Errorf("no records: %v, %v; want nil, nil", got, err)
+	}
 }

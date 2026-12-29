@@ -47,6 +47,33 @@ func ParseRecord(cr appsv1.ControllerRevision) (Record, error) {
 	return Record{Name: cr.Name, Data: d}, nil
 }
 
+// RecordedProviders returns the Provider names the accounting records name,
+// sorted, each once: with the Providers that exist now, the Providers a stack
+// has had (HBEP-8, Provider accounting). can-submit counts them to tell another
+// stack's jobs from this stack's, and hpcburst logs prune --audit to know that
+// no Provider whose grant end mattered is gone (HBEP-11, Single-user host). A
+// record that does not parse, or names no Provider, might name one: the names
+// of the others are returned with an error naming the last such record, so a
+// caller that needs every name knows it does not have them.
+func RecordedProviders(revs []appsv1.ControllerRevision) ([]string, error) {
+	recorded := map[string]bool{}
+	var err error
+	for _, cr := range revs {
+		rec, perr := ParseRecord(cr)
+		if perr != nil || rec.Data.Provider == "" {
+			err = fmt.Errorf("the accounting record %s/%s could not be read", cr.Namespace, cr.Name)
+			continue
+		}
+		recorded[rec.Data.Provider] = true
+	}
+	var names []string
+	for name := range recorded {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, err
+}
+
 // Inputs are the objects the totals are made from. A record names its Provider
 // and partition, an Allocation names its Provider (spec.providerConfigRef) and
 // partition, and a Provider names its PlatformProfile.

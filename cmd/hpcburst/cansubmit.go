@@ -681,24 +681,19 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 	if lerr := c.List(ctx, &revs, client.MatchingLabels{v1alpha1.LabelRecord: v1alpha1.RecordAccounting}); lerr != nil {
 		r.Records.Error = "the accounting records were not listed: " + lerr.Error()
 	} else {
-		r.Records.Read = true
-		recorded := map[string]bool{}
-		for _, cr := range revs.Items {
-			rec, perr := accounting.ParseRecord(cr)
-			if perr != nil || rec.Data.Provider == "" {
-				r.Records.Read = false
-				r.Records.Error = fmt.Sprintf("the accounting record %s/%s could not be read", cr.Namespace, cr.Name)
-				continue
-			}
-			recorded[rec.Data.Provider] = true
-			if _, ok := known[rec.Data.Provider]; !ok {
-				known[rec.Data.Provider] = "recorded"
+		// The records' Provider names (accounting.RecordedProviders, which logs prune --audit counts too). A record
+		// that does not parse leaves the others' names and the records not read.
+		names, rerr := accounting.RecordedProviders(revs.Items)
+		r.Records.Read = rerr == nil
+		if rerr != nil {
+			r.Records.Error = rerr.Error()
+		}
+		r.Records.Providers = names
+		for _, name := range names {
+			if _, ok := known[name]; !ok {
+				known[name] = "recorded"
 			}
 		}
-		for name := range recorded {
-			r.Records.Providers = append(r.Records.Providers, name)
-		}
-		sort.Strings(r.Records.Providers)
 	}
 	switch {
 	case in.RestoreErr != nil:
