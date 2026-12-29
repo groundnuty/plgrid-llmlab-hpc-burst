@@ -66,6 +66,9 @@ type StopReport struct {
 	Procs          []ProcStop `json:"processes"`
 	GoneListeners  int        `json:"listeners_gone"`
 	ForeignOnPorts []string   `json:"foreign_listeners_on_ports,omitempty"`
+	// PendingDeletions counts the Allocations whose deletion was pending when down began: a later up finishes them, and
+	// discarding the state directory leaves their files at the provider (down_pending.go).
+	PendingDeletions int `json:"allocation_deletions_pending,omitempty"`
 }
 
 // stopRecorded stops the processes in the record, and only those: the supervisor first, which
@@ -315,7 +318,19 @@ func Down(ctx context.Context, o DownOptions) (*StopReport, error) {
 	if err := checkGrace(st, o.Grace); err != nil {
 		return nil, err
 	}
+	// Pending Allocation deletions are said before anything stops, while the API server runs (down_pending.go). A read
+	// that fails is said too, and stops nothing less.
+	pending, perr := l.pendingDeletions(ctx, st)
+	switch {
+	case perr != nil:
+		logf(o.Log, "could not read the Allocations to see whether deletions are pending: %v", perr)
+	case pending > 0:
+		logf(o.Log, "%s", pendingDeletionsWarning(pending))
+	}
 	rep, err := stopRecorded(ctx, st, o.Grace, o.Log)
+	if rep != nil {
+		rep.PendingDeletions = pending
+	}
 	if err != nil {
 		return rep, err
 	}

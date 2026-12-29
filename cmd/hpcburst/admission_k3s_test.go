@@ -358,8 +358,17 @@ func TestUpClosesTheWindowAndThePoliciesBoundTheAgentsOnARealK3s(t *testing.T) {
 			t.Errorf("status with the owner pin's binding gone: %+v, want present=%v", p, want)
 		}
 	}
-	if d := cli(t, h.args("down")...); d.code != exitOK {
+	// A host with the CRDs and no Allocation: down reads them (the API answers) and says nothing of deletions.
+	if d := cli(t, h.args("down", "--json")...); d.code != exitOK {
 		t.Fatalf("down exited %d: %s", d.code, d.err)
+	} else {
+		var rep struct {
+			Pending int `json:"allocation_deletions_pending"`
+		}
+		parseJSON(t, d.out, &rep)
+		if rep.Pending != 0 || strings.Contains(d.err, "Allocation deletion") || strings.Contains(d.err, "could not read the Allocations") {
+			t.Errorf("down with no pending deletion: count %d, stderr:\n%s\nwant no count, no warning and no failed read", rep.Pending, d.err)
+		}
 	}
 	if u := cli(t, h.upArgs(base, "--json")...); u.code != exitOK {
 		t.Fatalf("up over the missing binding exited %d: %s", u.code, u.err)
@@ -374,8 +383,24 @@ func TestUpClosesTheWindowAndThePoliciesBoundTheAgentsOnARealK3s(t *testing.T) {
 	if code != exitOK {
 		t.Errorf("status after the restart exited %d", code)
 	}
-	if d := cli(t, h.args("down")...); d.code != exitOK {
+
+	// ---- an Allocation whose deletion is pending when down runs: down warns, naming the count, and still stops
+	// everything (#834; HBEP-11, The launcher) ----
+	h.pendingAllocation("held-delete")
+	d := cli(t, h.args("down", "--json")...)
+	if d.code != exitOK {
 		t.Fatalf("down exited %d: %s", d.code, d.err)
+	}
+	if !strings.Contains(d.err, "warning: 1 Allocation deletion is pending: a later `hpcburst up` finishes them") ||
+		!strings.Contains(d.err, "credentials included, at the provider") {
+		t.Errorf("down with a pending deletion said:\n%s\nwant the warning naming 1", d.err)
+	}
+	var rep struct {
+		Pending int `json:"allocation_deletions_pending"`
+	}
+	parseJSON(t, d.out, &rep)
+	if rep.Pending != 1 {
+		t.Errorf("down --json gave allocation_deletions_pending %d, want 1", rep.Pending)
 	}
 	if l := listeningInRange(t, base, base+19); len(l) != 0 {
 		t.Errorf("after down something still listens in 28460-28479: %v", l)
