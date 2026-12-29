@@ -75,11 +75,11 @@ const (
 )
 
 // Annotation keys on an Allocation (HBEP-11, The Allocation's record). The
-// provider writes each with a resourceVersion precondition, except two that the
-// lifecycle controller writes: AnnotationIdleSince, with the same precondition,
-// and AnnotationQueuedSuccessor, once, in the Allocation's create request, so no
-// precondition applies. CRD validation cannot guard them: it reaches no metadata
-// beyond the name.
+// provider writes each with a resourceVersion precondition, except those that the
+// lifecycle controller writes: AnnotationIdleSince and AnnotationShares, with the
+// same precondition, and AnnotationQueuedSuccessor and AnnotationShareable, once,
+// in the Allocation's create request, so no precondition applies. CRD validation
+// cannot guard them: it reaches no metadata beyond the name.
 const (
 	// AnnotationExternalName is crossplane-runtime's external-name key. Its
 	// value is the job tag (HBEP-3).
@@ -127,6 +127,23 @@ const (
 	// controller only reads it: a marked Allocation adds no queue wait, and
 	// its queueWaitRecorded is set all the same (HBEP-4, Provider status).
 	AnnotationQueuedSuccessor = Group + "/queued-successor"
+
+	// AnnotationShares is an Allocation's share record (HBEP-259, phase 1, The
+	// share record): the room claimed on it, a JSON list of claims, one per
+	// Instance (ShareEntry; EncodeShares, DecodeShares). Its one writer is the
+	// lifecycle controller, by compare-and-swap on the Allocation, so decisions
+	// on one Allocation are serialised across every deployment that shares it.
+	// It is absent on every Allocation from before phase 1 and on every
+	// unshared deployment's. Nothing writes it in this build, where sharing is
+	// not enabled.
+	AnnotationShares = Group + "/shares"
+
+	// AnnotationShareable marks an Allocation created for a deployment with a
+	// share (HBEP-259, phase 1, The agent: Shareable, and mixed versions). The
+	// lifecycle controller writes it once, in the create request, and only
+	// then; an unshared deployment's Allocations never carry it. Nothing writes
+	// it in this build, where sharing is not enabled.
+	AnnotationShareable = Group + "/shareable"
 )
 
 // Annotation keys on an Instance, written by the lifecycle controller with a

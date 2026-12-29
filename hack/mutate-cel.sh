@@ -79,6 +79,17 @@ modeldeployments:$.spec#0|^TestServedDeploymentNeedsAWorkload$
 modeldeployments:$.spec#1|^TestServingWindowValidation$
 modeldeployments:$.spec#2|^TestServingWindowValidation$
 modeldeployments:$.spec#3|^TestServingWindowValidation$
+modeldeployments:$.spec#4|^TestShareIsForAServedSource$
+modeldeployments:$.spec#5|^TestShareNeedsResourcesWithBothValues$
+modeldeployments:$.spec#6|^TestShareRefusesACapInTheFlags$
+modeldeployments:$.spec#7|^TestShareHasOneGPUPerInstance$
+modeldeployments:$.spec#8|^TestShareHasOneWorker$
+modeldeployments:$.spec#9|^TestShareHasAtMostOneInstance$
+modeldeployments:$.spec#10|^TestShareWritesOverAllocationZero$
+modeldeployments:$.spec#11|^TestShareWritesHedgeWidthOne$
+modeldeployments:$.spec#12|^TestShareSetsNoServingWindow$
+modeldeployments:$.spec#13|^TestShareSetsNoReleaseWhenUnusable$
+modeldeployments:$.spec#14|^TestSharePresenceIsFixedAtCreation$
 modeldeployments:$.spec.leaseLimit#0|^TestDurationsArePositiveAndFit$
 modeldeployments:$.spec.model#0|^TestModelDeploymentModelNeverContainsAHash$
 modeldeployments:$.spec.providers#0|^TestModelDeploymentProvidersAndInstances$
@@ -96,6 +107,7 @@ modeldeployments:$.spec.routing.loadBound.tight#0|^TestRoutingLoadBoundIsAtLeast
 modeldeployments:$.spec.routing.loadBound.tight#1|^TestRoutingLoadBoundHasAtMostTwoDecimals$
 modeldeployments:$.spec.routing.maxRequestDuration#0|^TestDurationsArePositiveAndFit$
 modeldeployments:$.spec.servingWindow#0|^TestServingWindowValidation$
+modeldeployments:$.spec.share.gpuMemory#0|^TestShareGPUMemoryIsPositive$
 modeldeployments:$.spec.source#0|^TestModelDeploymentSourceIsServedOrManaged$
 modeldeployments:$.spec.source.served#0|^TestTokenizerOtherThanTheCheckpointsIsPinned$
 modeldeployments:$.spec.source.served#1|^TestTokenizerOtherThanTheCheckpointsIsPinned$
@@ -124,6 +136,7 @@ modeldeployments:$.spec.workloads#0|^TestModelDeploymentWorkloadsListsEachOnce$
 modeldeployments:$.status.referenceMisses[].capacityFlags#0|^TestCapacityFlagsAlwaysHoldMaxNumSeqs$
 modeldeployments:$.status.referenceMisses[].capacityFlags#1|^TestCapacityFlagNamesAreOneTo64Characters$
 modeldeployments:$.status.referenceMisses[].date#0|^TestDatesAreRealCalendarDates$
+modeldeployments:$.status.referenceMisses[].share#0|^TestReferenceKeyShareIsAPositiveQuantity$
 modeldeployments:$.status.startOutcomes[]#0|^TestStartOutcomesCountsAgree$
 modeldeployments:$.status.startOutcomes[]#1|^TestStartOutcomesCountsAgree$
 modeldeployments:$.status.startOutcomes[]#2|^TestQualificationFailuresAgree$
@@ -132,6 +145,7 @@ modeldeployments:$.status.startOutcomes[].outcomes[].referenceDate#0|^TestDatesA
 modeldeployments:$.status.suspendedReferences[].capacityFlags#0|^TestCapacityFlagsAlwaysHoldMaxNumSeqs$
 modeldeployments:$.status.suspendedReferences[].capacityFlags#1|^TestCapacityFlagNamesAreOneTo64Characters$
 modeldeployments:$.status.suspendedReferences[].date#0|^TestDatesAreRealCalendarDates$
+modeldeployments:$.status.suspendedReferences[].share#0|^TestReferenceKeyShareIsAPositiveQuantity$
 operations:$#0|^TestOperationStatusRemovalDoesNotBypassTheCountGivenBackRules$
 operations:$.spec#0|^TestOperationConfirmIsSetOnce$
 operations:$.spec#1|^TestOperationSpecIsImmutable$
@@ -153,7 +167,7 @@ operations:$.status#0|^TestOperationCountGivenBackIsSetOnce$
 operations:$.status.countGivenBack#0|^TestOperationCountGivenBackIsSetOnce$
 platformprofiles:$.spec#0|^TestPlatformProfileTypedFields$
 platformprofiles:$.spec#1|^TestPartitionQOSIsListed$
-platformprofiles:$.spec#2|^TestExpectedPerformanceKeyIsUnique$
+platformprofiles:$.spec#2|^TestExpectedPerformanceKeyIsUnique$|^TestExpectedPerformanceKeyIsUniqueWithShares$
 platformprofiles:$.spec#3|^TestGatewayOnlyOnAManagedProfile$
 platformprofiles:$.spec#4|^TestQOSByGPUsQOSIsListed$
 platformprofiles:$.spec.drainMargin#0|^TestDurationsArePositiveAndFit$
@@ -161,6 +175,7 @@ platformprofiles:$.spec.drainWindow#0|^TestDurationsArePositiveAndFit$
 platformprofiles:$.spec.expectedPerformance[].capacityFlags#0|^TestCapacityFlagsAlwaysHoldMaxNumSeqs$
 platformprofiles:$.spec.expectedPerformance[].capacityFlags#1|^TestCapacityFlagNamesAreOneTo64Characters$
 platformprofiles:$.spec.expectedPerformance[].date#0|^TestDatesAreRealCalendarDates$
+platformprofiles:$.spec.expectedPerformance[].share#0|^TestReferenceKeyShareIsAPositiveQuantity$
 platformprofiles:$.spec.expectedPerformance[].timePerOutputToken#0|^TestDurationsArePositiveAndFit$
 platformprofiles:$.spec.expectedPerformance[].timeToFirstToken#0|^TestDurationsArePositiveAndFit$
 platformprofiles:$.spec.handoverMargin#0|^TestDurationsArePositiveAndFit$

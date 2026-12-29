@@ -103,8 +103,16 @@ func TestInstanceKeyTakesTheShapeTheWarmUpRan(t *testing.T) {
 	}
 }
 
+// shared is the key k with a share and a co-tenancy (HBEP-259, phase 1).
+func shared(k v1alpha1.ReferenceKey, share string, coTenancy int32) v1alpha1.ReferenceKey {
+	s := v1alpha1.ShareQuantity(share)
+	k.Share, k.CoTenancy = &s, &coTenancy
+	return k
+}
+
 // Matching (HBEP-4, Expected performance; HBEP-7, The throughput gate): the
-// ID, the flag-name set and the shape equal, each value equal by sameSetting.
+// ID, the flag-name set and the shape equal, each value equal by sameSetting,
+// and the share and co-tenancy equal or both absent.
 func TestMatchReferenceKey(t *testing.T) {
 	now := time.Date(2026, 11, 2, 8, 0, 0, 0, time.UTC)
 	with := func(edit func(*v1alpha1.ReferenceKey)) v1alpha1.ReferenceKey {
@@ -171,6 +179,14 @@ func TestMatchReferenceKey(t *testing.T) {
 		{"a typical context of 2,048", with(func(k *v1alpha1.ReferenceKey) { k.ContextTokens = 2048 }), gateKey(), false, "2048 context tokens"},
 		{"a typical output of 256", with(func(k *v1alpha1.ReferenceKey) { k.OutputTokens = 256 }), gateKey(), false, "256 output tokens"},
 		{"another deployment ID", with(func(k *v1alpha1.ReferenceKey) { k.DeploymentID = "ba9876543210" }), gateKey(), false, "deployment ID ba9876543210"},
+		// The share and the co-tenancy are part of the key (HBEP-259, phase 1; HBEP-4, Expected performance).
+		{"a shared entry never gates a whole-GPU Instance", gateKey(), shared(gateKey(), "24Gi", 2), false, "128 output tokens"},
+		{"a whole-GPU entry never gates a shared Instance", shared(gateKey(), "24Gi", 2), gateKey(), false, "share 24Gi, co-tenancy 2"},
+		{"the same share and co-tenancy", shared(gateKey(), "24Gi", 2), shared(gateKey(), "24Gi", 2), true, ""},
+		{"one share written as 24576Mi and as 24Gi", shared(gateKey(), "24576Mi", 2), shared(gateKey(), "24Gi", 2), true, ""},
+		{"another share", shared(gateKey(), "32Gi", 2), shared(gateKey(), "24Gi", 2), false, "share 32Gi"},
+		{"another co-tenancy", shared(gateKey(), "24Gi", 3), shared(gateKey(), "24Gi", 2), false, "co-tenancy 3"},
+		{"an entry whose share doesn't parse", shared(gateKey(), "24Gi", 2), shared(gateKey(), "24GB", 2), false, "share 24Gi"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := gateFixtureEntry(tc.entry)

@@ -71,6 +71,16 @@ type PartitionProfile struct {
 	// +optional
 	MemPerGPU *resource.Quantity `json:"memPerGpu,omitempty"`
 
+	// GPUMemory is one GPU's memory on this partition (beta; HBEP-4, Platform profile schema; HBEP-259, phase 1),
+	// for placing GPU shares before submission: an A100 is 40 GB on one platform and 80 GB on another, and the
+	// accelerator class doesn't say which. Sharing needs it: a share on a partition without it is refused. Like
+	// memPerGpu it carries no admission rule, since a rule on a quantity in a list of 256 partitions exceeds the API
+	// server's cost budget; the lifecycle controller reads it. Nothing reads it in this build, where sharing is not
+	// enabled.
+	//
+	// +optional
+	GPUMemory *resource.Quantity `json:"gpuMemory,omitempty"`
+
 	// ImageFormat is the container image format Apptainer runs on the
 	// partition's compute nodes: sif, a single image file, or sandbox, an
 	// unpacked directory. The allocation agent builds and runs the engine
@@ -503,7 +513,7 @@ type JobNameRules struct {
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.jobName) || !has(self.jobName.maxLength) || self.jobName.maxLength >= 56",message="jobName.maxLength must allow the job tag's 56 characters (HBEP-3, Allocation and job identity)"
 // +kubebuilder:validation:XValidation:rule="!has(self.partitions) || self.partitions.all(p, !has(p.qos) || (has(self.qos) && self.qos.exists(q, q.name == p.qos)))",message="every partition's qos must be listed in qos, so the plan knows its limits (HBEP-4, QOS limits)"
-// +kubebuilder:validation:XValidation:rule="!has(self.expectedPerformance) || self.expectedPerformance.all(a, self.expectedPerformance.exists_one(b, a.deploymentID == b.deploymentID && a.sessions == b.sessions && a.contextTokens == b.contextTokens && a.outputTokens == b.outputTokens && a.capacityFlags == b.capacityFlags))",message="expectedPerformance holds one entry per deploymentID, capacityFlags and shape (sessions, contextTokens, outputTokens) (HBEP-4, Expected performance)"
+// +kubebuilder:validation:XValidation:rule="!has(self.expectedPerformance) || self.expectedPerformance.all(a, self.expectedPerformance.exists_one(b, a.deploymentID == b.deploymentID && a.sessions == b.sessions && a.contextTokens == b.contextTokens && a.outputTokens == b.outputTokens && a.capacityFlags == b.capacityFlags && has(a.share) == has(b.share) && (!has(a.share) || quantity(a.share).compareTo(quantity(b.share)) == 0) && has(a.coTenancy) == has(b.coTenancy) && (!has(a.coTenancy) || a.coTenancy == b.coTenancy)))",message="expectedPerformance holds one entry per deploymentID, capacityFlags and shape (sessions, contextTokens, outputTokens), and share and coTenancy where set, a share compared as a quantity (HBEP-4, Expected performance; HBEP-259, phase 1)"
 // +kubebuilder:validation:XValidation:rule="!has(self.gateway) || self.providerKind == 'managed'",message="gateway is a managed gateway's behaviour: only a managed profile may set it (HBEP-4, The remaining groups)"
 // +kubebuilder:validation:XValidation:rule="!has(self.partitions) || self.partitions.all(p, !has(p.qosByGpus) || p.qosByGpus.all(e, has(self.qos) && self.qos.exists(q, q.name == e.qos)))",message="every qosByGpus qos must be listed in qos"
 type PlatformProfileSpec struct {
@@ -537,7 +547,8 @@ type PlatformProfileSpec struct {
 	// ExpectedPerformance are the throughput gate's references (beta; HBEP-4,
 	// Platform profile schema, Expected performance; HBEP-7, The throughput
 	// gate): each one reference measurement of one serving spec on one class,
-	// keyed on its deployment ID, capacity flags and concurrent shape. With no
+	// keyed on its deployment ID, capacity flags and concurrent shape, and for a
+	// shared Instance its share and co-tenancy (HBEP-259, phase 1). With no
 	// entry matching an Instance, the gate records only and never fails one.
 	// At most 32 entries, HBEP-4's proposal.
 	//
