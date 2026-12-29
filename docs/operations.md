@@ -926,6 +926,14 @@ scancel <job-id>
 
 `hpcburst down --grace` and `hpcburst upgrade --grace` set how long each waits after SIGTERM before SIGKILL, 70 s by default: the front stops first, with up to 30 s to cut its requests and flush its usage records, then the controller and the relay keeper, with up to 34 s each to release their Leases and stop the relays. Both refuse a grace too short for that. A stop ends as soon as every process has exited.
 
+### Starting at boot (beta)
+
+[`examples/hpcburst.service`](../examples/hpcburst.service) is a systemd user unit that starts the host at boot and stops it at shutdown: its start runs `hpcburst up --resume` and its stop `hpcburst down`, as [Down and up across an upgrade](#down-and-up-across-an-upgrade) describes them. So the host's first start is still a manual `hpcburst up` with every option it needs, and the unit then starts it with those options. In `direct` mode the start first waits, for at most 3 minutes, until an interface holds the front address's host: `up` refuses a direct-mode front address that is not an address of this host, and at boot the interface may not hold it yet. In `ssh` and `host-dialed` mode, or with `--front-addr-external`, remove that wait, as the unit's comments say. Its stop timeout, 5 minutes, leaves room for `down`'s grace (70 s by default) and for k3s's own stop.
+
+Copy it to `~/.config/systemd/user/`, replace its placeholders (the state directory, the front address and the path of the hpcburst binary), then reload systemd's user units, enable and start the unit, and enable lingering for your user, so that its units start at boot without a login: the unit's own header gives the three commands.
+
+Each host on a machine needs its own unit, state directory and port block. A stop and start of such a unit was tested on a throwaway stack (#834); a whole machine's reboot is not tested yet.
+
 ### Giving an agent its own identity
 
 Each agent works as its own Kubernetes identity, not as the host's admin ([HBEP-10](../hbep/0010-agent-primitives/README.md), Identities and roles; [HBEP-11](../hbep/0011-kubernetes-control-plane/README.md), Single-user host). An identity is a ServiceAccount in the namespace `hpcburst-agents`. Two commands make and renew it; both need the host running, take the same `--state-dir` as `up`, and print the kubeconfig's path and the token's expiry, never the token (`--json` prints both as JSON):

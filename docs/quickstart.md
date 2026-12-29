@@ -213,6 +213,8 @@ Deleting a ModelDeployment drains its Instances, which lets requests in flight f
 bin/hpcburst down --state-dir "$STATE"
 ```
 
+To start and stop the host with systemd, and at boot, use the example user unit `hpcburst.service` ([Starting at boot](operations.md#starting-at-boot-beta)).
+
 `down` stops the processes it started and confirms that nothing of theirs still listens. It does not call the clusters, so a job left behind runs to its time limit. Check your queue (`squeue`) if the lists were not empty.
 
 ## Optional: attach LLMLab
