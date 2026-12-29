@@ -212,10 +212,12 @@ func (e *external) observeFinal(ctx context.Context, a *v1alpha1.Allocation, rec
 // noQueueWait says why a started job's submission-to-start time is not a queue wait, "" when it is one:
 //   - a queued-path successor pended behind its own predecessor's per-user cap, not in the scheduler's queue
 //     (HBEP-7, No-overlap mode; issue #195);
-//   - a requeued job's start is a later execution's, so the time holds an earlier execution's runtime (HBEP-7,
-//     Handover, the planning wait, amended 2026-12-29; #889's code review);
+//   - a requeued or restarted job's start is a later execution's, so the time holds an earlier execution's runtime;
 //   - a job with no submission time, or one that starts before it, would read as a wait of centuries, or a negative
 //     one.
+//
+// The last two are HBEP-4's (Test plan, Queue waits, amended 2026-12-29: "except a marked one, a requeued or
+// restarted one, and one with no submission time or a start before it").
 func noQueueWait(a *v1alpha1.Allocation, job provider.Job) string {
 	switch {
 	case a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "":
