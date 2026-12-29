@@ -26,6 +26,26 @@ type SpreadObs struct {
 	Later     []LaterInstance
 	// StreamTo is the judged Instance the stream reached, whose result it is; -1 when it reached none.
 	StreamTo int
+	// Cut are the checks, by name, that the run's deadline cut (--timeout; a rider of 29 Dec 2026): the check under way when it passed, and every one after it. CutBy
+	// is what cut them, in words, as the report names it ("the run's deadline of 15m0s (--timeout) passed"); the command's report sets it.
+	Cut   map[string]bool
+	CutBy string
+}
+
+// cut records that the run's deadline cut the check of that name.
+func (so *SpreadObs) cut(name string) {
+	if so.Cut == nil {
+		so.Cut = map[string]bool{}
+	}
+	so.Cut[name] = true
+}
+
+// cutWords is what cut the run, in words.
+func (so *SpreadObs) cutWords() string {
+	if so.CutBy != "" {
+		return so.CutBy
+	}
+	return "the run's deadline passed"
 }
 
 // InstanceObs is what a spread run saw of one judged Instance: its own objects, and the replies that named it.
@@ -87,15 +107,26 @@ func (so *SpreadObs) addLater(name, uid string) {
 	so.Later = append(so.Later, LaterInstance{Name: name, UID: uid, Replies: 1})
 }
 
-// notReached is the unknown of a check that no reply naming the Instance reached.
-func (so *SpreadObs) notReached(what string) Finding {
+// notReached is the unknown of a check that no reply naming the Instance reached: in its attempts, or before the run's deadline cut the check (check is its name).
+func (so *SpreadObs) notReached(what string, check string) Finding {
+	if so.Cut[check] {
+		return Finding{Text: fmt.Sprintf("%s: not run: %s", what, so.cutWords()), Unknown: true}
+	}
 	return Finding{Text: fmt.Sprintf("%s: not reached in %d attempts", what, so.MostAttempts), Unknown: true}
 }
 
+// noReplyNamed is how a run that heard nothing from an Instance says so: in the attempts of each check, or before the run's deadline cut it.
+func (so *SpreadObs) noReplyNamed() string {
+	if len(so.Cut) > 0 {
+		return "no reply named the Instance before " + so.cutWords()
+	}
+	return fmt.Sprintf("no reply named the Instance in %d attempts of each check", so.MostAttempts)
+}
+
 // eachReply judges every reply that named an Instance with the check's own function, and is unknown when none did.
-func (so *SpreadObs) eachReply(what string, rs []Reply, judge func(Reply) ([]Finding, string)) ([]Finding, string) {
+func (so *SpreadObs) eachReply(what, check string, rs []Reply, judge func(Reply) ([]Finding, string)) ([]Finding, string) {
 	if len(rs) == 0 {
-		return []Finding{so.notReached(what)}, ""
+		return []Finding{so.notReached(what, check)}, ""
 	}
 	var f []Finding
 	var facts []string
@@ -134,7 +165,7 @@ func (so *SpreadObs) imagesOf(imgs []ImageObs) ([]Finding, string) {
 			parts = append(parts, part)
 		}
 		if !reached {
-			f = append(f, so.notReached("the image check, the "+c.Word+" image"))
+			f = append(f, so.notReached("the image check, the "+c.Word+" image", NameImage))
 		}
 	}
 	return dedupeFindings(f), strings.Join(dedupe(parts), "; ")
@@ -152,17 +183,17 @@ func (so *SpreadObs) instanceChecks(o Obs, i int, opt Options) []Check {
 	// The deployment ID: its own objects, the ID recomputed with its own record, and the replies that named it; with none, what they name is unknown.
 	f, facts := AttachIdentityChecks(Obs{Identity: in.Identity, Attach: &AttachObs{ReplyIDs: in.ReplyIDs, Unjudged: in.Unjudged, IDRecomputed: in.IDRecomputed}})
 	if named == 0 {
-		f = append(f, Finding{Text: fmt.Sprintf("no reply named the Instance in %d attempts of each check, so the deployment ID its replies name is unknown", so.MostAttempts), Unknown: true})
+		f = append(f, Finding{Text: so.noReplyNamed() + ", so the deployment ID its replies name is unknown", Unknown: true})
 	}
 	c := NewCheck(NameIdentity, f, facts)
 	c.NotRead = IdentityNotRead
 	cs = append(cs, c)
-	f, facts = so.eachReply("the text check", in.Text, textCheck)
+	f, facts = so.eachReply("the text check", NameText, in.Text, textCheck)
 	add(NameText, f, facts)
 	if o.ToolNotApplicable {
 		cs = append(cs, Check{Name: NameTool, Result: ResultNotApplicable, Facts: "the deployment's flags do not turn on auto tool choice (enable-auto-tool-choice true with a tool-call-parser), so no tool request was sent"})
 	} else {
-		f, facts = so.eachReply("the tool check", in.Tool, toolCheck)
+		f, facts = so.eachReply("the tool check", NameTool, in.Tool, toolCheck)
 		add(NameTool, f, facts)
 	}
 	switch {
@@ -172,24 +203,30 @@ func (so *SpreadObs) instanceChecks(o Obs, i int, opt Options) []Check {
 	case opt.ListNotApplicable:
 		cs = append(cs, Check{Name: NameImage, Result: ResultNotApplicable, Facts: "the image check is made only with --images"})
 	}
-	f, _ = so.eachReply("the fingerprint check", in.Text, fingerprintOf)
+	f, _ = so.eachReply("the fingerprint check", NameText, in.Text, fingerprintOf)
 	add(NameFingerprint, f, "")
-	add(NameKV, kvCheck(Obs{AskedMaxModelLen: o.AskedMaxModelLen, NoMaxModelLenFlag: o.NoMaxModelLenFlag, KVCacheTokens: in.KVCacheTokens, Record: in.Record,
-		Attach: &AttachObs{UnreadKV: in.UnreadKV, UnreadRecord: in.UnreadRecord}}), "")
+	if so.Cut[NameKV] {
+		add(NameKV, []Finding{{Text: "the KV check: not run: " + so.cutWords(), Unknown: true}}, "")
+	} else {
+		add(NameKV, kvCheck(Obs{AskedMaxModelLen: o.AskedMaxModelLen, NoMaxModelLenFlag: o.NoMaxModelLenFlag, KVCacheTokens: in.KVCacheTokens, Record: in.Record,
+			Attach: &AttachObs{UnreadKV: in.UnreadKV, UnreadRecord: in.UnreadRecord}}), "")
+	}
 	switch {
 	case so.StreamTo == i:
 		add(NameStream, throughputCheck(*in.Stream), "")
+	case in.Stream != nil:
+		// Its own 401 or 403 (it refused the Instance key): unknown for it, never a failure, and the stream went on to the others.
+		add(NameStream, []Finding{{Text: "the throughput stream: the Instance answered 401 or 403", Unknown: true}}, "")
 	case so.lone():
-		// The one Instance: every stream attempt went to a later Instance, or one the run could not tell.
-		add(NameStream, []Finding{so.notReached("the throughput stream")}, "")
+		// The one Instance: every stream attempt went to a later Instance, or one the run could not tell, or the deadline cut the stream.
+		add(NameStream, []Finding{so.notReached("the throughput stream", NameStream)}, "")
 	case so.StreamTo >= 0:
 		cs = append(cs, Check{Name: NameStream, Result: ResultNotApplicable, Facts: "the stream is judged once, and it reached " + so.Instances[so.StreamTo].Name})
 	default:
 		cs = append(cs, Check{Name: NameStream, Result: ResultNotApplicable, Facts: "the stream is judged once, for the run: it reached no judged Instance"})
 	}
 	if named == 0 {
-		add(NameAttribution, []Finding{{Text: fmt.Sprintf("no reply named the Instance in %d attempts of each check, so its attribution is unknown", so.MostAttempts), Unknown: true}},
-			"no reply named it")
+		add(NameAttribution, []Finding{{Text: so.noReplyNamed() + ", so its attribution is unknown", Unknown: true}}, "no reply named it")
 	} else {
 		facts := fmt.Sprintf("%d of %d responses that named it carried it", in.Attributed, in.Responses)
 		if so.lone() {
@@ -238,7 +275,16 @@ func (so *SpreadObs) runChecks(opt Options) map[string]Check {
 	for _, s := range r.Streams {
 		sf = append(sf, throughputCheck(s)...)
 	}
-	if so.StreamTo < 0 && !so.lone() {
+	answered := false
+	for _, in := range so.Instances {
+		answered = answered || in.Stream != nil
+	}
+	switch {
+	case so.StreamTo >= 0 || so.lone() || answered:
+		// Judged on an Instance, or unknown for the one that answered it 401 or 403.
+	case so.Cut[NameStream]:
+		sf = append(sf, Finding{Text: "the throughput stream: not run: " + so.cutWords(), Unknown: true})
+	default:
 		sf = append(sf, Finding{Text: fmt.Sprintf("the throughput stream reached no judged Instance in %d attempts", so.MostAttempts), Unknown: true})
 	}
 	if len(sf) > 0 {

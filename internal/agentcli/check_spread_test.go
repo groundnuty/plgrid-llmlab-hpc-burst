@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -59,20 +60,25 @@ func bodySums(t *testing.T, reqs []modelchecktest.Seen) []string {
 // of a check whatever the front answers: a refused key, no answer, a reply the front emitted, a reply naming another Instance. The verdicts are the existing tests'.
 func TestCheckWithOneInstanceSendsTheRequestsItAlwaysSent(t *testing.T) {
 	plain := []string{oneInstanceText, oneInstanceTool, oneInstanceStream}
+	five := []string{oneInstanceText, oneInstanceTool, oneInstanceRed, oneInstanceBlue, oneInstanceStream}
 	for _, c := range []struct {
 		fault  string
 		images bool
 		want   []string
 	}{
 		{"", false, plain},
-		{"", true, []string{oneInstanceText, oneInstanceTool, oneInstanceRed, oneInstanceBlue, oneInstanceStream}},
+		{"", true, five},
+		// With --images, main (526e78c2, captured 29 Dec 2026) sends all five whatever the front answers: a refused or unanswered red image still sends the blue one.
+		{"all-401", true, five},
+		{"all-403", true, five},
+		{"all-no-response", true, five},
 		{"all-401", false, plain},
 		{"all-no-response", false, plain},
 		{"reply-from-front", false, plain},
 		{"reply-other-instance", false, plain},
 		{"text-503", false, plain},
 	} {
-		t.Run(c.fault, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s images %t", c.fault, c.images), func(t *testing.T) {
 			w := newCheckWorld(t, modelchecktest.Opts{Fault: c.fault})
 			var args []string
 			if c.images {
@@ -938,5 +944,116 @@ func TestCheckEachInstancesIDIsRecomputedWithItsOwnRecord(t *testing.T) {
 	}
 	if n := len(w.rig.Front.Requests()); n != 0 {
 		t.Errorf("the front took %d requests: B's recompute did not differ", n)
+	}
+}
+
+// The image pair is ONE attempt in a run of more than one Instance too: both its requests are sent, then the stop rule applies. A front that refuses the image requests
+// (its own 401) takes the red and the blue one, and the check stops there.
+func TestCheckTheImagePairIsSentWholeBeforeTheStopRule(t *testing.T) {
+	front401 := modelchecktest.Backend{Status: 401, Kinds: []string{"image"}}
+	w := spreadCheck(t, modelchecktest.Opts{Instances: handover()}, backend(instA, uidA, "text", "tool", "stream"), backend(instB, uidB, "text", "tool", "stream"), front401)
+	code, r := w.spreadJSON("--images")
+	if code != exitUnknown {
+		t.Fatalf("exit %d, reasons %q", code, r.Check.Reasons)
+	}
+	if n := kinds(w)["image"]; n != 2 {
+		t.Errorf("the front took %d image requests, want the pair's 2", n)
+	}
+	for _, want := range []string{"the run: the image check, the red image: HTTP status 401, want 200", "the run: the image check, the blue image: HTTP status 401, want 200"} {
+		if !slices.Contains(r.Check.Reasons, want) {
+			t.Errorf("the reasons %q lack %q", r.Check.Reasons, want)
+		}
+	}
+}
+
+// An Instance's OWN 401 or 403 (Hpcburst-Emitter: instance: it refused the Instance key) is unknown for that Instance and does not end the check: only the front's
+// refusal of the client key does. B answers every request 401 itself; the text, the tool call and the stream go on to A, whose checks are judged, and B's stream is
+// unknown, not "not applicable": the stream was not judged on B.
+func TestCheckAnInstancesOwn401IsUnknownForItAndTheAttemptsGoOn(t *testing.T) {
+	refusing := modelchecktest.Backend{Name: instB, UID: uidB, OwnStatus: 401}
+	w := spreadCheck(t, modelchecktest.Opts{Instances: handover()}, refusing, backend(instA, uidA))
+	code, r := w.spreadJSON()
+	if code != exitUnknown || r.Check.Verdict != "unknown" {
+		t.Fatalf("exit %d, verdict %s, reasons %q", code, r.Check.Verdict, r.Check.Reasons)
+	}
+	got := r.instanceResults()
+	for _, c := range []string{nText, nTool, nStream} {
+		if got[nameA][c] != "ok" || got[nameB][c] != "unknown" {
+			t.Errorf("%s: A %s, B %s; want ok and unknown", c, got[nameA][c], got[nameB][c])
+		}
+	}
+	if want := map[string]int{"text": 2, "tool": 2, "stream": 2}; !mapsEqual(intsToStrings(kinds(w)), intsToStrings(want)) {
+		t.Errorf("the front took %v, want %v", kinds(w), want)
+	}
+	for _, c := range r.Check.Checks {
+		if len(c.Failures) != 0 {
+			t.Errorf("%s fails %q: an Instance's 401 is never a failure", c.Name, c.Failures)
+		}
+	}
+}
+
+// With one Instance judged and a later Instance answering, the TEXT output names the later Instance too, as the JSON does.
+func TestCheckTheTextNamesALaterInstanceWithOneJudged(t *testing.T) {
+	one := []*v1alpha1.Instance{modelchecktest.Instance(instA, types.UID(uidA), v1alpha1.InstanceReady), laterC()}
+	w := spreadCheck(t, modelchecktest.Opts{Instances: one}, backend(instC, uidC), backend(instA, uidA))
+	if code := w.run(); code != exitOK {
+		t.Fatalf("exit %d\n%s", code, w.out.String())
+	}
+	contains(t, "the text output", w.out.String(),
+		"instance: "+nameA+" (uid "+uidA+") on provider example-provider\nlater instance, listed and not judged: "+nameC+" (uid "+uidC+")\ndeployment ID: "+modelchecktest.DeployID+"\n")
+}
+
+// The run's deadline (--timeout; a rider of 29 Dec 2026): past it the checks not yet made are unknown, exit 3, and the output names the deadline, in the text and in the
+// JSON; a request in flight at it is cut by it, never judged. Here the front answers the text at once and holds the tool call (until the request is cut, else 30 s and a
+// 503): the text check is judged, the tool call is cut at the deadline, and the KV check and the stream after it are not run. The front takes no stream.
+func TestCheckTheRunsDeadlineCutsTheChecksPastIt(t *testing.T) {
+	for _, asJSON := range []bool{true, false} {
+		w := newCheckWorld(t, modelchecktest.Opts{})
+		w.rig.Front.Hold = []string{"tool"}
+		args := []string{"--timeout", "2s"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		start := time.Now()
+		code := w.run(args...)
+		if code != exitUnknown {
+			t.Fatalf("json %t: exit %d, want 3\n%s\n%s", asJSON, code, w.out.String(), w.errs.String())
+		}
+		if d := time.Since(start); d > 25*time.Second {
+			t.Errorf("json %t: the run took %s, past its 2 s deadline by far", asJSON, d)
+		}
+		if n := kinds(w)["stream"]; n != 0 {
+			t.Errorf("json %t: the front took %d streams after the deadline", asJSON, n)
+		}
+		const named = "the run's deadline of 2s (--timeout) passed"
+		if !asJSON {
+			contains(t, "the text output", w.out.String(), "verdict: UNKNOWN\n", "  "+named+", so the checks it cut are unknown\n",
+				"ok            the text check: ", "unknown       the tool check: unknown: the tool check: not run: "+named)
+			continue
+		}
+		var r report
+		if err := json.Unmarshal(w.out.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		got := r.results()
+		if got[nText] != "ok" || got[nTool] != "unknown" || got[nKV] != "unknown" || got[nStream] != "unknown" || r.Check.Verdict != "unknown" {
+			t.Errorf("the results are %v, verdict %s", got, r.Check.Verdict)
+		}
+		for _, want := range []string{named + ", so the checks it cut are unknown", "the tool check: not run: " + named, "the KV check: not run: " + named,
+			"the throughput stream: not run: " + named} {
+			if !slices.Contains(r.Check.Reasons, want) {
+				t.Errorf("the reasons %q lack %q", r.Check.Reasons, want)
+			}
+		}
+	}
+}
+
+// --timeout must be a positive duration: anything else is a usage error, before anything is read.
+func TestCheckTimeoutMustBePositive(t *testing.T) {
+	for _, v := range []string{"0s", "-1m", "soon"} {
+		w := newCheckWorld(t, modelchecktest.Opts{})
+		if code := w.run("--timeout", v); code != exitUsage || len(w.rig.Reads()) != 0 {
+			t.Errorf("--timeout %s: exit %d after %d reads, want 2 before any", v, code, len(w.rig.Reads()))
+		}
 	}
 }

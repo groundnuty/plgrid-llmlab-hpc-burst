@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Seen is one request the front took, with its headers as they came.
@@ -42,6 +43,10 @@ type Front struct {
 	// Backends, when set, are what the front routes to in place of the one Instance of the fixtures: several Instances (a handover), or the front answering in its
 	// own name. A request goes to one of those that serve its kind, chosen from the request alone (pick).
 	Backends []Backend
+	// Hold are the kinds of request the front holds unanswered, a front that is slow: until the request is cut, or for HoldFor (30 s when zero), after which it answers
+	// 503 in its own name.
+	Hold    []string
+	HoldFor time.Duration
 
 	mu       sync.Mutex
 	seen     []Seen
@@ -62,8 +67,10 @@ type Backend struct {
 	// Fault is the engine's fault for its replies (Engine's names), else the front's own Fault.
 	Fault string
 	// Status, when set, makes the front answer in its own name (Hpcburst-Emitter: front) with that status and an error body: a 503 names the Instance as its
-	// target, as the front's errors about a target do (HBEP-5, Attribution); a 401 or a 403 names nothing.
-	Status int
+	// target, as the front's errors about a target do (HBEP-5, Attribution); a 401 or a 403 names nothing. OwnStatus makes the Instance itself answer with that
+	// status (Hpcburst-Emitter: instance, its own headers), as an engine that refuses the Instance key would.
+	Status    int
+	OwnStatus int
 	// Kinds are the kinds of request it serves (text, tool, image, stream); empty serves every kind.
 	Kinds []string
 }
@@ -197,6 +204,24 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Hpcburst-Deployment-Id", target.Display)
 	h.Set("Hpcburst-Instance", Namespace+"/"+target.Name)
 	h.Set("Hpcburst-Instance-Uid", target.UID)
+	if slices.Contains(f.Hold, kind) {
+		hold := f.HoldFor
+		if hold == 0 {
+			hold = 30 * time.Second
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(hold):
+		}
+		target.Status = http.StatusServiceUnavailable
+	}
+	if target.OwnStatus != 0 {
+		h.Set("Content-Type", "application/json")
+		w.WriteHeader(target.OwnStatus)
+		_, _ = fmt.Fprintf(w, `{"error":{"code":"instance_%d"}}`, target.OwnStatus)
+		return
+	}
 	if target.Status != 0 {
 		// The front answers in its own name: about the Instance it names (a 503 when it cannot reach it), or, for a key it refuses, about nothing.
 		h.Set("Hpcburst-Emitter", "front")

@@ -3,9 +3,10 @@ package modelcheck
 // The command's run (HBEP-10, Operator checks, "Which Instances it checks", amended 2026-12-29). With more than one ready Instance of the deployment's own when the run
 // starts, a handover's or spec.instances', sharing one Provider and one display ID, one pinned name reaches them all and no request can name one. So each attempt goes
 // under a fresh session header, a prefix of the run and a counter, for the front's ring to spread the attempts over them (HBEP-5, Conversation key); each check makes at
-// most AttachMostAttempts attempts (the image check's pair is one attempt, under one header), stops once every judged Instance has answered it, and stops at its first
-// request with no HTTP response, or answered 401 or 403, which is unknown for the run (a rider of 29 Dec 2026); and each reply is judged against the Instance it names
-// (whose).
+// most AttachMostAttempts attempts (the image check's pair is one attempt, under one header, both its requests sent), stops once every judged Instance has answered it,
+// and stops after an attempt the front refused (no HTTP response, or a 401 or 403 that the front emitted: the client key refused), which is unknown for the run (a rider
+// of 29 Dec 2026), while an Instance's own 401 or 403 is unknown for that Instance and the attempts go on; and each reply is judged against the Instance it names
+// (whose). The run's deadline (--timeout; a rider of 29 Dec 2026) is its context's: a request in flight at it is cut, and the checks it cuts are unknown (SpreadObs.Cut).
 //
 // With one ready Instance (lone: the rider of 29 Dec 2026 on the later Instances) the run is the one it always was, request for request, until a reply names an Instance of
 // the deployment's own that was not ready at the start: every reply is judged against the one Instance, as before, except that one, which is a later Instance's (listed,
@@ -161,6 +162,10 @@ type answer struct {
 	heard      bool
 	id         string
 	attributed bool
+	// refused says the front refused the request: no HTTP response, or a 401 or 403 that the front emitted (Hpcburst-Emitter not "instance"), the client key refused,
+	// which ends the check's attempts. cut says the run's deadline cut the request: it is no reply at all, and the check is cut.
+	refused bool
+	cut     bool
 }
 
 // whose tells whose a reply is from its headers: the front's when Hpcburst-Emitter is not "instance"; else the judged Instance its Hpcburst-Instance-Uid names; else,
@@ -168,6 +173,7 @@ type answer struct {
 func (w *attachWorld) whose(ctx context.Context, status int, h http.Header) answer {
 	a := w.theRuns()
 	a.heard, a.id, a.uid = judged(status), h.Get("Hpcburst-Deployment-Id"), h.Get("Hpcburst-Instance-Uid")
+	a.refused = !a.heard && h.Get("Hpcburst-Emitter") != "instance"
 	if a.owner == ownerJudged {
 		a.attributed = AttributedToAttached(h, w.provider, w.display, w.judged[0].name(), string(w.judged[0].in.UID))
 	}
@@ -225,18 +231,29 @@ func (w *attachWorld) ownerOf(ctx context.Context, uid string) (string, bool) {
 	return w.owners[uid], true
 }
 
+// noReply is the answer of a request that got no HTTP response: refused, or cut when the run's deadline (ctx's) has passed.
+func (w *attachWorld) noReply(ctx context.Context) answer {
+	a := w.theRuns()
+	a.refused = true
+	a.cut = ctx.Err() != nil
+	return a
+}
+
 // chatAs sends one chat of an attempt, under its session header, and says whose the reply is.
 func (w *attachWorld) chatAs(ctx context.Context, body, session string) (Reply, answer) {
 	resp, cancel, err := w.post(ctx, body, session)
 	if err != nil {
 		w.logf("a request to the front got no answer")
-		return Reply{NoAnswer: true}, w.theRuns()
+		return Reply{NoAnswer: true}, w.noReply(ctx)
 	}
 	defer cancel()
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, attachBodyMax))
 	if err != nil {
 		w.logf("a reply of the front was cut")
+		if ctx.Err() != nil {
+			return Reply{NoAnswer: true}, w.noReply(ctx) // the run's deadline cut it, not the front
+		}
 	}
 	return Reply{Status: resp.StatusCode, Body: string(b)}, w.whose(ctx, resp.StatusCode, resp.Header)
 }
@@ -247,11 +264,14 @@ func (w *attachWorld) streamAs(ctx context.Context, body, session string) (Strea
 	resp, cancel, err := w.post(ctx, body, session)
 	if err != nil {
 		w.logf("the stream got no answer")
-		return Stream{Opened: start, Ended: time.Now(), Error: "no reply", NoAnswer: true}, w.theRuns()
+		return Stream{Opened: start, Ended: time.Now(), Error: "no reply", NoAnswer: true}, w.noReply(ctx)
 	}
 	defer cancel()
 	defer resp.Body.Close()
 	s := w.readStream(resp, start)
+	if !s.Complete && ctx.Err() != nil {
+		return Stream{Opened: start, Ended: time.Now(), Error: "no reply", NoAnswer: true}, w.noReply(ctx) // the run's deadline cut it, not the front
+	}
 	return s, w.whose(ctx, resp.StatusCode, resp.Header)
 }
 
@@ -297,9 +317,11 @@ func (so *SpreadObs) note(a answer) (int, bool) {
 }
 
 // attempt makes one check's attempts: each sends the bodies, in order, under one session header (sessionFor), and hands each reply to keep with where it is judged (the
-// judged Instance's index, or -1 for the run's) and the body's index. It stops once every judged Instance has answered every body, at its first request with no HTTP
-// response or answered 401 or 403 (unknown for the run: such a front answers the next attempt no better), or after AttachMostAttempts, and returns the attempts made.
-func (w *attachWorld) attempt(ctx context.Context, so *SpreadObs, bodies []string, keep func(i, k int, r Reply)) int {
+// judged Instance's index, or -1 for the run's) and the body's index. It stops once every judged Instance has answered every body; after an attempt, with all its
+// bodies sent, that the front refused (no HTTP response, or the front's own 401 or 403: unknown for the run, since such a front answers the next attempt no better;
+// an Instance's own 401 or 403 is unknown for it, and the attempts go on); when the run's deadline cuts it (the check is then cut: SpreadObs.Cut); or after
+// AttachMostAttempts. It returns the attempts made.
+func (w *attachWorld) attempt(ctx context.Context, so *SpreadObs, name string, bodies []string, keep func(i, k int, r Reply)) int {
 	answered := make([][]bool, len(w.judged))
 	for i := range answered {
 		answered[i] = make([]bool, len(bodies))
@@ -316,10 +338,19 @@ func (w *attachWorld) attempt(ctx context.Context, so *SpreadObs, bodies []strin
 	}
 	made, refused := 0, false
 	for made < AttachMostAttempts && !all() && !refused {
+		if ctx.Err() != nil {
+			so.cut(name)
+			break
+		}
 		made++
 		session := w.sessionFor()
 		for k, b := range bodies {
 			r, a := w.chatAs(ctx, b, session)
+			if a.cut {
+				so.cut(name)
+				return made
+			}
+			refused = refused || a.refused // applied once the attempt is whole: the pair's second request is sent too
 			i, judgedHere := w.note(so, a)
 			if !judgedHere {
 				continue
@@ -328,10 +359,6 @@ func (w *attachWorld) attempt(ctx context.Context, so *SpreadObs, bodies []strin
 				answered[i][k] = true
 			}
 			keep(i, k, r)
-			if !a.heard {
-				refused = true
-				break
-			}
 		}
 	}
 	return made
@@ -350,7 +377,7 @@ func (w *attachWorld) runSpread(ctx context.Context, st Started, s Settings) *Sp
 		}
 	}
 	s.logf("%d Instances are ready; sending the text request in attempts", len(w.judged))
-	so.Attempts[NameText] = w.attempt(ctx, so, []string{TextBody(st.Model)}, func(i, _ int, r Reply) {
+	so.Attempts[NameText] = w.attempt(ctx, so, NameText, []string{TextBody(st.Model)}, func(i, _ int, r Reply) {
 		if i < 0 {
 			so.Run.Text = append(so.Run.Text, r)
 			return
@@ -359,7 +386,7 @@ func (w *attachWorld) runSpread(ctx context.Context, st Started, s Settings) *Sp
 	})
 	if !st.ToolNotApplicable {
 		s.logf("sending the tool-call request in attempts")
-		so.Attempts[NameTool] = w.attempt(ctx, so, []string{ToolBody(st.Model)}, func(i, _ int, r Reply) {
+		so.Attempts[NameTool] = w.attempt(ctx, so, NameTool, []string{ToolBody(st.Model)}, func(i, _ int, r Reply) {
 			if i < 0 {
 				so.Run.Tool = append(so.Run.Tool, r)
 				return
@@ -373,7 +400,7 @@ func (w *attachWorld) runSpread(ctx context.Context, st Started, s Settings) *Sp
 		for _, c := range Colours {
 			bodies = append(bodies, ImageBody(st.Model, SolidPNG(c.RGBA)))
 		}
-		so.Attempts[NameImage] = w.attempt(ctx, so, bodies, func(i, k int, r Reply) {
+		so.Attempts[NameImage] = w.attempt(ctx, so, NameImage, bodies, func(i, k int, r Reply) {
 			im := ImageObs{Colour: Colours[k].Word, Reply: r}
 			if i < 0 {
 				so.Run.Images = append(so.Run.Images, im)
@@ -382,33 +409,56 @@ func (w *attachWorld) runSpread(ctx context.Context, st Started, s Settings) *Sp
 			so.Instances[i].Images = append(so.Instances[i].Images, im)
 		})
 	}
-	for i := range w.judged {
-		in := &so.Instances[i]
-		in.Record, in.UnreadRecord = w.recordOf(ctx, w.judged[i].in.Name)
-		now, ok := w.instanceNamed(ctx, w.judged[i].in.Name)
-		in.UnreadKV = !ok
-		if ok {
-			in.KVCacheTokens = now.Status.KVCacheTokens
+	if ctx.Err() != nil {
+		so.cut(NameKV)
+	} else {
+		for i := range w.judged {
+			in := &so.Instances[i]
+			in.Record, in.UnreadRecord = w.recordOf(ctx, w.judged[i].in.Name)
+			now, ok := w.instanceNamed(ctx, w.judged[i].in.Name)
+			in.UnreadKV = !ok
+			if ok {
+				in.KVCacheTokens = now.Status.KVCacheTokens
+			}
+		}
+		if ctx.Err() != nil {
+			so.cut(NameKV) // a read the deadline cut says nothing of the Instance
 		}
 	}
 	s.logf("sending the throughput stream in attempts")
 	made := 0
 	for made < AttachMostAttempts && so.StreamTo < 0 {
+		if ctx.Err() != nil {
+			so.cut(NameStream)
+			break
+		}
 		made++
 		str, a := w.streamAs(ctx, StreamBody(st.Model), w.sessionFor())
+		if a.cut {
+			so.cut(NameStream)
+			break
+		}
 		i, judgedHere := w.note(so, a)
 		switch {
-		case judgedHere && i >= 0:
+		case judgedHere && i >= 0 && (a.heard || w.lone()):
 			so.Instances[i].Stream, so.StreamTo = &str, i
+		case judgedHere && i >= 0:
+			// An Instance's own 401 or 403 (it refused the Instance key): unknown for it, and the attempts go on to reach another judged Instance.
+			if so.Instances[i].Stream == nil {
+				so.Instances[i].Stream = &str
+			}
 		case judgedHere:
 			so.Run.Streams = append(so.Run.Streams, str)
 		}
-		if judgedHere && !a.heard {
+		if a.refused {
 			break
 		}
 	}
 	so.Attempts[NameStream] = made
 	for i := range w.judged {
+		if ctx.Err() != nil {
+			break // information only: the deadline cut it
+		}
 		now, ok := w.instanceNamed(ctx, w.judged[i].in.Name)
 		if ok && now.Status.Throughput != nil {
 			t := now.Status.Throughput

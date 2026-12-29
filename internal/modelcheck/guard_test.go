@@ -66,8 +66,8 @@ var (
 	// hubImports are what hub.go may import: pkg/hubfiles, which makes the requests, and not net/http, which would make a second kind.
 	hubImports = []string{"context", "errors", "fmt", "time", "unicode/utf8",
 		"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1", "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/deploymentid", "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/hubfiles"}
-	// reportImports are what report.go may import: the Reader's type and the standard library's formatting.
-	reportImports = []string{"context", "errors", "fmt", "regexp", "strings", "sigs.k8s.io/controller-runtime/pkg/client"}
+	// reportImports are what report.go may import: the Reader's type and the standard library's formatting, and time for the run's deadline (Inspection.Timeout).
+	reportImports = []string{"context", "errors", "fmt", "regexp", "strings", "time", "sigs.k8s.io/controller-runtime/pkg/client"}
 	// hubForbiddenCalls are the calls of a pkg/hubfiles client that hub.go may not make: Files lists the checkpoint and downloads and hashes every file that is not in
 	// LFS, which a check has no use for; the template files are read by Content.
 	hubForbiddenCalls = []string{"Files", "TemplateSources"}

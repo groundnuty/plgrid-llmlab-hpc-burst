@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -218,6 +219,9 @@ type Inspection struct {
 	Images    bool
 	Templates TemplateReader
 	Logf      func(format string, args ...any)
+	// Timeout is the run's deadline (the command's --timeout; a rider of 29 Dec 2026), from the run's first API read: a request in flight at it is cut, and the checks it
+	// cuts are unknown, naming it. Zero is none: the run is then bounded by CheckWorstCase alone.
+	Timeout time.Duration
 }
 
 // Inspect runs the checks against the deployment and reports. It returns ErrManaged for a managed deployment, and an error that matches ErrUsage for a setting it
@@ -236,10 +240,27 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 		o  Obs
 		so *SpreadObs
 	)
-	st, err := w.Start(ctx)
+	rctx, cancel := ctx, context.CancelFunc(func() {})
+	if in.Timeout > 0 {
+		rctx, cancel = context.WithTimeout(ctx, in.Timeout)
+	}
+	defer cancel()
+	// What the run's end names when its context ended it: the deadline, or a cancel of the caller's own.
+	cutBy := fmt.Sprintf("the run's deadline of %s (--timeout) passed", in.Timeout)
+	cutRun := func() bool { return rctx.Err() != nil }
+	st, err := w.Start(rctx)
 	if err == nil {
-		so = w.runSpread(ctx, st, s)
+		so = w.runSpread(rctx, st, s)
+		so.CutBy = cutBy
+		if ctx.Err() != nil {
+			so.CutBy = "the run was cancelled"
+		}
 		o = Obs{AskedMaxModelLen: st.AskedMaxModelLen, NoMaxModelLenFlag: st.NoMaxModelLenFlag, ToolNotApplicable: st.ToolNotApplicable, Engine: st.Engine}
+	}
+	// A run whose checks the deadline cut says so beside them, in the verdict's reasons.
+	var cutPre []string
+	if so != nil && len(so.Cut) > 0 {
+		cutPre = []string{so.CutBy + ", so the checks it cut are unknown"}
 	}
 	if errors.Is(err, ErrManaged) {
 		return rep, ErrManaged
@@ -275,7 +296,7 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 		for _, c := range notReadChecks {
 			rep.Checks = append(rep.Checks, render(c, nil))
 		}
-		rep.Verdict, rep.Reasons = JudgeChecks(checks, nil)
+		rep.Verdict, rep.Reasons = JudgeChecks(checks, cutPre)
 		return rep, nil
 	case so != nil:
 		opt := Options{Images: in.Images, ListNotApplicable: true}
@@ -298,9 +319,13 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 		for _, c := range checks {
 			rep.Checks = append(rep.Checks, render(c, nil))
 		}
-		rep.Verdict, rep.Reasons = JudgeChecks(checks, nil)
+		rep.Verdict, rep.Reasons = JudgeChecks(checks, cutPre)
 		return rep, nil
 	case errors.As(err, &u):
+		if cutRun() && ctx.Err() == nil {
+			// A read the deadline cut said nothing of the deployment: the reason says what ended it.
+			u.Reasons = append(u.Reasons, cutBy+" before any request was sent")
+		}
 		pre = u.Reasons
 		checks = notRun(u, md.Spec.Source.Served != nil && !toolFlagsOn(md.Spec.Source.Served), in.Images)
 	case err != nil:

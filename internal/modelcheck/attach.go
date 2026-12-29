@@ -70,7 +70,11 @@ const (
 	attachBodyMax = 8 << 20
 )
 
-// CheckWorstCase bounds a run of `hpcburst check` that judges n Instances: CheckMostRequests at AttachRequestCap; one read of the checkpoint's template files at HubReadCap
+// CheckTimeout is the default of the command's --timeout, the run's deadline (a rider of 29 Dec 2026, the science agent's: "an operator running check wants an answer in
+// minutes, and eight models' worth of checks on a healthy front finish well inside that"). It is the bound an operator meets; CheckWorstCase is the bound without it.
+const CheckTimeout = 15 * time.Minute
+
+// CheckWorstCase bounds a run of `hpcburst check` that judges n Instances, with no deadline (--timeout bounds it below this): CheckMostRequests at AttachRequestCap; one read of the checkpoint's template files at HubReadCap
 // (once per run, whatever n); and its API reads at attachReadCap each: the deployment and the list of Instances, five for each judged Instance (its identity record; its
 // Instance and verification record, for the KV check's record; its Instance for the KV cache, and again for its throughput), and at most one list of the Instances again
 // for each of the CheckMostRequests replies (a reply that names an Instance not judged, when the list before it failed or the UID is new). Not counted: the read of the

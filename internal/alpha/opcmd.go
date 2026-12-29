@@ -43,6 +43,9 @@ const (
 	// OperatorCommandTimeout bounds one hpcburst command of the row. check sends its few requests to the serving Instance, each cut at the plan's
 	// maxRequestDuration (5 minutes), and its 26 Dec hand run took under two minutes; can-submit and end read the API and the queue.
 	OperatorCommandTimeout = 10 * time.Minute
+	// OperatorCheckTimeout is the --timeout the row gives hpcburst check (its run's deadline; HBEP-10, Operator checks, a rider of 29 Dec 2026), under
+	// OperatorCommandTimeout: a check that runs long ends with its own UNKNOWN (exit 3) naming the deadline, rather than killed at the row's bound with no verdict.
+	OperatorCheckTimeout = 9 * time.Minute
 	// OperatorPasses is how many lifecycle passes the edited end time must stand for, creating nothing.
 	OperatorPasses = 10
 	// OperatorPassesWait bounds the wait for them: the lifecycle controller passes a deployment at least every 30 seconds (its maxRequeue), so ten
@@ -168,6 +171,9 @@ func VerifyOperatorCommands(row Row, o OperatorObs, jobs []provider.Job) []strin
 	} else if o.Check.Exit != 0 || o.Check.Verdict != "pass" {
 		f = append(f, fmt.Sprintf("hpcburst check gave %s, exit %d; want PASS, exit 0", verdictWord(o.Check), o.Check.Exit))
 	}
+	if !checkTimeoutUnder(o.Check.Args, OperatorCommandTimeout) {
+		f = append(f, fmt.Sprintf("hpcburst check was given no --timeout under the row's bound of %s, so a long check would be killed with no verdict", OperatorCommandTimeout))
+	}
 	f = append(f, canSubmitChecks("while serving", o.Serving, 1, "unsafe")...)
 	if o.Serving.Ran && o.Serving.Verdict == "unsafe" && !namesOneOf(o.Serving.Reasons, o.Tags) {
 		f = append(f, "while serving, can-submit's reasons do not name the run's own job: an UNSAFE for another reason proves nothing")
@@ -188,6 +194,23 @@ func VerifyOperatorCommands(row Row, o OperatorObs, jobs []provider.Job) []strin
 	f = append(f, editChecks(o.Edit)...)
 	f = append(f, canSubmitChecks("after the endTime edit", o.AfterEdit, 0, "safe")...)
 	return dedupe(f)
+}
+
+// operatorCheckArgs are the arguments the row runs hpcburst check with: the deployment, the stack's kubeconfig, the front's client address, the key's file, its
+// deadline (OperatorCheckTimeout) and --json, and the namespace's flags.
+func operatorCheckArgs(md, kubeconfig, front, keyFile string, ns []string) []string {
+	return append([]string{"check", md, "--kubeconfig", kubeconfig, "--front", front, "--key-file", keyFile, "--timeout", OperatorCheckTimeout.String(), "--json"}, ns...)
+}
+
+// checkTimeoutUnder says the check's arguments give it a --timeout under bound: so the command ends with its own verdict before the row's bound kills it.
+func checkTimeoutUnder(args []string, bound time.Duration) bool {
+	for i, a := range args {
+		if a == "--timeout" && i+1 < len(args) {
+			d, err := time.ParseDuration(args[i+1])
+			return err == nil && d > 0 && d < bound
+		}
+	}
+	return false
 }
 
 // canSubmitChecks judges one can-submit: run with --state-dir and not --kubeconfig (#856: through --kubeconfig it calls no job another stack's), the
