@@ -391,17 +391,21 @@ func (p *pass) liftOnReady(in *v1alpha1.Instance) error {
 		p.holds[k] = false
 		p.r.Recorder.Event(p.md, nil, eventReady, v1alpha1.EventReasonCrashLoopHoldLifted,
 			fmt.Sprintf("the crash-loop hold on deployment ID %s in class %s/%s lifted: %s", k.id.Display(), k.class.GPUModel, k.class.CPUArch, cause))
-		if cid := p.ids[k.class]; cid != nil && cid.id == k.id && !cid.retryWait {
-			cid.held = ""
-		}
-		prefix := fmt.Sprintf("provisioning in class %s/%s is held: ", k.class.GPUModel, k.class.CPUArch)
-		kept := p.degraded[:0]
-		for _, d := range p.degraded {
-			if d.reason != v1alpha1.ReasonCrashLoopHeld || !strings.HasPrefix(d.message, prefix) {
-				kept = append(kept, d)
+		// The class's held state and its CrashLoopHeld reason are this hold's only when it is on the class's current ID,
+		// as recordHold and applyHolds set them; an old ID's lift leaves a current ID's hold alone.
+		if cid := p.ids[k.class]; cid != nil && cid.id == k.id {
+			if !cid.retryWait {
+				cid.held = ""
 			}
+			prefix := fmt.Sprintf("provisioning in class %s/%s is held: ", k.class.GPUModel, k.class.CPUArch)
+			kept := p.degraded[:0]
+			for _, d := range p.degraded {
+				if d.reason != v1alpha1.ReasonCrashLoopHeld || !strings.HasPrefix(d.message, prefix) {
+					kept = append(kept, d)
+				}
+			}
+			p.degraded = kept
 		}
-		p.degraded = kept
 	}
 	return nil
 }
