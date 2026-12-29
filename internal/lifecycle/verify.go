@@ -435,6 +435,8 @@ func (p *pass) becomeReady(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) er
 	if first {
 		p.r.Recorder.Event(in, nil, eventReady, v1alpha1.EventReasonReady, "verified, qualified and warmed up; the front routes to it")
 	}
+	// Its ID's proof and the removal of its mark, in the pass's own view at once (proven.go).
+	p.noteReady(in)
 	// A retry on an Allocation kept after a failure is ready: the mark is cleared (HBEP-7, Keep on failure, The mark). A
 	// failed clear here is retried later in the same pass by clearKeptMarks, which reports its own error.
 	_ = p.clearKeptMark(alloc)

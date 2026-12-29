@@ -178,6 +178,12 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 	if first && p.md.Spec.Workload == nil {
 		return nil // a spec with no workload is refused (SpecUnsupported) and places nothing: there is nothing to hold
 	}
+	// A proven ID's first failed first start is its one retry, recorded instead of a hold (proven.go).
+	if first {
+		if took, err := p.provenRetry(in, reason); took || err != nil {
+			return err
+		}
+	}
 	// The end message and the Instance's conditions as its end leaves them: the failing check's condition is written
 	// before the end (failCheckWith), and the end's own Healthy condition, which carries msg, is applied here as the
 	// end will write it.

@@ -259,6 +259,11 @@ func (p *pass) run() error {
 			}
 			p.shutdown = p.shutsDown()
 		}
+		// The proven IDs, from what the pass observed, before any Instance is acted on (HBEP-7, The crash-loop hold,
+		// Triggers; proven.go). A failed write fails the pass.
+		if err := p.reconcileProofs(); err != nil {
+			return err
+		}
 	} else if err := p.loadReferencedProviders(); err != nil {
 		return err
 	}
