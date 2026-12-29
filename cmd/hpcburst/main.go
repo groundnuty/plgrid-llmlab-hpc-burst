@@ -11,6 +11,7 @@
 //	hpcburst accounting [flags] total the billed units of the accounting records and the live Allocations per grant
 //	hpcburst can-submit [flags] say whether anything of the stack can still submit a job or still holds one (exit 0 safe, 1 unsafe, 3 unknown)
 //	hpcburst staging list|prune [flags] what each cluster Provider's staging directory holds; prune what no given stack uses (a plan, then --confirm)
+//	hpcburst logs prune --older-than D [--audit]   remove rotated process logs older than D; with --audit, rotated audit files past the grant's end, after the count is typed at a terminal
 //	hpcburst scale|end|release   create an Operation that lowers capacity, show its plan, and ask to confirm it
 //	hpcburst reopen <md>         name a recorded end in the reopen annotation, for a caller who may edit the ModelDeployment
 //	hpcburst confirm|approve OPERATION --plan ID   confirm a plan as its owner, or approve it as an approver
@@ -60,7 +61,7 @@ const (
 	exitStopped   = 3
 	exitBuilds    = 4
 	envBinDir     = "HPCBURST_BIN_DIR"
-	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|keys|restart|accounting|can-submit|scale|end|reopen|release|confirm|approvals|approve|operation|inventory|check|version> [flags]  (hpcburst <command> -h lists a command's flags)"
+	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|keys|restart|accounting|can-submit|logs|scale|end|reopen|release|confirm|approvals|approve|operation|inventory|check|version> [flags]  (hpcburst <command> -h lists a command's flags)"
 	stateDirUsage = "state directory (default $XDG_STATE_HOME/hpcburst, or ~/.local/state/hpcburst)"
 	binDirUsage   = "directory with the pinned k3s binaries, as hack/fetch-k3s.sh lays them out (default $" + envBinDir + ", or $XDG_CACHE_HOME/hpcburst/k3s, or ~/.cache/hpcburst/k3s)"
 )
@@ -103,6 +104,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdCanSubmit(ctx, args[1:], stdout, stderr)
 	case "staging":
 		return cmdStaging(ctx, args[1:], stdout, stderr)
+	case "logs":
+		return cmdLogs(ctx, args[1:], stdout, stderr)
 	case "scale":
 		return cmdAgent(ctx, args, stdout, stderr)
 	case "end":
@@ -442,6 +445,10 @@ func printStatus(w io.Writer, r *launcher.StatusReport) {
 		}
 	}
 	printSupervision(w, r)
+	// The logs directory, and each process log whose rotation is overdue (HBEP-11, #834): information, never a reason.
+	for _, l := range r.Logs.Lines() {
+		fmt.Fprintln(w, l)
+	}
 	printAgentBuilds(w, r.AgentBuilds)
 	printCRDGuard(w, r.CRDGuard)
 	printAdmission(w, r.AdmissionPolicies)

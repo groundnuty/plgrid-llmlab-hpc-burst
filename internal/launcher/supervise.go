@@ -355,6 +355,10 @@ type SuperviseOptions struct {
 	// disk, set by tests only, replaces the reads of the free space and the sizes behind the log's
 	// start gate (nil reads the file system).
 	disk diskReader
+	// logRotation and logRotateEvery, set by tests only, replace HBEP-11's figures and its 5 minutes for
+	// the supervisor's checks of the process logs (logrotate.go). Nil and 0: HBEP-11's.
+	logRotation    *logRotator
+	logRotateEvery time.Duration
 }
 
 func (o *SuperviseOptions) defaults() {
@@ -464,9 +468,27 @@ func Supervise(ctx context.Context, o SuperviseOptions) error {
 		})
 		defer timer.Stop()
 	}
+	// The process logs, checked every 5 minutes: each larger than the cap is rotated while its writer
+	// writes, and each rotation is recorded here, in supervisor.log (HBEP-11, Single-user host). A rotation
+	// under way when the supervisor stops is cut short, its temporary file removed, before Supervise
+	// returns.
+	rot := logRotator{}
+	if o.logRotation != nil {
+		rot = *o.logRotation
+	}
+	every := o.logRotateEvery
+	if every <= 0 {
+		every = logRotateEvery
+	}
+	rotated := make(chan struct{})
+	go func() {
+		defer close(rotated)
+		superviseLogRotation(ctx, l.logDir(), rot.filled(o.Log), every)
+	}()
 	runInStopOrder(ctx, specs, func(ctx context.Context, sp supervised) {
 		(&runner{l: l, spec: sp, env: env, rep: rep, o: o}).run(ctx)
 	}, func(stage string) { logf(o.Log, "supervisor: stopping %s", stage) })
+	<-rotated
 	logf(o.Log, "supervisor stopped")
 	return nil
 }

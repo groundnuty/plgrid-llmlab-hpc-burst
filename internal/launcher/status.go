@@ -91,6 +91,11 @@ type StatusReport struct {
 	// (controller_identity_status.go; HBEP-10, Audit). Set where controllers run. An expiring, expired or
 	// rejected one is a state, not a fault.
 	ControllerIdentities []ControllerIdentityState `json:"controller_identities,omitempty"`
+	// Logs is the logs directory: its total size, its largest live log, and each process log larger than
+	// the rotation's cap, overdue (HBEP-11, Single-user host; #834, amended 2026-12-29). Set for a host
+	// with a record whose logs directory can be read. Like the front's degraded usage line, it changes
+	// neither the health nor the exit code.
+	Logs *LogsReport `json:"logs,omitempty"`
 }
 
 // StatusOptions are the inputs of Status.
@@ -112,6 +117,8 @@ type StatusOptions struct {
 	// key, under --no-api too (HBEP-11, the launcher; #834, amended 2026-12-29: checkFrontClient). Nil, as
 	// a library caller leaves it, does neither.
 	FrontClientAddr func(config string) (string, error)
+	// logSpace, set by tests only, replaces the read of the logs' file system's free space (nil reads it).
+	logSpace logSpace
 }
 
 func ptr(b bool) *bool { return &b }
@@ -147,6 +154,13 @@ func Status(ctx context.Context, o StatusOptions) (*StatusReport, error) {
 		return rep, nil
 	}
 	rep.Version, rep.StartedAt, rep.Ports, rep.Front = st.Version, &st.StartedAt, &st.Ports, &st.Front
+	// The logs, whatever runs: a skipped rotation, a host with no supervisor and a supervisor that does not run
+	// all show as a log over the cap. Never a reason (HBEP-11, Single-user host).
+	space := o.logSpace
+	if space == nil {
+		space = osLogSpace{}
+	}
+	rep.Logs = logsReport(l, space)
 	rep.FrontAbsent = st.FrontRun == nil
 	if rep.EventTTL = st.EventTTL; rep.EventTTL == "" {
 		rep.EventTTL, rep.EventTTLDefault = apiserverEventTTL, true
