@@ -424,7 +424,7 @@ The first commands, in beta. They use the caller's own kubeconfig (`KUBECONFIG`,
 - `hpcburst identity add|renew <name>`, a launcher command on the host;
 - `hpcburst check <md>`, the model checks against a served deployment, read-only (Operator checks; amended 2026-12-26);
 - `hpcburst keys issue|revoke|list|reload` and `hpcburst restart front`, launcher commands on the host (Client keys and the front's restart; amended 2026-12-29).
-- `hpcburst staging list|prune`, a launcher command on the host that lists what each cluster Provider's staging directory holds and prunes what no deployment uses (HBEP-11, What is staged; amended 2026-12-29). `prune --confirm` deletes files on shared HPC storage: an agent operator takes its human's go before it confirms, as for any act it can't undo.
+- `hpcburst staging list|prune`, a launcher command on the host that lists what each cluster Provider's staging directory holds and prunes what no deployment uses (HBEP-11, What is staged; amended 2026-12-29). `prune --confirm` deletes files on shared HPC storage: an agent operator takes its human's go before it confirms, as for any act it can't undo. Prune when the Provider has no warm capacity, typically after the deployments there have ended: `prune` refuses a Provider with a warm, kept or kept-after-failure Allocation, and names it.
 
 ### Client keys and the front's restart (beta, proposed)
 
