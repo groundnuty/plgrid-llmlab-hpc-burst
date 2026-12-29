@@ -20,7 +20,8 @@ func TestUsageAndExitCodes(t *testing.T) {
 	}{
 		{"no command", nil, exitUsage, "usage"},
 		{"unknown command", []string{"frobnicate"}, exitUsage, "unknown command"},
-		{"upgrade without --to", []string{"upgrade", "--state-dir", empty}, exitUsage, "--to is required"},
+		// --to is optional (the running release, for a changed build): with nothing recorded, upgrade says so.
+		{"upgrade without --to of an empty directory", []string{"upgrade", "--state-dir", empty}, exitFail, "no host is recorded"},
 		{"unknown flag", []string{"up", "--nonsense"}, exitUsage, "nonsense"},
 		{"the removed --agent-builds-dir", []string{"up", "--state-dir", empty, "--agent-builds-dir", "/builds"}, exitUsage, "agent-builds-dir"},
 		{"stray argument", []string{"status", "--state-dir", empty, "extra"}, exitUsage, "unexpected argument"},
