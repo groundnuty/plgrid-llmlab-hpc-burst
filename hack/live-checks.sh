@@ -359,9 +359,9 @@ conformance-helios-gh200|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_G
 conformance-athena|athena|athena|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|4|32Gi|00:05:00|57|-|10
 real-engine|helios|-|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|00:57:00|79|-C memfs
 alpha-athena-handover|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|01:46:00|150|-
-alpha-helios-nooverlap|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|01:46:00|213|-C memfs
-tunnel-hour-helios|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|02:17:00|166|-C memfs
-tunnel-hour-athena|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|02:17:00|166|-
+alpha-helios-nooverlap|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|01:46:00|217|-C memfs
+tunnel-hour-helios|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|02:17:00|170|-C memfs
+tunnel-hour-athena|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|02:17:00|170|-
 alpha-athena-now-serve|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 alpha-athena-now-stage|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:30:00|60|-|10
 alpha-athena-now-stage-qwen3-vl|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:30:00|60|-|10
@@ -369,10 +369,10 @@ alpha-sano-stage|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|00:30:00|60|--qo
 alpha-sano-serve|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-model-nanbeige|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-model-inkling|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
-alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|195|--qos=gpu1 -J hb-estimate
+alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|198|--qos=gpu1 -J hb-estimate
 alpha-sano-handover|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 beta-sano-llmlab-baseline|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
-alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|115|-|10
+alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|117|-|10
 beta-athena-now-router|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 beta-athena-now-keeper|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 beta-athena-now-bulk|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
@@ -529,7 +529,7 @@ apply_tunnel_lease() {
     case $name in
       tunnel-hour-*)
         TLIMIT[$name]=$(printf '%02d:%02d:00' $((v / 60)) $((v % 60)))
-        TMIN[$name]=$((v + 29))
+        TMIN[$name]=$((v + 33))
         [ -z "${OGSET[$name]:-}" ] || OGMIN[$name]=$(((v + 9) / 10 * 10)) ;;
     esac
   done

@@ -269,6 +269,11 @@ func Run(ctx context.Context, cfg Config, st Steps, rec *Recorder, logf func(str
 			k.KeepEvidence()
 		}
 		if cerr := st.Close(ctx); cerr != nil {
+			// An Allocation the close left in the API is named in the private record and said in the text to post, whatever else the
+			// run ended with (allocsleft.go).
+			if nerr := noteAllocationsLeft(rec, cfg, cerr); nerr != nil {
+				cerr = errors.Join(cerr, nerr)
+			}
 			if NotRun(cfg.Row, err) {
 				// A close that failed may have left a job: that is a failure, never a NOT RUN.
 				err = fmt.Errorf("closing the steps after a job that did not start: %v (%v)", cerr, err)

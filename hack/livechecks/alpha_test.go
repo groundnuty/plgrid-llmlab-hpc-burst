@@ -1224,15 +1224,15 @@ func TestTheScriptsMostJobsAreThePackagesRows(t *testing.T) {
 // The tunnel rows' lease is the owner's choice, given with the go: LIVE_TUNNEL_LEASE_MINUTES, 106 (the lead an
 // Instance needs plus a minute) to 240. The shape, the hold note, the timeout and the test's environment follow
 // it. The expected values are by hand: 106 minutes is 01:46:00, a hold of 1 h 50 min once rounded up to ten
-// minutes, and a timeout of 106 + 29 + the 30 minutes of the queue wait on QOS now (issue #222) + 1 = 166; the default
-// 137 minutes is 02:17:00, 2 h 20 min and 137 + 29 + 30 + 1 = 197; the longest, 240 + 29 + 30 + 1 = 300.
+// minutes, and a timeout of 106 + 33 + the 30 minutes of the queue wait on QOS now (issue #222) + 1 = 170; the default
+// 137 minutes is 02:17:00, 2 h 20 min and 137 + 33 + 30 + 1 = 201; the longest, 240 + 33 + 30 + 1 = 304.
 func TestTheTunnelLeaseIsTheOwnersChoice(t *testing.T) {
 	for _, c := range []struct {
 		name, setting, limit, hold, timeout, env string
 	}{
-		{"the default", "", "02:17:00", "2 h 20 min", "197m", "HPCBURST_ALPHA_LEASE_MINUTES=137"},
-		{"the short lease", "106", "01:46:00", "1 h 50 min", "166m", "HPCBURST_ALPHA_LEASE_MINUTES=106"},
-		{"the longest", "240", "04:00:00", "4 h 00 min", "300m", "HPCBURST_ALPHA_LEASE_MINUTES=240"},
+		{"the default", "", "02:17:00", "2 h 20 min", "201m", "HPCBURST_ALPHA_LEASE_MINUTES=137"},
+		{"the short lease", "106", "01:46:00", "1 h 50 min", "170m", "HPCBURST_ALPHA_LEASE_MINUTES=106"},
+		{"the longest", "240", "04:00:00", "4 h 00 min", "304m", "HPCBURST_ALPHA_LEASE_MINUTES=240"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newAlphaWorld(t)

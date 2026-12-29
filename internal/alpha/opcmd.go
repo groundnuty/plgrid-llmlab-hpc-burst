@@ -61,7 +61,7 @@ const (
 // end --now keeps the deployment, unlike the rows that end by deleting it, so its drained Allocation, and the job, stay until that limit has passed
 // (retention's ReleaseWhenIdle, which the end time does not shorten), and can-submit is SAFE only once the job is gone.
 func SanoOperatorCommandsRow() Row {
-	return Row{Name: SanoOperatorCommandsName, Cluster: "sano", Partition: "gpu", GPUs: 1, Lease: MinLease(), Budget: 195 * time.Minute, MostJobs: 1,
+	return Row{Name: SanoOperatorCommandsName, Cluster: "sano", Partition: "gpu", GPUs: 1, Lease: MinLease(), Budget: 198 * time.Minute, MostJobs: 1,
 		PostsTo: "#834", Deployment: SanoNanbeigeDeployment, ProviderStaging: true, ReleaseWhenIdle: true}
 }
 

@@ -13,11 +13,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/rehearsal/stack"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 )
 
 // Each stack row's worst case, added up by hand from the review of PR 284 (B5), not by the code it checks: a no-overlap
 // row at a wait of 2 h is 120 for the predecessor to start, 106 for its lease, 120 for the successor to start (346, the
-// figure in the review), 60 and 5 for it to become ready, 1 for the guard's last looks and 5 to close, and before all of it
+// figure in the review), 60 and 5 for it to become ready, 1 for the guard's last looks and 8 to close (3 for the run's Allocations to
+// go before the stack stops, AllocationsGoneWait, then 5 for its stop and the cancel), and before all of it
 // 11 for the stack to start: 5 for hpcburst up, then 3 each for the controller and the Provider to be ready, and a minute for each of the
 // watch's catch-ups on its path: 2 on the handover and on no-overlap, 1 on a tunnel row (stack.CatchUpWorstCase). The tunnel rows'
 // first wait stops a minute before the first end, the lease less the 15-minute drain window.
@@ -32,50 +36,50 @@ func TestEachStackRowsWorstCaseIsItsWaitsAddedUp(t *testing.T) {
 		// pending and want are in minutes, and wantRest the waits past its bounds, which count 1.25 times (MinTimeout).
 		pending, want, wantDeadline, wantRest int
 	}{
-		{"handover, 30", rowOf("alpha-athena-handover"), 30, 11 + 30 + 91 + 5 + 15 + 5 + 1 + 2 + 5, 2*30 + 150, 11 + 5 + 5 + 1 + 2 + 5},
-		{"handover, 2 h", rowOf("alpha-athena-handover"), 120, 11 + 120 + 91 + 5 + 15 + 5 + 1 + 2 + 5, 2*120 + 150, 11 + 5 + 5 + 1 + 2 + 5},
-		{"no-overlap, 30", rowOf("alpha-helios-nooverlap"), 30, 11 + 30 + 106 + 30 + 60 + 5 + 1 + 2 + 5, 2*30 + 213, 11 + 60 + 5 + 1 + 2 + 5},
-		{"no-overlap, 2 h", rowOf("alpha-helios-nooverlap"), 120, 11 + 120 + 106 + 120 + 60 + 5 + 1 + 2 + 5, 2*120 + 213, 11 + 60 + 5 + 1 + 2 + 5},
-		{"the hour on Helios, 30", rowOf("tunnel-hour-helios"), 30, 11 + 30 + 122 + 15 + 5 + 1 + 5, 30 + 166, 11 + 5 + 1 + 5},
-		{"the hour on Athena, 2 h", rowOf("tunnel-hour-athena"), 120, 11 + 120 + 122 + 15 + 5 + 1 + 5, 120 + 166, 11 + 5 + 1 + 5},
-		{"the hour on Athena, its wait capped a minute before the first end", rowOf("tunnel-hour-athena"), 180, 11 + 121 + 122 + 15 + 5 + 1 + 5, 180 + 166, 11 + 5 + 1 + 5},
-		{"the hour at the longest lease", long, 120, 11 + 120 + 225 + 15 + 5 + 1 + 5, 120 + 269, 11 + 5 + 1 + 5},
+		{"handover, 30", rowOf("alpha-athena-handover"), 30, 11 + 30 + 91 + 5 + 15 + 5 + 1 + 2 + 3 + 5, 2*30 + 150, 11 + 5 + 5 + 1 + 2 + 3 + 5},
+		{"handover, 2 h", rowOf("alpha-athena-handover"), 120, 11 + 120 + 91 + 5 + 15 + 5 + 1 + 2 + 3 + 5, 2*120 + 150, 11 + 5 + 5 + 1 + 2 + 3 + 5},
+		{"no-overlap, 30", rowOf("alpha-helios-nooverlap"), 30, 11 + 30 + 106 + 30 + 60 + 5 + 1 + 2 + 3 + 5, 2*30 + 217, 11 + 60 + 5 + 1 + 2 + 3 + 5},
+		{"no-overlap, 2 h", rowOf("alpha-helios-nooverlap"), 120, 11 + 120 + 106 + 120 + 60 + 5 + 1 + 2 + 3 + 5, 2*120 + 217, 11 + 60 + 5 + 1 + 2 + 3 + 5},
+		{"the hour on Helios, 30", rowOf("tunnel-hour-helios"), 30, 11 + 30 + 122 + 15 + 5 + 1 + 3 + 5, 30 + 170, 11 + 5 + 1 + 3 + 5},
+		{"the hour on Athena, 2 h", rowOf("tunnel-hour-athena"), 120, 11 + 120 + 122 + 15 + 5 + 1 + 3 + 5, 120 + 170, 11 + 5 + 1 + 3 + 5},
+		{"the hour on Athena, its wait capped a minute before the first end", rowOf("tunnel-hour-athena"), 180, 11 + 121 + 122 + 15 + 5 + 1 + 3 + 5, 180 + 170, 11 + 5 + 1 + 3 + 5},
+		{"the hour at the longest lease", long, 120, 11 + 120 + 225 + 15 + 5 + 1 + 3 + 5, 120 + 273, 11 + 5 + 1 + 3 + 5},
 		// Row A on plgrid-now (issue #376): its start wait of 10 is its first clock whatever wait is asked, then its 48-minute
 		// lease less the 7-minute drain window, 3 for the events read last, the drain window and 5 for the job to end once the
-		// deployment goes, two catch-ups (the worker restart's and the deployment's end's) and 5 to close. There is no requeue
+		// deployment goes, two catch-ups (the worker restart's and the deployment's end's) and 3 + 5 to close. There is no requeue
 		// window (#503). Its run's deadline is its budget, 115, which holds the start wait.
-		{"row A on plgrid-now, 30", rowOf("alpha-athena-now-serve"), 30, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 5, 115, 11 + 3 + 5 + 2 + 5},
-		{"row A on plgrid-now, 2 h asked", rowOf("alpha-athena-now-serve"), 120, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 5, 115, 11 + 3 + 5 + 2 + 5},
+		{"row A on plgrid-now, 30", rowOf("alpha-athena-now-serve"), 30, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 3 + 5, 115, 11 + 3 + 5 + 2 + 3 + 5},
+		{"row A on plgrid-now, 2 h asked", rowOf("alpha-athena-now-serve"), 120, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 3 + 5, 115, 11 + 3 + 5 + 2 + 3 + 5},
 		// The router row on plgrid-now (issue #521) is row A's without the events read last: the start wait of 10, the 48-minute lease less
-		// the 7-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 5 to close. Its
+		// the 7-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 3 + 5 to close. Its
 		// run's deadline is its budget, 115.
-		{"the router row on plgrid-now, 30", rowOf("beta-athena-now-router"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 5, 115, 11 + 5 + 2 + 5},
-		{"the router row on plgrid-now, 2 h asked", rowOf("beta-athena-now-router"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 5, 115, 11 + 5 + 2 + 5},
+		{"the router row on plgrid-now, 30", rowOf("beta-athena-now-router"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 3 + 5, 115, 11 + 5 + 2 + 3 + 5},
+		{"the router row on plgrid-now, 2 h asked", rowOf("beta-athena-now-router"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 3 + 5, 115, 11 + 5 + 2 + 3 + 5},
 		// The keeper row on plgrid-now (issue #521) adds up as the router row does: its stream and the controller's restart are before the drain start.
-		{"the keeper row on plgrid-now, 30", rowOf("beta-athena-now-keeper"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 5, 115, 11 + 5 + 2 + 5},
+		{"the keeper row on plgrid-now, 30", rowOf("beta-athena-now-keeper"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 3 + 5, 115, 11 + 5 + 2 + 3 + 5},
 		// The bulk row on plgrid-now (issue #521) adds up as the router row does: both phases are before the drain start.
 		// The bulk row adds 5 for the staging of the shipped agent its test shim execs, before the deployment (StageAgentWait; issue #521, option (A)).
-		{"the bulk row on plgrid-now, 30", rowOf("beta-athena-now-bulk"), 30, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 5, 115, 11 + 5 + 5 + 2 + 5},
-		{"the bulk row on plgrid-now, 2 h asked", rowOf("beta-athena-now-bulk"), 120, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 5, 115, 11 + 5 + 5 + 2 + 5},
-		{"the keeper row on plgrid-now, 2 h asked", rowOf("beta-athena-now-keeper"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 5, 115, 11 + 5 + 2 + 5},
+		{"the bulk row on plgrid-now, 30", rowOf("beta-athena-now-bulk"), 30, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 3 + 5, 115, 11 + 5 + 5 + 2 + 3 + 5},
+		{"the bulk row on plgrid-now, 2 h asked", rowOf("beta-athena-now-bulk"), 120, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 3 + 5, 115, 11 + 5 + 5 + 2 + 3 + 5},
+		{"the keeper row on plgrid-now, 2 h asked", rowOf("beta-athena-now-keeper"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 3 + 5, 115, 11 + 5 + 2 + 3 + 5},
 		// The router row on Helios (issue #566) is the router row's on the Helios clock: its wait in the queue, the 106-minute lease less
-		// the 15-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 5 to close. Its
+		// the 15-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 3 + 5 to close. Its
 		// run's deadline is its wait and its budget, 213.
-		{"the router row on Helios, 30", rowOf("beta-helios-now-router"), 30, 11 + 30 + 91 + 15 + 5 + 2 + 5, 30 + 213, 11 + 5 + 2 + 5},
+		{"the router row on Helios, 30", rowOf("beta-helios-now-router"), 30, 11 + 30 + 91 + 15 + 5 + 2 + 3 + 5, 30 + 213, 11 + 5 + 2 + 3 + 5},
 		// Asked to wait 2 h, its wait is capped a minute before the deployment's first end: 106 - 15 - 1 = 90.
-		{"the router row on Helios, its wait capped a minute before the first end", rowOf("beta-helios-now-router"), 120, 11 + 90 + 91 + 15 + 5 + 2 + 5, 120 + 213, 11 + 5 + 2 + 5},
+		{"the router row on Helios, its wait capped a minute before the first end", rowOf("beta-helios-now-router"), 120, 11 + 90 + 91 + 15 + 5 + 2 + 3 + 5, 120 + 213, 11 + 5 + 2 + 3 + 5},
 		// A model row on Sano (issue #735; sanomodel.go): the wait in the queue, the 106-minute lease (every request, the KV reads and the stream are before
-		// the drain start, which it covers), the drain window and 5 for the job to end once the deployment goes, one catch-up and 5 to close. Its wait is
+		// the drain start, which it covers), the drain window and 5 for the job to end once the deployment goes, one catch-up and 3 + 5 to close. Its wait is
 		// capped a minute before the deployment's first end, 106 - 15 - 1 = 90, when 2 h is asked. Its run's deadline is its wait and its budget, 150.
-		{"a model row on Sano, 30", rowOf(SanoModelNanbeigeName), 30, 11 + 30 + 106 + 5 + 1 + 5, 30 + 150, 11 + 5 + 1 + 5},
-		{"a model row on Sano, its wait capped a minute before the first end", rowOf(SanoModelInklingName), 120, 11 + 90 + 106 + 5 + 1 + 5, 120 + 150, 11 + 5 + 1 + 5},
+		{"a model row on Sano, 30", rowOf(SanoModelNanbeigeName), 30, 11 + 30 + 106 + 5 + 1 + 3 + 5, 30 + 150, 11 + 5 + 1 + 3 + 5},
+		{"a model row on Sano, its wait capped a minute before the first end", rowOf(SanoModelInklingName), 120, 11 + 90 + 106 + 5 + 1 + 3 + 5, 120 + 150, 11 + 5 + 1 + 3 + 5},
 		// Row B on plgrid-now (issue #376): its start wait of 10, the predecessor's 21-minute lease and 5 for its job to be seen
 		// gone from the slot, 3 for the successor's Allocation and the successor's own start wait of 10, then 12 and 5 for it to
 		// be ready, 1 for the guard's last looks, the 7-minute drain window and 5 for the jobs to end once the deployment goes,
-		// two catch-ups and 5 to close. Its bounds are its two start waits and the lease, 41; its run's deadline is its
-		// budget, 115.
-		{"row B on plgrid-now, 30", rowOf("alpha-athena-now-nooverlap"), 30, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 5, 115, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 5},
-		{"row B on plgrid-now, 2 h asked", rowOf("alpha-athena-now-nooverlap"), 120, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 5, 115, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 5},
+		// two catch-ups and 3 + 5 to close. Its bounds are its two start waits and the lease, 41; its run's deadline is its
+		// budget, 117.
+		{"row B on plgrid-now, 30", rowOf("alpha-athena-now-nooverlap"), 30, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 3 + 5, 117, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 3 + 5},
+		{"row B on plgrid-now, 2 h asked", rowOf("alpha-athena-now-nooverlap"), 120, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 3 + 5, 117, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 3 + 5},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := time.Duration(c.pending) * time.Minute
@@ -105,6 +109,41 @@ func TestTheStartupInTheWorstCaseIsTheStacksOwn(t *testing.T) {
 	}
 }
 
+// Close's own time holds its wait for the run's Allocations to go (AllocationsGoneWait) and, after it, what it had before that wait was
+// added: 5 minutes for hpcburst down (stack.DownTimeout) and the cancel of the run's jobs (EndJobs, a look every 5 s).
+func TestCloseTimeoutHoldsTheAllocationsWaitAndTheStop(t *testing.T) {
+	if got := CloseTimeout - AllocationsGoneWait; got < 5*time.Minute {
+		t.Errorf("CloseTimeout %s leaves %s after the Allocations' wait of %s, under the 5 minutes of the stop and the cancel", CloseTimeout, got, AllocationsGoneWait)
+	}
+	if stack.DownTimeout+time.Minute > 5*time.Minute {
+		t.Errorf("hpcburst down's bound %s and a minute for the cancel are over the 5 minutes Close keeps for them", stack.DownTimeout)
+	}
+}
+
+// Close's wait for the run's Allocations holds what is left of their delete path once the run's jobs have ended (AllocationsGoneWait): the
+// accounting record's wait for a job's final read, at most the profile's lostGrace, and a minute for the controller's passes and the removal
+// of the files. Every stack row's profile is read as shipped: a lostGrace above the default, or a profile that sets none, which is the
+// default (slurm.DefaultLostGrace), is checked against it.
+func TestTheAllocationsWaitHoldsTheProfilesLostGrace(t *testing.T) {
+	if AllocationsGoneWait != 3*time.Minute {
+		t.Errorf("AllocationsGoneWait = %s; the figures of TestEachStackRowsWorstCaseIsItsWaitsAddedUp were worked out with 3 minutes", AllocationsGoneWait)
+	}
+	for _, r := range Rows() {
+		pp := shippedProfile(t, r.ProfileName())
+		grace := slurm.DefaultLostGrace
+		if pp.LostGrace != nil {
+			d, err := pp.LostGrace.AsDuration()
+			if err != nil {
+				t.Fatalf("%s: the profile %s's lostGrace: %v", r.Name, r.ProfileName(), err)
+			}
+			grace = d
+		}
+		if grace+time.Minute > AllocationsGoneWait {
+			t.Errorf("%s: the profile %s's lostGrace %s and a minute are over the close's wait for the Allocations, %s", r.Name, r.ProfileName(), grace, AllocationsGoneWait)
+		}
+	}
+}
+
 // liveWaits are every bounded wait in the live steps, which no dry run reaches, in full, each with what covers it in Row.WorstCase: the
 // delta review of PR 284, T1. A wait added, or one whose length changes, fails here even with all the others in place, so that it
 // is added to the sum or said to be covered. Covered by, in turn: "startup"; a "term" of the sum by name; "the lease" (a step before the
@@ -112,7 +151,11 @@ func TestTheStartupInTheWorstCaseIsTheStacksOwn(t *testing.T) {
 // sleep, under a deadline listed here); "a call" (one read's own bound, inside the wait that makes it); "a goroutine" (the guard's, the
 // sampler's and the prober's own, which no step waits on past what is listed).
 var liveWaits = map[string]string{
-	"Close: context.WithTimeout(CloseTimeout)":                                                    "term: CloseTimeout",
+	"Close: context.WithTimeout(CloseTimeout)": "term: CloseTimeout",
+	// Close's wait, before hpcburst down, for the run's leaving Allocations to be gone (allocationsGone): CloseTimeout holds it.
+	"allocationsGone: stack.BoundedDeadline(r.goneBound())":                                       "term: CloseTimeout, which holds AllocationsGoneWait",
+	"allocationsGone: time.After(every)":                                                          "pacing",
+	"leavingAllocations: context.WithTimeout(stack.APICallTimeout)":                               "a call",
 	"OperatorCommands: r.waitFor(stack.WaitDeadline)":                                             "the lease (the end recorded by the pass after end --now, while the job drains within it)",
 	"OperatorCommands: r.waitState(r.dw + r.tm.IdleLimit + EndMargin)":                            "term: the drain window, the idle limit and EndMargin",
 	"opRun: stack.BoundedDeadline(OperatorCommandTimeout)":                                        "the lease (check, the first can-submit and end --now come before the drain start), and term: 2*OperatorCommandTimeout (the two can-submits past the job)",
@@ -261,7 +304,7 @@ func TestTheLiveStepsWaitOnWhatTheSumsCount(t *testing.T) {
 	}
 	for file, calls := range map[string][]string{
 		"alpha_live_test.go": {"context.WithTimeout(context.Background(), cfg.Row.RunDeadline(cfg.PendingMax))"},
-		"steps_live_test.go": {"return r.tm.StartTimeout + ReadyMargin", "r.watch.ResetsDecideNothing()"},
+		"steps_live_test.go": {"return r.tm.StartTimeout + ReadyMargin", "r.watch.ResetsDecideNothing()", "return AllocationsGoneWait"},
 		"guard_live_test.go": {"wait = GuardResultLooks * r.every()", "return GuardEvery"},
 		// A catch-up that cannot tell ends a run that judges what it read, whichever job started.
 		"live_flows_test.go": {
