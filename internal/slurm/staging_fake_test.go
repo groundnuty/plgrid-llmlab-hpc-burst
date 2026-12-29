@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
 
@@ -343,5 +344,33 @@ func TestRemoveStagedComparesTheSizeUnderTheLock(t *testing.T) {
 	}
 	if _, ok := r.plat.Files()[stRoot+"/"+rel+"/model.safetensors"]; !ok {
 		t.Error("the copy of another size lost its file")
+	}
+}
+
+// A file in a checkpoint's subdirectory staged again with the same size, as the agent stages it (a temporary name in
+// that directory, renamed into place, under the checkpoint's lock), moves only that subdirectory's time: the stamp
+// covers every directory in the checkpoint, so the copy is kept. It fails a stamp of the revision directory alone.
+func TestRemoveStagedSeesASameSizeRestageInASubdirectory(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	it := listed(t, r, rel)
+	gate := r.plat.Gate("flock")
+	done := make(chan error, 1)
+	go func() { done <- r.batch.RemoveStaged(context.Background(), it) }()
+	gate.Wait()
+	r.clock.Advance(time.Second)
+	sub := stRoot + "/" + rel + "/original"
+	if err := r.plat.WriteFile(sub+"/.consolidated.pth.part-1", make([]byte, 9000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.runner.Run(context.Background(), slurm.Command{Line: "mv -f " + sub + "/.consolidated.pth.part-1 " + sub + "/consolidated.pth"}); err != nil || res.ExitCode != 0 {
+		t.Fatalf("the agent's rename: %v, exit %d", err, res.ExitCode)
+	}
+	gate.Release()
+	if err := <-done; !errors.Is(err, provider.ErrStagedChanged) {
+		t.Fatalf("a same-size re-stage in a subdirectory: %v, want ErrStagedChanged", err)
+	}
+	if _, ok := r.plat.Files()[sub+"/consolidated.pth"]; !ok {
+		t.Error("the re-staged file was removed")
 	}
 }

@@ -101,6 +101,46 @@ func parseEpoch(s string) (time.Time, error) {
 	return time.Unix(n, ns).UTC(), nil
 }
 
+// dirStampsLine prints the time of every directory below checkpoints/ from the revision's depth, in find's order.
+func dirStampsLine(dir string) string {
+	return fmt.Sprintf("find %s -mindepth 3 -type d -printf '%%T@ %%P\\n'", dir)
+}
+
+// treeStampLine prints the time of every directory in one checkpoint, in find's order, each followed by a comma:
+// the form a checkpoint's stamp takes (dirStamps).
+func treeStampLine(abs string) string { return "find " + abs + " -type d -printf %T@," }
+
+// dirStamps is each revision directory's stamp (treeStampLine's output) from one listing of checkpoints/. A missing
+// checkpoints/ is no stamps.
+func (b *Batch) dirStamps(ctx context.Context, dir string) (map[string]string, error) {
+	res, err := b.runStaging(ctx, dirStampsLine(dir))
+	if err != nil {
+		return nil, fmt.Errorf("list the checkpoints' directories: %w", err)
+	}
+	if res.ExitCode != 0 {
+		if t, err := b.runStaging(ctx, "test -d "+dir); err == nil && t.ExitCode == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("list the checkpoints' directories: exit %d", res.ExitCode)
+	}
+	out := map[string]string{}
+	sc := bufio.NewScanner(bytes.NewReader(res.Stdout))
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		stamp, rel, ok := strings.Cut(sc.Text(), " ")
+		if !ok || !stampForm.MatchString(stamp) {
+			continue
+		}
+		parts := strings.SplitN(rel, "/", 4)
+		if len(parts) < 3 {
+			continue
+		}
+		r := strings.Join(parts[:3], "/")
+		out[r] += stamp + ","
+	}
+	return out, sc.Err()
+}
+
 // runStaging runs one command of the inventory under its own timeout.
 func (b *Batch) runStaging(ctx context.Context, line string) (Result, error) {
 	return b.runner.Run(ctx, Command{Line: line, Timeout: provider.StagingCommandTimeout})
@@ -202,6 +242,13 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 			}
 		}
 	}
+	// A checkpoint's stamp is the time of every directory in it, in find's own order, each followed by a comma: an
+	// agent stages a file under the checkpoint's lock by a temporary name renamed into place in the file's own
+	// directory, so a re-stage anywhere in it moves one of them.
+	treeStamps, err := b.dirStamps(ctx, s+"/"+agentapi.CheckpointsDir)
+	if err != nil {
+		return nil, err
+	}
 	revNames := make([]string, 0, len(revs))
 	for r := range revs {
 		revNames = append(revNames, r)
@@ -219,7 +266,7 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 			// Only its lock: a pruned checkpoint whose directory the agent's lock keeps. No item.
 		default:
 			add(provider.StagedItem{Kind: provider.StagedCheckpoint, Path: rel, Key: repo + "@" + rev, Repository: repo, Revision: rev,
-				StagedAt: e.mtime, Stamp: e.stamp, StampPath: rel})
+				StagedAt: e.mtime, Stamp: treeStamps[r], StampPath: rel})
 		}
 	}
 
@@ -457,8 +504,8 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 	}
 	abs := staging + "/" + it.Path
 	// Its time as listed, and its disk use as listed (du's own line: the KiB, a tab, the path as named).
-	check := fmt.Sprintf(`test "$(find %s -maxdepth 0 -printf %%T@)" = %s && test "$(du -sk %s)" = "%d`+"\t"+`%s"`,
-		stampAbs, it.Stamp, abs, it.SizeKiB, abs)
+	check := fmt.Sprintf(`test "$(%s)" = %s && test "$(du -sk %s)" = "%d`+"\t"+`%s"`,
+		stampLine(it, stampAbs), it.Stamp, abs, it.SizeKiB, abs)
 	cmd := fmt.Sprintf("flock -E %d -w %d %s sh -c '%s && %s'", stagedLockBusy, stagedLockWait, lock, check, line)
 	res, err := b.runStaging(ctx, cmd)
 	if err != nil {
@@ -472,7 +519,7 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 	case bytes.Contains(res.Stderr, []byte("Function not implemented")), bytes.Contains(res.Stderr, []byte("Operation not supported")):
 		return provider.ErrStagedNoLock
 	}
-	if t, found, err := b.stagedStamp(ctx, stampAbs); err == nil && (!found || t != it.Stamp) {
+	if t, found, err := b.stagedStamp(ctx, it, stampAbs); err == nil && (!found || t != it.Stamp) {
 		return fmt.Errorf("%w: its time under the lock is not the one listed", provider.ErrStagedChanged)
 	}
 	if res, err := b.runStaging(ctx, "du -sk "+abs); err == nil && (res.ExitCode != 0 || !strings.HasPrefix(string(res.Stdout), strconv.FormatInt(it.SizeKiB, 10)+"\t")) {
@@ -481,12 +528,28 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 	return &stagedExit{code: res.ExitCode}
 }
 
-// stampForm is find's %T@: seconds since the epoch, with a fraction.
-var stampForm = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+// stampForm is find's %T@: seconds since the epoch, with a fraction; treeStampForm a checkpoint's list of them.
+var (
+	stampForm     = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+	treeStampForm = regexp.MustCompile(`^([0-9]+(\.[0-9]+)?,)+$`)
+)
+
+// stampLine prints an item's stamp: a checkpoint's every directory's time (treeStampLine), else the time of its
+// stamp's entry.
+func stampLine(it provider.StagedItem, abs string) string {
+	if it.Kind == provider.StagedCheckpoint {
+		return treeStampLine(abs)
+	}
+	return "find " + abs + " -maxdepth 0 -printf %T@"
+}
 
 // stampPath is the absolute path of the entry an item's stamp is the time of: the item itself, or an image's record.
 func stampPath(staging string, it provider.StagedItem) (string, error) {
-	if !stampForm.MatchString(it.Stamp) {
+	form := stampForm
+	if it.Kind == provider.StagedCheckpoint {
+		form = treeStampForm
+	}
+	if !form.MatchString(it.Stamp) {
 		return "", fmt.Errorf("%w: the item's stamp", provider.ErrInvalidRequest)
 	}
 	ok := it.StampPath == it.Path
@@ -499,20 +562,16 @@ func stampPath(staging string, it provider.StagedItem) (string, error) {
 	return staging + "/" + it.StampPath, nil
 }
 
-// stagedStamp is one entry's modification time as find prints it; found is false when it isn't there.
-func (b *Batch) stagedStamp(ctx context.Context, abs string) (string, bool, error) {
-	res, err := b.runStaging(ctx, findLine(abs, 0, 0))
+// stagedStamp is an item's stamp as stampLine prints it now; found is false when its entry isn't there.
+func (b *Batch) stagedStamp(ctx context.Context, it provider.StagedItem, abs string) (string, bool, error) {
+	res, err := b.runStaging(ctx, stampLine(it, abs))
 	if err != nil {
 		return "", false, err
 	}
 	if res.ExitCode != 0 {
 		return "", false, nil
 	}
-	es, err := parseFound(res.Stdout)
-	if err != nil || len(es) != 1 {
-		return "", false, fmt.Errorf("read the item again: %d entries", len(es))
-	}
-	return es[0].stamp, true, nil
+	return strings.TrimRight(string(res.Stdout), "\n"), true, nil
 }
 
 // removeAside makes an aside copy writable and removes it.
