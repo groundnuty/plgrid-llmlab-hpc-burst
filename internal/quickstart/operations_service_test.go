@@ -61,13 +61,13 @@ func TestTheServiceStackTearsDownInOrder(t *testing.T) {
 		"`hpcburst staging prune`",
 		"`--confirm`",
 		"`hpcburst down`",
-		"`hpcburst up --resume`",
+		"`hpcburst up --resume --state-dir", // the unit is disabled: the host starts, and stops, by hand
 	}); !ok {
 		t.Errorf("the teardown is out of the ruled order, or lacks a step: %q", at)
 	}
 	for _, must := range []string{
 		"giving `--state-dir` once for every stack on that login", // an item another stack uses is in use only if that stack is named
-		"with your human's go", // --confirm deletes files on shared storage
+		"with the same `--state-dir` flags and your human's go", // --confirm deletes files on shared storage
 		"UNKNOWN, exit 3, is never SAFE",
 		"leaves their files at the cluster",
 		"a unit left enabled starts the host again at the next boot", // disable alone does not stop it; down alone leaves it enabled
