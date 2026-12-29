@@ -78,6 +78,38 @@ func TestTheServiceStackTearsDownInOrder(t *testing.T) {
 	}
 }
 
+// llms-operator's gaps in the runbook, ruled on #834: a stack started before last-up.json was kept records one by a
+// hand start with every option before its unit takes it over (the unit's up --resume needs it); the fair-share cap
+// is said to be beta and rig-tested only; and a deployment whose recorded end passed is served again by deleting it
+// and applying the same YAML, before the host is taken down.
+func TestTheServiceStackCoversTheOperatorsGaps(t *testing.T) {
+	sec := serviceSection(t)
+	for _, must := range []string{
+		"A stack started before `last-up.json` was kept has no record for the unit to resume",
+		"start it once by hand with `hpcburst up` and every option, on the current build",
+		"beta and rig-tested only",
+		"delete the ModelDeployment and apply the same YAML",
+		"the same spec gives the same deployment ID",
+	} {
+		if !strings.Contains(sec, must) {
+			t.Errorf("the service stack's path does not say %q", must)
+		}
+	}
+	if ok, at := inOrder(sec, []string{
+		"**Hand it to its unit.**",
+		"A stack started before `last-up.json` was kept", // in the unit's step, before such a stack is handed over
+		"**Serve its first model.**",
+		"**Turn fairness on.**",
+		"beta and rig-tested only",
+		"**Roll it back, if an upgrade goes wrong.**",
+	}); !ok {
+		t.Errorf("the gaps are not in their steps: %q", at)
+	}
+	if ok, at := inOrder(sec, []string{"**Roll it back, if an upgrade goes wrong.**", "**Serve a model again between runs.**", "**Take it down, in this order:**"}); !ok {
+		t.Errorf("the between-runs step is not between the rollback and the teardown: %q", at)
+	}
+}
+
 // The host gets its first client key, then starts by hand once, with every option, before its unit takes it
 // over: the unit only resumes (hpcburst up --resume reads the options the first up kept), and refuses while
 // the hand-started host runs, so that host stops first. The dial-home route is tested with the first
@@ -109,8 +141,8 @@ func TestTheServiceStackStartsByHandBeforeItsUnit(t *testing.T) {
 			steps[len(steps)-1] += "\n" + line
 		}
 	}
-	if len(steps) != 10 {
-		t.Errorf("the service stack's path has %d steps, want 10", len(steps))
+	if len(steps) != 11 {
+		t.Errorf("the service stack's path has %d steps, want 11", len(steps))
 	}
 	for _, st := range steps {
 		if !strings.Contains(st, "](") {
