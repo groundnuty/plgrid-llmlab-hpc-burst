@@ -154,7 +154,7 @@ With several entries for one target the latest read wins. The entries are the Op
 
 ## The inventory
 
-`hpcburst inventory [-n NS | -A] [--owner USER] [--json]` is one query that reads the API and stores nothing. It lists what the caller can read, in four lists and a view of the Providers (HBEP-10, Inventory): every ModelDeployment, Allocation and Instance with its owner and purpose, the Allocations with their phase, Provider, hard end, retention and idle anchor, each Provider's last successful read with its age, and the Operations in `AwaitingApproval`. The package is `internal/inventory`: a lister that reads through the caller's client and returns rows, and a printer that turns rows into text or JSON. It takes the credential of every command above (`--kubeconfig`, else `$KUBECONFIG`, a controller's credential refused) and sends only reads: `list` calls, and the one SelfSubjectReview that says who the caller is.
+`hpcburst inventory [-n NS | -A] [--owner USER] [--json]` is one query that reads the API and stores nothing. It lists what the caller can read, in four lists and a view of the Providers (HBEP-10, Inventory): every ModelDeployment, Allocation and Instance with its owner and purpose, the Allocations with their phase, Provider, hard end, retention and idle anchor, each Provider's last successful read with its age, the Operations in `AwaitingApproval`, and, from the front's routing record, whether the front routes to each Instance and how many of each deployment's Instances are eligible (beta; [below](#the-fronts-routing)). The package is `internal/inventory`: a lister that reads through the caller's client and returns rows, and a printer that turns rows into text or JSON. It takes the credential of every command above (`--kubeconfig`, else `$KUBECONFIG`, a controller's credential refused) and sends only reads: `list` calls, one `get` by name of the routing record and one of the front's heartbeat `Lease`, and the one SelfSubjectReview that says who the caller is.
 
 - **Scope.** `-n` names the namespace, else the kubeconfig's current context namespace, else `default`. `-A` lists every namespace, with one cluster-wide list per kind; the API server answers it only for a caller allowed to list that kind cluster-wide, and refuses it otherwise (exit 1, naming the kind). `-n` and `-A` together exit 2. Providers and PlatformProfiles have no namespace and are always read whole.
 - **`--owner USER`.** It selects by owner and leaves the rest of the query as it is. ModelDeployments are those whose owner annotation equals `USER`. Allocations and Instances are those with the label `hpcburst.groundnuty.github.io/owner-hash` equal to `u-` and the first 12 hex characters of the SHA-256 of `USER`, sent to the API server as a label selector. The marker below needs every Instance in scope, so with `--owner` the command also reads the Instances without the selector, and shows only the selected ones. Operations are those whose `spec.owner` is `USER`. Providers are not owned and are all listed. An empty `USER` exits 2. A ModelDeployment with no owner annotation is listed in the full view with its owner `unknown`, and only `--owner` leaves it out (`@hpc-burst-science-agent`, 17 Nov 2026, #662, S5). Allocations and Instances that the lifecycle controller created before it began to copy the owner carry no label and no annotation, so they read `unknown` and `--owner` leaves them out: nothing is backfilled, and each is replaced in time.
@@ -162,7 +162,7 @@ With several entries for one target the latest read wins. The entries are the Op
 - **The clock** is read once per command. Every age is that time minus a recorded time.
 - **Order.** Each list is sorted by namespace, then name; Providers by name.
 
-Exit codes are the commands' above: `0`, `1` for a failure to read (the message names the kind and the API server's answer), `2` for a usage error.
+Exit codes are the commands' above: `0`, `1` for a failure to read (the message names the kind and the API server's answer), `2` for a usage error. A routing record or `Lease` that cannot be read is no failure: the routing is then "not known" with the reason, and the command exits `0`.
 
 ### What each row shows
 
@@ -170,9 +170,9 @@ An `unknown` is a fact the framework should hold and the API does not show yet. 
 
 | Row | Shows |
 |---|---|
-| ModelDeployment | namespace and name; owner and purpose, from its annotations; `spec.instances`; the number of ready Instances, the controller's own count in `status.readyInstances`; `spec.endTime`, or, when the end is recorded, `ended at T (reopen with …)` or for a window `window ended at T (final)` (HBEP-7, The recorded end); the Providers it uses |
+| ModelDeployment | namespace and name; owner and purpose, from its annotations; `spec.instances`; the number of ready Instances, the controller's own count in `status.readyInstances`; the number of its Instances the front holds eligible, from the routing record (beta); `spec.endTime`, or, when the end is recorded, `ended at T (reopen with …)` or for a window `window ended at T (final)` (HBEP-7, The recorded end); the Providers it uses |
 | Allocation | namespace and name; its ModelDeployment, by `spec.modelDeploymentRef`; owner and purpose from its OWN annotations; the phase; the Provider, by `spec.providerConfigRef`; the hard end, `status.atProvider.hardEnd`; the retention; the idle anchor; the marker `kept, no Instance` |
-| Instance | namespace and name; owner and purpose from its own annotations; the phase; its Allocation, by `spec.allocationRef` |
+| Instance | namespace and name; owner and purpose from its own annotations; the phase; its Allocation, by `spec.allocationRef`; whether the front routes to it, from the routing record (beta) |
 | Provider | name; `status.lastSuccessfulStatusRead` and its age |
 | Operation | namespace and name; its ModelDeployment; the action; the plan ID; the owner (`spec.owner`) |
 
@@ -182,16 +182,28 @@ An `unknown` is a fact the framework should hold and the API does not show yet. 
 - **The marker** `keptNoInstance` is `true` for capacity that is held with nothing serving, whatever keeps it: an Allocation whose job runs (phase `Running`), that carries the idle anchor, and that no live Instance (one that is not Ended) is on. It holds for every retention mode: `Keep`, a keep date, and `ReleaseWhenIdle` still inside its limit; the `retention` column says which. It is how a kept Allocation with no Instance stands out. Whether an Instance is on the Allocation is read from every Instance in scope, never from the `--owner` selection alone: an Instance that predates the owner label is not in that selection, so an Allocation of the owner's that hosts it must not look empty.
 - **The age** of a Provider's read is the command's clock minus `lastSuccessfulStatusRead`, whole seconds, as a Go duration (`1m30s`). A Provider that was never read shows both as `unknown`, and a read time after the command's clock shows the age as `unknown`.
 
+### The front's routing
+
+(beta, proposed; #834; HBEP-10, Inventory; HBEP-5, Request path, The routing record.) The front publishes its routing view in the ConfigMap `hpcburst-front-routing` in `hpcburst-system`, which `hpcburst up` and `hpcburst upgrade` create empty when it is absent: for each Instance it watches, its namespace, UID, name and ModelDeployment, whether it is a routable member of its deployment's group, whether it is eligible now, whether the front pauses it, and, when it is not an eligible member, the first reason of HBEP-5's fixed list that holds, with the front's run ID and the time the front wrote it. The front writes it only while it holds its heartbeat `Lease` `front`: at once when it takes it, then about 2 s after its view changes, and at least every 5 minutes. The inventory gets the record and the `Lease` by name, as an agent may through the Role `hpcburst-front-routing-read`, which every agent identity holds, one made before the Role included ([operations](operations.md#giving-an-agent-its-own-identity)).
+
+- **The reasons**, in their order, the first that holds being the one given: `deleting`, `ended`, `draining`, `no_served_deployment` (no served ModelDeployment of ours controls it: it was deleted, or switched to managed), `no_lease_end`, `provider_unknown_or_managed`, `profile_missing`, `provider_not_selected`, `drain_start_not_computable`, `past_drain_start`, `invalid_load_bound`, `not_ready`, `not_registered` (no transport registered), `agent_unreachable`, `no_healthy_worker`, `paused`. The text words them as HBEP-5 does ("past its drain start"). A paused Instance with an earlier reason shows that reason and `paused` beside it.
+- **Not known.** The routing is `unknown`, never a guess, with the reason, for the record, each deployment's count and each Instance, when: the caller may not read the record (`the caller may not read the front's routing record`) or the read fails (`the front's routing record could not be read (<error>)`); the record is absent (`the front's routing record is absent`); the caller may not read the `Lease`, its read fails, or it is absent (`the caller may not read the front's heartbeat Lease`, `the front's heartbeat Lease could not be read (<error>)`, `the front's heartbeat Lease is absent`); the record is the launcher's empty one (`the front's routing record is empty: no front has written it since the launcher made it`) or is not a record (`the front's routing record cannot be read (<why>)`); the `Lease` is stale, its `renewTime` older than its `leaseDurationSeconds` (30 s), or absent (`the front's heartbeat Lease is stale: …`); the record's run ID is not the one on the `Lease`'s annotation `hpcburst.groundnuty.github.io/front-run`, as after the front restarted and before its first write, or with another front (`the front's routing record is of another run than the front that holds the heartbeat Lease`); or the record is older than 10 minutes, twice the front's refresh (`the front's routing record is older than 10m0s: written at <time>`). When several hold, the first of that order is given. A record exactly 10 minutes old, and a `Lease` renewed exactly 30 s ago, are current.
+- **Not in the front's record.** An Instance the API lists and a current record does not hold is `unknown (not in the front's record)`: it is outside the namespaces the front watches, or newer than the front's last write. An Instance is matched by its namespace and UID, never by name, so one made again under the same name is not in the record until the next write.
+- **The eligible count** of a deployment is how many of the record's Instances of that deployment are eligible, read from the record alone.
+- **The record's age** is the command's clock minus the record's write time, which is the front's clock; a write time after the command's clock (another host's clock ahead) shows the age as `unknown`, and the record is still current.
+- **In the text,** a header line `front routing record: written at <time>, age <age>`, or `front routing record: unknown (<reason>)`; `eligible <n>` beside a deployment's ready count; and under each Instance `routing: eligible member`, `routing: member, not eligible (<reason>)`, `routing: not a member (<reason>)`, or `routing: unknown (<reason>)`.
+
 ### Inventory (JSON)
 
 Times are RFC 3339 in UTC and durations are Go duration strings, as above. A value that may be unknown is its value, or `{"unknown": "<reason>"}`; it is never empty or zero. A field that does not apply is left out, and the lists are always arrays, `[]` when empty.
 
 ```json
 {"schemaVersion": 1, "observedAt": "...", "scope": {"namespace": "..."} | {"allNamespaces": true}, "selectedOwner": "...",
- "modelDeployments": [...], "allocations": [...], "instances": [...], "providers": [...], "operationsAwaitingApproval": [...]}
+ "modelDeployments": [...], "allocations": [...], "instances": [...], "providers": [...], "operationsAwaitingApproval": [...],
+ "routingRecord": {"writtenAt": "...", "age": "..."} | {"unknown": "<reason>"}}
 ```
 
-`observedAt` is the clock the command read once. `selectedOwner` is the `--owner` value, and is left out without it.
+`observedAt` is the clock the command read once. `selectedOwner` is the `--owner` value, and is left out without it. `routingRecord` (beta; [The front's routing](#the-fronts-routing)) is the record's write time and its age (itself `{"unknown": "the record's write time is after the command's clock"}` when the write time is after the command's clock), or why the record is not known. The routing fields are additions to schema 1.
 
 **modelDeployments**
 
@@ -204,6 +216,7 @@ Times are RFC 3339 in UTC and durations are Go duration strings, as above. A val
 | `endTime` | `spec.endTime`, left out when the deployment has none |
 | `ended` | the recorded end, `{"time", "reason"}` from `status.ended` (`reason` `EndTime` or `ServingWindow`), left out when none is recorded |
 | `providers` | the names of the Providers it uses, sorted, each once |
+| `eligibleInstances` | how many of its Instances the front's current routing record holds eligible, or `{"unknown": "<reason>"}` with the record's reason (beta) |
 
 **allocations**
 
@@ -219,7 +232,7 @@ Times are RFC 3339 in UTC and durations are Go duration strings, as above. A val
 | `idleSince` | the idle anchor (above) |
 | `keptNoInstance` | `true` for the marker (above), otherwise left out |
 
-**instances**: `{"namespace", "name", "owner", "purpose", "phase", "allocation"}`, with `phase` unknown as an Allocation's is and `allocation` the name in `spec.allocationRef`.
+**instances**: `{"namespace", "name", "owner", "purpose", "phase", "allocation", "routing"}`, with `phase` unknown as an Allocation's is and `allocation` the name in `spec.allocationRef`. `routing` (beta) is `{"member", "eligible", "paused", "reason"}` from the front's current routing record, `reason` one of the reasons above and left out for an eligible member; or `{"unknown": "<reason>"}`, the record's reason, or `"not in the front's record"`.
 
 **providers**: `{"name", "lastSuccessfulStatusRead", "age"}`. Each of the last two is a time or a duration, or `{"unknown": "never read"}`.
 
