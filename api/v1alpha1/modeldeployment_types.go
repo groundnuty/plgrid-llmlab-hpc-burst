@@ -731,6 +731,55 @@ type ClassStartToReady struct {
 	MeasuredTime metav1.Time `json:"measuredTime"`
 }
 
+// ProvenID is a deployment ID of an accelerator class that an Instance of this ModelDeployment has proven by being ready,
+// with at most one retry mark (beta; HBEP-7, Health and restarts, The crash-loop hold, Triggers).
+type ProvenID struct {
+	// AcceleratorClass is the class of the ID.
+	AcceleratorClass `json:",inline"`
+
+	// ID is the full deployment ID.
+	ID FullDeploymentID `json:"id"`
+
+	// Instance is the ready Instance of the ID that proved it.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Instance string `json:"instance"`
+
+	// ReadyTime is that Instance's status.readyTime. The proof of an entry that exists is never rewritten.
+	ReadyTime metav1.Time `json:"readyTime"`
+
+	// LastCurrentTime is when the ID last became the class's current ID: of a class's entries, the one with the later
+	// time is kept when a third would be written (The bound).
+	LastCurrentTime metav1.Time `json:"lastCurrentTime"`
+
+	// Retry is the mark of the ID's one retry: a failed first start of it while no Instance of it was ready.
+	//
+	// +optional
+	Retry *ProvenRetry `json:"retry,omitempty"`
+}
+
+// ProvenRetry is a proven ID's retry mark (beta; HBEP-7, Health and restarts, The crash-loop hold, Triggers). It is
+// unspent while its Instance exists and has not ended, and spent once that Instance has ended.
+type ProvenRetry struct {
+	// Instance is the failed Instance.
+	//
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Instance string `json:"instance"`
+
+	// InstanceUID is its UID.
+	InstanceUID types.UID `json:"instanceUID"`
+
+	// Reason is its trigger.
+	//
+	// +kubebuilder:validation:Enum=QualificationFailed;StartTimeout
+	Reason string `json:"reason"`
+
+	// RecordedTime is when the mark was written.
+	RecordedTime metav1.Time `json:"recordedTime"`
+}
+
 // ModelDeploymentStatus is the observed state of a ModelDeployment.
 type ModelDeploymentStatus struct {
 	ReconcileStatus `json:",inline"`
@@ -760,6 +809,20 @@ type ModelDeploymentStatus struct {
 	// +listMapKey=cpuArch
 	// +kubebuilder:validation:MaxItems=64
 	StartToReady []ClassStartToReady `json:"startToReady,omitempty"`
+
+	// ProvenIDs lists, per accelerator class, the deployment IDs that an Instance of this ModelDeployment has proven by
+	// being ready, at most two per class (its current ID's and the previous one's), each with at most one retry mark.
+	// A failed first start of a proven ID while no Instance of it is ready holds nothing once; the second consecutive
+	// one holds. The deployment's own reconcile pass is its only writer (beta; HBEP-7, Health and restarts, The
+	// crash-loop hold, Triggers).
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=gpuModel
+	// +listMapKey=cpuArch
+	// +listMapKey=id
+	// +kubebuilder:validation:MaxItems=128
+	ProvenIDs []ProvenID `json:"provenIDs,omitempty"`
 
 	// StartOutcomes keeps each accelerator class's last start-up outcomes
 	// (beta; HBEP-7, Hedging (beta), The start-up failure rate): one per

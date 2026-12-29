@@ -65,6 +65,7 @@ var guideNames = map[string]string{
 	"WindowStarted":         v1alpha1.EventReasonWindowStarted, // the one-off serving window (HBEP-7)
 	"WindowEnding":          v1alpha1.ReasonWindowEnding,
 	"WindowEnded":           v1alpha1.ReasonWindowEnded,
+	"RetryPending":          v1alpha1.ReasonRetryPending,
 	"ServingWindow":         v1alpha1.EndRecordServingWindow,       // status.ended's reason for a window's end
 	"OwnFirst":              string(v1alpha1.RouteOwnFirst),        // a Workload's route orders, which the guide names
 	"ManagedFirst":          string(v1alpha1.RouteManagedFirst),    // (HBEP-5, Workloads, Route order)
