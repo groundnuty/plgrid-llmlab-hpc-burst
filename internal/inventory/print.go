@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/routingrecord"
 )
 
 // The printer takes an Inventory and writes it. It reads nothing and holds no clock: every age is already
@@ -41,6 +42,9 @@ func WriteText(w io.Writer, inv *Inventory) error {
 	if inv.SelectedOwner != "" {
 		p("selected by owner %s", inv.SelectedOwner)
 	}
+	if !inv.RoutingRecord.IsZero() {
+		p("front routing record: %s", routingRecordText(inv.RoutingRecord))
+	}
 
 	p("ModelDeployments:")
 	for _, d := range inv.ModelDeployments {
@@ -60,7 +64,11 @@ func WriteText(w io.Writer, inv *Inventory) error {
 		if len(d.Providers) > 0 {
 			uses = "Providers " + strings.Join(d.Providers, ", ")
 		}
-		p("    instances %d (ready %s), %s, %s", d.Instances, d.ReadyInstances, ends, uses)
+		counts := "ready " + d.ReadyInstances.String()
+		if !d.EligibleInstances.IsZero() {
+			counts += ", eligible " + d.EligibleInstances.String()
+		}
+		p("    instances %d (%s), %s, %s", d.Instances, counts, ends, uses)
 	}
 	none(&b, len(inv.ModelDeployments))
 
@@ -81,6 +89,9 @@ func WriteText(w io.Writer, inv *Inventory) error {
 	p("Instances:")
 	for _, in := range inv.Instances {
 		p("  %s/%s: owner %s, purpose %s, phase %s, Allocation %s", in.Namespace, in.Name, in.Owner, quoted(in.Purpose), in.Phase, in.Allocation)
+		if !in.Routing.IsZero() {
+			p("    routing: %s", routingText(in.Routing))
+		}
 	}
 	none(&b, len(inv.Instances))
 
@@ -102,6 +113,37 @@ func WriteText(w io.Writer, inv *Inventory) error {
 
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// routingRecordText is the record's fact in a phrase: when it was written and its age, or why it is not known.
+func routingRecordText(f Fact) string {
+	r, ok := f.value.(RoutingRecordRow)
+	if !ok {
+		return f.String()
+	}
+	return fmt.Sprintf("written at %s, age %s", r.WrittenAt, r.Age)
+}
+
+// routingText is an Instance's routability in a phrase, its reason as HBEP-5 words it.
+func routingText(f Fact) string {
+	r, ok := f.value.(InstanceRouting)
+	if !ok {
+		return f.String()
+	}
+	reason := routingrecord.Reason(r.Reason).Phrase()
+	var s string
+	switch {
+	case r.Member && r.Eligible:
+		s = "eligible member"
+	case r.Member:
+		s = "member, not eligible (" + reason + ")"
+	default:
+		s = "not a member (" + reason + ")"
+	}
+	if r.Paused && r.Reason != string(routingrecord.Paused) {
+		s += ", paused"
+	}
+	return s
 }
 
 // none writes the line under an empty list.

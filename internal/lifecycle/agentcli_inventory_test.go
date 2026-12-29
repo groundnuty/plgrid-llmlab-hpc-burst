@@ -293,11 +293,16 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 
 	// The command only reads: every request is a GET, but the one SelfSubjectReview that says who the caller is. The two lists
 	// that the owner owns carry no selector in the full view.
-	posts, lists := 0, map[string]int{}
+	// Besides the six lists, the front's routing record and its heartbeat Lease are each read ONCE, by name, in hpcburst-system
+	// (beta; HBEP-10, Inventory; #834), and neither kind is listed.
+	const recordPath, leasePath = "/api/v1/namespaces/hpcburst-system/configmaps/hpcburst-front-routing", "/apis/coordination.k8s.io/v1/namespaces/hpcburst-system/leases/front"
+	posts, lists, byName := 0, map[string]int{}, map[string]int{}
 	for _, r := range log.all() {
 		switch {
 		case r.method == http.MethodPost && strings.HasSuffix(r.path, "/selfsubjectreviews"):
 			posts++
+		case r.method == http.MethodGet && (r.path == recordPath || r.path == leasePath):
+			byName[r.path]++
 		case r.method == http.MethodGet:
 			lists[r.path[strings.LastIndex(r.path, "/")+1:]]++
 		default:
@@ -307,10 +312,29 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 	if posts != 1 {
 		t.Errorf("%d SelfSubjectReviews, want 1", posts)
 	}
-	for _, kind := range []string{"modeldeployments", "allocations", "instances", "operations", "providers", "platformprofiles"} {
+	wantKinds := []string{"modeldeployments", "allocations", "instances", "operations", "providers", "platformprofiles"}
+	for _, kind := range wantKinds {
 		if lists[kind] != 1 {
 			t.Errorf("%d reads of %s, want 1 (%v)", lists[kind], kind, lists)
 		}
+	}
+	if len(lists) != len(wantKinds) {
+		t.Errorf("the inventory listed %v, want the six kinds alone", lists)
+	}
+	if byName[recordPath] != 1 || byName[leasePath] != 1 || len(byName) != 2 {
+		t.Errorf("the reads by name were %v, want the routing record and the front's Lease once each", byName)
+	}
+	// This world installs no routing record and no agents' read of it: the API server refuses agent A's read, and the
+	// inventory says why, for the record, each deployment and each Instance, and exits 0 (above).
+	const refused = "the caller may not read the front's routing record"
+	if u, _ := full["routingRecord"].(map[string]any); u["unknown"] != refused {
+		t.Errorf("the routing record is %v, want unknown: %s", full["routingRecord"], refused)
+	}
+	if u, _ := mds["inv-a"]["eligibleInstances"].(map[string]any); u["unknown"] != refused {
+		t.Errorf("agent A's deployment's eligible count is %v, want unknown: %s", mds["inv-a"]["eligibleInstances"], refused)
+	}
+	if u, _ := insts["inst-inv-a"]["routing"].(map[string]any); u["unknown"] != refused {
+		t.Errorf("agent A's Instance's routing is %v, want unknown: %s", insts["inst-inv-a"]["routing"], refused)
 	}
 
 	// --owner A: A's deployment, its Allocation and Instance, A's waiting Operations, and not the person's deployment, which has

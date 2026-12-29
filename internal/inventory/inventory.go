@@ -1,8 +1,8 @@
 // Package inventory is HBEP-10's inventory (issue #662, beta step 5): one read-only query that shows
 // every ModelDeployment, Allocation and Instance the caller can read, with owner, purpose, state and
-// provider facts, each Provider's last successful read with its age, and the Operations waiting for
-// approval. docs/agent-cli.md, "The inventory", is its contract: what each row shows and the shape of
-// --json.
+// provider facts, each Provider's last successful read with its age, the Operations waiting for
+// approval, and whether the front routes to each Instance, from its routing record (routing.go; #834).
+// docs/agent-cli.md, "The inventory", is its contract: what each row shows and the shape of --json.
 //
 // The package has two halves that stay apart. The lister (list.go) reads through a client.Reader, so it
 // cannot write by type, and returns an Inventory of rows. The printer (print.go) takes an Inventory and
@@ -50,6 +50,14 @@ func Instant(t time.Time) Fact {
 func Span(d time.Duration) Fact { return Fact{value: d.String()} }
 
 func Count(n int32) Fact { return Fact{value: n} }
+
+// Routed is an Instance's routing from a current routing record, and RecordWritten the record's write time and age: known
+// facts whose value is an object (beta; #834).
+func Routed(r InstanceRouting) Fact { return Fact{value: r} }
+
+func RecordWritten(writtenAt string, age Fact) Fact {
+	return Fact{value: RoutingRecordRow{WrittenAt: writtenAt, Age: age}}
+}
 
 // Unknown is a fact that is not known, with the reason, which is never empty.
 func Unknown(reason string) Fact { return Fact{unknown: reason} }
@@ -104,6 +112,25 @@ type Inventory struct {
 	Instances        []InstanceRow   `json:"instances"`
 	Providers        []ProviderRow   `json:"providers"`
 	Operations       []OperationRow  `json:"operationsAwaitingApproval"`
+	// RoutingRecord is the front's routing record as read (beta; #834): a RoutingRecordRow, or why it is not known.
+	RoutingRecord Fact `json:"routingRecord,omitzero"`
+}
+
+// RoutingRecordRow is the front's routing record when it is current: the time the front wrote it, on the front's clock,
+// and its age at the command's clock (unknown when the write time is after that clock).
+type RoutingRecordRow struct {
+	WrittenAt string `json:"writtenAt"`
+	Age       Fact   `json:"age"`
+}
+
+// InstanceRouting is an Instance's place in the front's routing, as the current record holds it: whether it is a
+// routable member of its deployment's group, whether it is eligible now, whether the front pauses it, and the reason
+// when it is not an eligible member, the first of HBEP-5's list that holds (left out for an eligible member).
+type InstanceRouting struct {
+	Member   bool   `json:"member"`
+	Eligible bool   `json:"eligible"`
+	Paused   bool   `json:"paused"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // Scope is the namespace the inventory covers, or every namespace.
@@ -129,6 +156,9 @@ type DeploymentRow struct {
 	Ended *EndedFact `json:"ended,omitempty"`
 	// Providers are the Providers of the deployment's Allocations that are not over, sorted.
 	Providers []string `json:"providers"`
+	// EligibleInstances is how many of its Instances the front's current routing record holds eligible, or why that
+	// is not known (beta; #834).
+	EligibleInstances Fact `json:"eligibleInstances,omitzero"`
 }
 
 // EndedFact is a deployment's recorded end as the inventory shows it.
@@ -176,6 +206,9 @@ type InstanceRow struct {
 	Purpose    Fact   `json:"purpose"`
 	Phase      Fact   `json:"phase"`
 	Allocation string `json:"allocation"`
+	// Routing is its InstanceRouting from the front's current routing record, or why it is not known: the record's
+	// reason, or "not in the front's record" (beta; #834).
+	Routing Fact `json:"routing,omitzero"`
 }
 
 // ProviderRow is one Provider's last successful read and its age at the command's clock.

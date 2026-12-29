@@ -15,6 +15,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -220,6 +222,14 @@ func scheme() (*runtime.Scheme, error) {
 	}
 	// apps/v1: the identity and verification records are ControllerRevisions (HBEP-11, Ownership, records and deletion), which hpcburst check reads.
 	if err := appsv1.AddToScheme(s); err != nil {
+		return nil, err
+	}
+	// core/v1 and coordination/v1: hpcburst inventory gets the front's routing record, a ConfigMap, and its heartbeat Lease (HBEP-10,
+	// Inventory; beta, #834). A client whose scheme lacks a kind refuses the read before it is sent.
+	if err := corev1.AddToScheme(s); err != nil {
+		return nil, err
+	}
+	if err := coordinationv1.AddToScheme(s); err != nil {
 		return nil, err
 	}
 	return s, nil
