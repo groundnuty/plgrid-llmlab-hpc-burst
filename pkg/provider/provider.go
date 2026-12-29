@@ -132,6 +132,11 @@ type Batch interface {
 	// epilog may still run (HBEP-4, Core operations, RemoveAllocationFiles and
 	// Phases, A completing job). Idempotent.
 	RemoveAllocationFiles(ctx context.Context, tag string) error
+	// ListStaged lists what the staging directory holds, read-only (HBEP-4, Core operations; staged.go).
+	ListStaged(ctx context.Context) ([]StagedItem, error)
+	// RemoveStaged removes one listed item, under the agent's own lock for it, when its copy is still the one listed;
+	// deciding that it is unused is the caller's. An item already gone is ErrStagedChanged.
+	RemoveStaged(ctx context.Context, item StagedItem) error
 
 	// Estimate asks the platform when a job with req's parameters would start if
 	// it were submitted now: one sbatch --test-only for Slurm, which submits no

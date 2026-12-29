@@ -27,7 +27,8 @@
 //	              statuses (200, 500, and 404 for an unknown check) and bodies are its.
 //	no-health     the process serves nothing
 //	listen-tcp    one host:port per line: the process also listens there (TCP), and serves
-//	              /healthz there too
+//	              /healthz there too; a GET /v1/models with no key there is answered with the code
+//	              in models-code (default 401), as a front's client port answers it
 //	listen-udp    one host:port per line: the process also binds a UDP socket there; after
 //	              binding every extra socket it writes extra-bound-<pid>, holding their addresses
 //
@@ -47,7 +48,10 @@
 // $FAKECTRL_DIR holds the usage state its /healthz reports in the front's usage member (HBEP-8:
 // "ok" or "failing"); without the file it reports "ok". It also answers the front's frps plugin at
 // agentapi.FrontFrpsPluginPath (POST, #371) with an acceptance, and with 503 while a file
-// plugin-failing exists. A file bind-gate makes it bind its health
+// plugin-failing exists. Its /healthz states the front's keys member (HBEP-8; #834): a set of one key
+// by default, the JSON in a file keys-health instead, and none while a file no-keys exists. It does not
+// handle SIGHUP, which ends it. When its configuration names a clientListen, it serves that address,
+// answering 401 to a request with no key (serveClientPort). A file bind-gate makes it bind its health
 // port late, as the real front does after its first lists: it writes front-waiting (its PID) and
 // waits, at most 30 s, for a file bind-now before it binds; a port taken by then makes it exit 1.
 //
@@ -159,6 +163,9 @@ func main() {
 		b, err := os.ReadFile(filepath.Join(dir, name))
 		return strings.TrimSpace(string(b)), err == nil
 	}
+	if asFront {
+		serveClientPort(*config)
+	}
 	if n, ok := steeredInt(dir, "always-exit"); ok {
 		os.Exit(n)
 	}
@@ -216,8 +223,21 @@ func main() {
 			if !ok {
 				state = "ok"
 			}
+			body := map[string]any{"synced": true, "usage": map[string]any{"state": state, "lostRecords": 0}}
+			// The front's keys member (HBEP-8): a fixed set in force by default, the JSON in keys-health
+			// instead, none with no-keys. The fake never handles SIGHUP: a signal ends it, as it ends a
+			// front built before the reload.
+			switch raw, given := ctl("keys-health"); {
+			case given:
+				body["keys"] = json.RawMessage(raw)
+			default:
+				if _, none := ctl("no-keys"); !none {
+					body["keys"] = map[string]any{"generation": 1, "loadedAt": "2026-12-29T00:00:00.000Z", "count": 1, "sha256": "fake", "attempts": 0,
+						"lastAttemptAt": "", "lastAttemptSha256": "", "lastError": ""}
+				}
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"synced": true, "usage": map[string]any{"state": state, "lostRecords": 0}})
+			_ = json.NewEncoder(w).Encode(body)
 		}))
 	}
 	bindExtra(dir, pid, ctl)
@@ -249,6 +269,34 @@ func reusePort(network, address string, c syscall.RawConn) error {
 		return err
 	}
 	return serr
+}
+
+// serveClientPort stands in for the front's client listener (HBEP-5) when the configuration names one
+// (clientListen): every request without a key answers 401, as the front's does, which status's keyless
+// probe reads (HBEP-11; #834). A configuration with no clientListen, such as "{}", binds nothing; a
+// clientListen it cannot bind ends the process with 1, as it ends the front.
+func serveClientPort(config string) {
+	var c struct {
+		ClientListen string `json:"clientListen"`
+	}
+	b, err := os.ReadFile(config)
+	if err != nil || json.Unmarshal(b, &c) != nil || c.ClientListen == "" {
+		return
+	}
+	l, err := net.Listen("tcp", c.ClientListen)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fakecontroller: clientListen:", err)
+		os.Exit(1)
+	}
+	go func() {
+		_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+	}()
 }
 
 // frontFlagsOK is the real controller's rule for its front flags (cmd/hpcburst-controller): none,
@@ -348,13 +396,25 @@ func bindExtra(dir string, pid int, ctl func(string) (string, bool)) {
 	if !okT && !okU {
 		return
 	}
+	models := http.StatusUnauthorized
+	if c, ok := ctl("models-code"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(c)); err == nil {
+			models = n
+		}
+	}
 	for _, a := range strings.Fields(tcp) {
 		l, err := net.Listen("tcp", a)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "fakecontroller:", err)
 			os.Exit(1)
 		}
-		go http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+		go http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "" {
+				w.WriteHeader(models)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
 		bound = append(bound, "tcp "+l.Addr().String())
 	}
 	for _, a := range strings.Fields(udp) {

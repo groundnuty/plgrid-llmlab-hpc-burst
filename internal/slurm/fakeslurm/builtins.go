@@ -144,8 +144,19 @@ func (sh *shell) mkdir(args []string) int {
 
 // chmod is "chmod <octal> <file>"; a directory works too.
 func (sh *shell) chmod(args []string) int {
+	if len(args) == 3 && args[0] == "-R" && args[1] == "u+w" {
+		// "chmod -R u+w <path>": the staging prune makes an aside sandbox tree writable before it removes it.
+		name := sh.path(args[2])
+		if _, ok := sh.p.fs.entry(name); !ok {
+			return sh.fail(1, "chmod: cannot access '%s': No such file or directory", args[2])
+		}
+		if err := sh.p.fs.chmodTree(name, 0o200); err != nil {
+			return sh.fail(1, "chmod: changing permissions of '%s': %v", args[2], err)
+		}
+		return 0
+	}
 	if len(args) != 2 {
-		return sh.fail(2, "chmod: the fake supports only: chmod <octal> <file>")
+		return sh.fail(2, "chmod: the fake supports only: chmod <octal> <file> and chmod -R u+w <path>")
 	}
 	m, err := strconv.ParseUint(args[0], 8, 32)
 	if err != nil || m > 0o7777 {
@@ -188,6 +199,20 @@ func (sh *shell) mv(args []string) int {
 	}
 	from, to, toArg := sh.path(args[0]), sh.path(args[1]), args[1]
 	fsys := sh.p.fs
+	if noTarget && fsys.isDir(from) {
+		// "mv -fT <dir> <new>": a directory renamed whole, to a name that is not there (the staging prune's
+		// rename aside of a sandbox image).
+		if _, there := fsys.entry(to); there {
+			return sh.fail(1, "mv: cannot move '%s' to '%s': File exists", args[0], toArg)
+		}
+		if !fsys.isDir(path.Dir(to)) {
+			return sh.fail(1, "mv: cannot move '%s' to '%s': No such file or directory", args[0], toArg)
+		}
+		if err := fsys.renameTree(from, to); err != nil {
+			return sh.fail(1, "mv: cannot move '%s' to '%s': %v", args[0], toArg, err)
+		}
+		return 0
+	}
 	if !fsys.isFile(from) {
 		return sh.fail(1, "mv: cannot stat '%s': No such file or directory", args[0])
 	}
@@ -209,29 +234,55 @@ func (sh *shell) mv(args []string) int {
 	return 0
 }
 
-// rm is "rm -f <file>" (a directory is refused) or "rm -rf <path>". A missing
-// path is not an error.
+// rm is "rm -f <file>..." (a directory is refused) or "rm -rf <path>...". A missing
+// path is not an error; every path is tried, and the exit is 1 when one failed.
 func (sh *shell) rm(args []string) int {
-	if len(args) != 2 || (args[0] != "-f" && args[0] != "-rf") {
-		return sh.fail(2, "rm: the fake supports only: rm -f <file> and rm -rf <path>")
+	if len(args) < 2 || (args[0] != "-f" && args[0] != "-rf") {
+		return sh.fail(2, "rm: the fake supports only: rm -f <file>... and rm -rf <path>...")
 	}
-	name := sh.path(args[1])
+	code := 0
 	fsys := sh.p.fs
-	if args[0] == "-f" && fsys.isDir(name) {
-		return sh.fail(1, "rm: cannot remove '%s': Is a directory", args[1])
+	for _, a := range args[1:] {
+		name := sh.path(a)
+		if args[0] == "-f" && fsys.isDir(name) {
+			code = sh.fail(1, "rm: cannot remove '%s': Is a directory", a)
+			continue
+		}
+		if err := fsys.removeTree(name); err != nil {
+			code = sh.fail(1, "rm: cannot remove '%s': %v", a, err)
+		}
 	}
-	if err := fsys.removeTree(name); err != nil {
-		return sh.fail(1, "rm: cannot remove '%s': %v", args[1], err)
-	}
-	return 0
+	return code
 }
 
-// test is "test -f <path>": exit 0 for a file, 1 otherwise.
+// test is "test [!] -f|-d|-e <path>": exit 0 when the path is a file, a directory, or either (! inverts), 1
+// otherwise; or "test <a> = <b>": exit 0 when the two strings are equal.
 func (sh *shell) test(args []string) int {
-	if len(args) != 2 || args[0] != "-f" {
-		return sh.fail(2, "test: the fake supports only: test -f <path>")
+	if len(args) == 3 && args[1] == "=" {
+		// "test <a> = <b>": string equality (the staging prune compares an item's time under its lock).
+		if args[0] == args[2] {
+			return 0
+		}
+		return 1
 	}
-	if sh.p.fs.isFile(sh.path(args[1])) {
+	not := len(args) == 3 && args[0] == "!"
+	if not {
+		args = args[1:]
+	}
+	if len(args) != 2 || (args[0] != "-f" && args[0] != "-d" && args[0] != "-e") {
+		return sh.fail(2, "test: the fake supports only: test [!] -f|-d|-e <path>")
+	}
+	p := sh.path(args[1])
+	var is bool
+	switch args[0] {
+	case "-f":
+		is = sh.p.fs.isFile(p)
+	case "-d":
+		is = sh.p.fs.isDir(p)
+	default:
+		is = sh.p.fs.isFile(p) || sh.p.fs.isDir(p)
+	}
+	if is != not {
 		return 0
 	}
 	return 1

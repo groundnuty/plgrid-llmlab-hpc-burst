@@ -49,7 +49,7 @@ func TestParseLine(t *testing.T) {
 func TestParseLineRefusesShellSyntax(t *testing.T) {
 	for _, line := range []string{
 		"a; b", "a | b", "a || b", "a & b", "a &&b", "a&& b", "echo $HOME", "echo ~/x", "echo $(id)",
-		"echo `id`", `echo "x"`, `echo \x`, "cat >f", "cat> f", "cat >> f", "cat < f", "a 2> f",
+		"echo `id`", `echo "$HOME"`, `echo "\x"`, `echo "unterminated`, `echo "$(id"`, `echo \x`, "cat >f", "cat> f", "cat >> f", "cat < f", "a 2> f",
 		"cat >", "cat > f g", "cat > f > g", "> f", "a &&", "&& a", "a && && b", "a\nb", "a\tb",
 		"x 'unterminated", "echo *.go", "echo {a,b}", "echo a#b", "echo (x)",
 	} {
@@ -87,5 +87,21 @@ func TestSimpleCmdCallWords(t *testing.T) {
 	}
 	if len(c.words) != 1 {
 		t.Errorf("callWords changed the command's own words: %v", c.words)
+	}
+}
+
+// Double quotes keep their characters, and a command substitution in them is kept, marked, for the shell to run
+// (the staging prune's comparison under a lock: test "$(find <p> -maxdepth 0 -printf %T@)" = <stamp>).
+func TestParseLineDoubleQuotesAndSubstitution(t *testing.T) {
+	got, err := parseLine(`test "$(find /p -maxdepth 0 -printf '%T@')" = 1.5 && echo "a b"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []simpleCmd{
+		{words: []string{"test", string(substOpen) + "find /p -maxdepth 0 -printf '%T@'" + string(substClose), "=", "1.5"}},
+		{words: []string{"echo", "a b"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }

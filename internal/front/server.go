@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -73,6 +74,13 @@ type Options struct {
 	// EventLogAddr is the log's client address. Empty is Host's, 127.0.0.1:<port base + 16>, which is
 	// where the launcher starts it; a test with a log on a port of its own sets it.
 	EventLogAddr string
+	// KeysReload carries the SIGHUPs that make the front re-read clientKeysFile (HBEP-5, Request
+	// path step 1, amended 2026-12-29). The command subscribes it, with capacity 1, before it reads
+	// anything, so a SIGHUP is never fatal; a signal already in it when Run first reads the file is
+	// folded into that read. Nil: the keys are read once, at the start.
+	KeysReload <-chan os.Signal
+	// keySetHook, set by tests only, sees the key set before the reloads start, to set its hooks.
+	keySetHook func(*clientKeySet)
 }
 
 // stopFunc is stopServing's signature, for Options.stop.
@@ -101,6 +109,9 @@ type Front struct {
 	bulkFrp *frpPassthrough
 	// bulk is the bulk path's transport and prober; nil without the bulk path.
 	bulk *bulkPath
+	// keys is the client keys in force and their reloads, for /healthz's keys member; nil in a
+	// Front a test builds without Run.
+	keys *clientKeySet
 }
 
 // Run starts the front and serves until ctx ends: it reads its keys, opens
@@ -118,23 +129,12 @@ func Run(ctx context.Context, o Options) error {
 	if o.Clock == nil {
 		o.Clock = clock.Real{}
 	}
-	// With no dial-home mode recorded no job dials home, so frps's addresses
-	// may be unknown; then no Instance can be reached and nothing is passed
-	// to frps, as dialHomeTLS allows a plain listener then.
-	frpsBind, frpsMux, ferr := cfg.FrpsAddrs(o.Host)
-	if ferr != nil && ValidMode(o.Mode) {
-		return ferr
+	addrs, err := checkStart(cfg, o.Host, o.Mode, o.BulkPath, o.DialHomeListener != nil)
+	if err != nil {
+		return err
 	}
-	var bulkBind, bulkMux string
-	if o.BulkPath {
-		if err := checkBulkMode(o.Mode); err != nil {
-			return err
-		}
-		var err error
-		if bulkBind, bulkMux, err = cfg.FrpsBulkAddrs(o.Host); err != nil {
-			return err
-		}
-	}
+	frpsBind, frpsMux, ferr := addrs.frpsBind, addrs.frpsMux, addrs.frpsErr
+	bulkBind, bulkMux := addrs.bulkBind, addrs.bulkMux
 	var tunnel *Tunnel
 	switch {
 	case o.Transports != nil:
@@ -144,10 +144,15 @@ func Run(ctx context.Context, o Options) error {
 		tunnel = NewTunnel(frpsMux, cfg.TunnelSetupTimeout.D())
 		o.Transports = tunnel
 	}
-	keys, err := ReadClientKeys(cfg.ClientKeysFile)
+	// A SIGHUP that arrived before this first read is folded into it (HBEP-5, Request path step 1).
+	if o.KeysReload != nil {
+		drainSignals(o.KeysReload)
+	}
+	keySet, err := loadClientKeySet(cfg.ClientKeysFile, o.Log, o.Clock.Now)
 	if err != nil {
 		return err
 	}
+	keys := keySet.current()
 	// With the durable log (beta; HBEP-8, The durable log), the forwarder takes each batch the sink
 	// has synced through the sink's hook. It is made first, since the hook is part of the sink's
 	// options, and it runs once the sink exists.
@@ -202,7 +207,22 @@ func Run(ctx context.Context, o Options) error {
 		records = o.Kube
 	}
 	proxy := NewProxy(ProxyOptions{Config: cfg, Host: o.Host, Clock: o.Clock, Router: router, Transports: o.Transports, Keys: keys, Sink: sink, Metrics: metrics, Log: o.Log, Records: records})
-	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel}
+	proxy.keySet = keySet
+	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel, keys: keySet}
+	if o.KeysReload != nil {
+		// The reloads run until Run returns, and Run waits for the loop, so nothing outlives it.
+		if o.keySetHook != nil {
+			o.keySetHook(keySet)
+		}
+		rctx, stopReloads := context.WithCancel(ctx)
+		var reloading sync.WaitGroup
+		reloading.Add(1)
+		go func() {
+			defer reloading.Done()
+			keySet.run(rctx, o.KeysReload)
+		}()
+		defer func() { stopReloads(); reloading.Wait() }()
+	}
 	if tunnel != nil {
 		var stop func()
 		f.Prober, stop = startProber(ctx, cfg, tunnel, o, watch)
@@ -570,6 +590,11 @@ func healthHandler(f *Front, log *slog.Logger) http.Handler {
 			if u.Error != "" {
 				body["usageError"] = u.Error
 			}
+		}
+		// The client keys in force and their reloads (HBEP-8, Usage records): never a key or an
+		// ID. A refused reload is stated here and never changes the status.
+		if f.keys != nil {
+			body["keys"] = f.keys.health()
 		}
 		code := http.StatusOK
 		if !f.Watch.Synced() {

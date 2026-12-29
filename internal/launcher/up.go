@@ -77,6 +77,12 @@ type UpOptions struct {
 	// front. "" when no front runs, or when its configuration could not be read (the front's own
 	// start then fails on it).
 	ClientListen string
+	// CheckFrontKeys reads the client keys file the front's configuration names with the front's own
+	// loader (cmd/hpcburst fills it from internal/front, as ClientListen; ResolveKeysFile resolves a
+	// relative path against the state directory). With Preflight and a front to run, an error refuses
+	// the start before anything starts, naming the file's problem and the fix (HBEP-11; #834, amended
+	// 2026-12-29). Nil checks nothing.
+	CheckFrontKeys func(config, stateDir string) error
 	// FrontAddrExternal is up --front-addr-external: the direct-mode front address is a NAT or
 	// floating address this host can't see on its interfaces. It is kept in last-up.json.
 	FrontAddrExternal bool
@@ -362,6 +368,12 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	// The command's checks, after the check of a recorded host (so a running stack says that it
 	// runs, not that its own front holds the client address) and before anything is written.
 	var preWarnings []string
+	if o.Preflight && frontRun != nil && o.CheckFrontKeys != nil {
+		// The front would fail its start on a keys file its loader refuses (HBEP-11).
+		if err := o.CheckFrontKeys(frontRun.Config, l.dir); err != nil {
+			return nil, fmt.Errorf("refusing to start: %w", err)
+		}
+	}
 	if o.Preflight {
 		pf := preflight{clientListen: o.ClientListen, front: front, external: o.FrontAddrExternal, minFree: int64(o.MinFree),
 			eventLog: eventLog != nil,
