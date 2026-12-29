@@ -78,18 +78,21 @@ func TestTheServiceStackTearsDownInOrder(t *testing.T) {
 	}
 }
 
-// llms-operator's gaps in the runbook, ruled on #834: a stack started before last-up.json was kept records one by a
-// hand start with every option before its unit takes it over (the unit's up --resume needs it); the fair-share cap
-// is said to be beta and rig-tested only; and a deployment whose recorded end passed is served again by deleting it
-// and applying the same YAML, before the host is taken down.
+// llms-operator's gaps in the runbook, ruled on #834: a stack started before last-up.json was kept records one before
+// its unit takes it over (the unit's up --resume needs it), by an upgrade that backs up first, or a hand up, both with
+// the build's CRDs; the fair-share cap is said to be beta and rig-tested only; and a deployment whose recorded end
+// passed is served again by deleting it, waiting for its Instances and Allocations to go, and applying its YAML with the
+// end moved, before the host is taken down.
 func TestTheServiceStackCoversTheOperatorsGaps(t *testing.T) {
 	sec := serviceSection(t)
 	for _, must := range []string{
 		"A stack started before `last-up.json` was kept has no record for the unit to resume",
-		"start it once by hand with `hpcburst up` and every option, on the current build",
+		"Write it with `hpcburst upgrade --manifests config/crd` on the current build, which backs up", // a backup first, and the build's CRDs
+		"with `hpcburst up`, every option and `--manifests config/crd` instead",                        // the fallback still applies the CRDs
 		"beta and rig-tested only",
-		"delete the ModelDeployment and apply the same YAML",
-		"the same spec gives the same deployment ID",
+		"wait until its Instances and Allocations are gone",        // else the new one adopts the old Allocation
+		"`spec.endTime` later or removed, and `instances` above 0", // the same YAML ends it again at once
+		"so it gets the same deployment ID",
 	} {
 		if !strings.Contains(sec, must) {
 			t.Errorf("the service stack's path does not say %q", must)
