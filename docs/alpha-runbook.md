@@ -110,7 +110,7 @@ The Helios rows in this table (`alpha-helios-nooverlap`, `tunnel-hour-helios`, `
 | `alpha-sano-model-nanbeige`, `alpha-sano-model-inkling` (beta's) | Built (#735, the science agent's ruling of 16 Dec 2026): `ready`; dry-tested through `Run` and the script, not yet run live. ("The Sano rows", below.) |
 | `alpha-sano-model-attach` (beta's) | Built (#735, the owner's direction of 16 Dec 2026): `ready`, a local row; dry-tested over a fake API and a front of its own, and through the script; not yet run live. The model rows' checks against a live service deployment, read-only. ("The attach row", below.) |
 | `alpha-sano-operator-commands` (alpha.5's gate) | Built (#834, the science agent's rulings of 28 Dec 2026 on [#145](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/145#issuecomment-8135405366)): `ready`; dry-tested through `Run` and the script. ("The Sano rows", below.) |
-| `alpha-sano-serving-window` | Built (#834, the science agent's ruling of 29 Dec 2026, Q5: a permanent row, run on its own go after its merge): `ready`; dry-tested through `Run` and the script, not yet run live. ("The Sano rows", below.) |
+| `alpha-sano-serving-window` (a gate row from v0.1.0-alpha.6) | Built (#834, the science agent's ruling of 29 Dec 2026, Q5: a permanent row): `ready`; dry-tested through `Run` and the script, and passed live on Sano on 29 Dec 2026 ([#834](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/834#issuecomment-8198522689)). ("The Sano rows", below.) |
 
 ## The Sano rows
 
