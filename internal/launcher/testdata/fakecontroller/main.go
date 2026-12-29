@@ -47,7 +47,9 @@
 // $FAKECTRL_DIR holds the usage state its /healthz reports in the front's usage member (HBEP-8:
 // "ok" or "failing"); without the file it reports "ok". It also answers the front's frps plugin at
 // agentapi.FrontFrpsPluginPath (POST, #371) with an acceptance, and with 503 while a file
-// plugin-failing exists. A file bind-gate makes it bind its health
+// plugin-failing exists. Its /healthz states the front's keys member (HBEP-8; #834): a set of one key
+// by default, the JSON in a file keys-health instead, and none while a file no-keys exists. It does not
+// handle SIGHUP, which ends it. A file bind-gate makes it bind its health
 // port late, as the real front does after its first lists: it writes front-waiting (its PID) and
 // waits, at most 30 s, for a file bind-now before it binds; a port taken by then makes it exit 1.
 //
@@ -216,8 +218,21 @@ func main() {
 			if !ok {
 				state = "ok"
 			}
+			body := map[string]any{"synced": true, "usage": map[string]any{"state": state, "lostRecords": 0}}
+			// The front's keys member (HBEP-8): a fixed set in force by default, the JSON in keys-health
+			// instead, none with no-keys. The fake never handles SIGHUP: a signal ends it, as it ends a
+			// front built before the reload.
+			switch raw, given := ctl("keys-health"); {
+			case given:
+				body["keys"] = json.RawMessage(raw)
+			default:
+				if _, none := ctl("no-keys"); !none {
+					body["keys"] = map[string]any{"generation": 1, "loadedAt": "2026-12-29T00:00:00.000Z", "count": 1, "sha256": "fake", "attempts": 0,
+						"lastAttemptAt": "", "lastAttemptSha256": "", "lastError": ""}
+				}
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"synced": true, "usage": map[string]any{"state": state, "lostRecords": 0}})
+			_ = json.NewEncoder(w).Encode(body)
 		}))
 	}
 	bindExtra(dir, pid, ctl)

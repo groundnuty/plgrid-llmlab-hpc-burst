@@ -21,6 +21,14 @@ type UpgradeOptions struct {
 
 	// supervisorArgv, set by tests only, replaces the supervisor's command line.
 	supervisorArgv []string
+	// CheckFrontKeys reads the client keys file the front's configuration names with the front's own
+	// loader (cmd/hpcburst fills it from internal/front; ResolveKeysFile resolves a relative path). With a
+	// front recorded, an error refuses the upgrade before anything stops, so that an upgrade never stops a
+	// front that serves its last good set to start one that would fail (HBEP-11; #834, amended 2026-12-29).
+	CheckFrontKeys func(config, stateDir string) error
+	// FrontClientAddr is StatusOptions.FrontClientAddr for the health check before the upgrade.
+	FrontClientAddr func(config string) (string, error)
+
 	// disk, set by tests only, replaces the reads of the free space and the sizes behind the event
 	// log's floor (nil reads the file system).
 	disk diskReader
@@ -77,6 +85,12 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if st == nil {
 		return nil, fmt.Errorf("%w (%s): start one with hpcburst up", errNotRunning, l.dir)
 	}
+	// The front's keys file, before anything else is read or stopped (HBEP-11).
+	if st.FrontRun != nil && o.CheckFrontKeys != nil {
+		if err := o.CheckFrontKeys(st.FrontRun.Config, l.dir); err != nil {
+			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: %w; fix the file with hpcburst keys or an edit, since the front would fail its start on it", err)
+		}
+	}
 	sv, err := l.loadStoreVersion()
 	if err != nil {
 		return nil, err
@@ -115,7 +129,7 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	}
 	// Only a healthy host is upgraded: the snapshot below needs the API, and a host that is
 	// already sick would make the comparison meaningless.
-	if sr, err := Status(ctx, StatusOptions{StateDir: l.dir}); err != nil {
+	if sr, err := Status(ctx, StatusOptions{StateDir: l.dir, FrontClientAddr: o.FrontClientAddr}); err != nil {
 		return nil, err
 	} else if sr.Health != Healthy {
 		return nil, fmt.Errorf("the host is %s (%v); fix it or stop it before upgrading", sr.Health, sr.Reasons)
