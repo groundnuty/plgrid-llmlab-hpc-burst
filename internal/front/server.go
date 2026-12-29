@@ -213,7 +213,9 @@ func Run(ctx context.Context, o Options) error {
 		// The routing record's writer hears of each change of the view from the router's first rebuild on; it writes
 		// only once the keeper below holds the Lease.
 		recorder = newRecordWriter(o.Kube, o.Clock, o.Log, runID, router.lease.held, router.routingEntries)
+		router.mu.Lock() // a registration may already rebuild the view on another goroutine (Router.markDirty)
 		router.onRecord = recorder.changed
+		router.mu.Unlock()
 	}
 	watch, err := startWatch(ctx, o, router)
 	if err != nil {
