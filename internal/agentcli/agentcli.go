@@ -31,6 +31,7 @@ const (
 const usage = `usage: hpcburst scale <md> --instances N [flags]
        hpcburst end <md> [--delete] [flags]
        hpcburst end <md> --now [flags]
+       hpcburst reopen <md> [flags]
        hpcburst release <allocation>... | -l <selector> [flags]
        hpcburst confirm <operation> --plan <id> [flags]
        hpcburst approvals [-A] [flags]
@@ -106,6 +107,8 @@ func (rt *cli) run(ctx context.Context, args []string, stdin io.Reader, stdout, 
 		return rt.cmdScale(ctx, rest, stdin, stdout, stderr)
 	case "end":
 		return rt.cmdEnd(ctx, rest, stdin, stdout, stderr)
+	case "reopen":
+		return rt.cmdReopen(ctx, rest, stdout, stderr)
 	case "release":
 		return rt.cmdRelease(ctx, rest, stdin, stdout, stderr)
 	case "confirm":
