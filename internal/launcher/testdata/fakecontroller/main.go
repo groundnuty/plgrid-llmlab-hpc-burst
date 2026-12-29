@@ -49,7 +49,8 @@
 // agentapi.FrontFrpsPluginPath (POST, #371) with an acceptance, and with 503 while a file
 // plugin-failing exists. Its /healthz states the front's keys member (HBEP-8; #834): a set of one key
 // by default, the JSON in a file keys-health instead, and none while a file no-keys exists. It does not
-// handle SIGHUP, which ends it. A file bind-gate makes it bind its health
+// handle SIGHUP, which ends it. When its configuration names a clientListen, it serves that address,
+// answering 401 to a request with no key (serveClientPort). A file bind-gate makes it bind its health
 // port late, as the real front does after its first lists: it writes front-waiting (its PID) and
 // waits, at most 30 s, for a file bind-now before it binds; a port taken by then makes it exit 1.
 //
@@ -161,6 +162,9 @@ func main() {
 		b, err := os.ReadFile(filepath.Join(dir, name))
 		return strings.TrimSpace(string(b)), err == nil
 	}
+	if asFront {
+		serveClientPort(*config)
+	}
 	if n, ok := steeredInt(dir, "always-exit"); ok {
 		os.Exit(n)
 	}
@@ -264,6 +268,34 @@ func reusePort(network, address string, c syscall.RawConn) error {
 		return err
 	}
 	return serr
+}
+
+// serveClientPort stands in for the front's client listener (HBEP-5) when the configuration names one
+// (clientListen): every request without a key answers 401, as the front's does, which status's keyless
+// probe reads (HBEP-11; #834). A configuration with no clientListen, such as "{}", binds nothing; a
+// clientListen it cannot bind ends the process with 1, as it ends the front.
+func serveClientPort(config string) {
+	var c struct {
+		ClientListen string `json:"clientListen"`
+	}
+	b, err := os.ReadFile(config)
+	if err != nil || json.Unmarshal(b, &c) != nil || c.ClientListen == "" {
+		return
+	}
+	l, err := net.Listen("tcp", c.ClientListen)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fakecontroller: clientListen:", err)
+		os.Exit(1)
+	}
+	go func() {
+		_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+	}()
 }
 
 // frontFlagsOK is the real controller's rule for its front flags (cmd/hpcburst-controller): none,
