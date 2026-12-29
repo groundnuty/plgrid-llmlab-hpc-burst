@@ -112,6 +112,10 @@ type Front struct {
 	// keys is the client keys in force and their reloads, for /healthz's keys member; nil in a
 	// Front a test builds without Run.
 	keys *clientKeySet
+	// RunID is this run's ID, 128 random bits drawn at the start (newRunID): the annotation the Lease keeper
+	// writes on the heartbeat Lease, and the ID the routing record carries (HBEP-5, Request path, The routing
+	// record).
+	RunID string
 }
 
 // Run starts the front and serves until ctx ends: it reads its keys, opens
@@ -208,7 +212,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	proxy := NewProxy(ProxyOptions{Config: cfg, Host: o.Host, Clock: o.Clock, Router: router, Transports: o.Transports, Keys: keys, Sink: sink, Metrics: metrics, Log: o.Log, Records: records})
 	proxy.keySet = keySet
-	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel, keys: keySet}
+	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel, keys: keySet, RunID: newRunID()}
 	if o.KeysReload != nil {
 		// The reloads run until Run returns, and Run waits for the loop, so nothing outlives it.
 		if o.keySetHook != nil {
@@ -261,7 +265,7 @@ func Run(ctx context.Context, o Options) error {
 		keeper.Add(1)
 		go func() {
 			defer keeper.Done()
-			k := newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log)
+			k := newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log, f.RunID)
 			k.onHeld = func() {
 				router.flushUsageEvent()
 				// The probe's heartbeat is judged here, apart from its loop.

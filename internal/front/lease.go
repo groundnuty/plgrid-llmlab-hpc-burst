@@ -2,6 +2,8 @@ package front
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -86,6 +88,11 @@ type leaseKeeper struct {
 	ref    *leaseRef
 	log    *slog.Logger
 	holder string
+	// runID is the front's run ID (newRunID), written as the annotation
+	// v1alpha1.AnnotationFrontRun in the write that takes the Lease and in each
+	// renewal, so that the routing record of this run is told apart from
+	// another's (HBEP-5, Request path, The routing record).
+	runID string
 
 	// onHeld, when set, runs after each beat that leaves the front holding
 	// the Lease: the event that waited for a Lease to regard goes out then.
@@ -105,8 +112,26 @@ type leaseKeeper struct {
 	lastErrT time.Time
 }
 
-func newLeaseKeeper(api kubernetes.Interface, clk clock.Clock, rec Recorder, ref *leaseRef, log *slog.Logger) *leaseKeeper {
-	return &leaseKeeper{api: api, clk: clk, rec: rec, ref: ref, log: log, holder: fmt.Sprintf("%s/%d", fieldManagerFront, os.Getpid())}
+func newLeaseKeeper(api kubernetes.Interface, clk clock.Clock, rec Recorder, ref *leaseRef, log *slog.Logger, runID string) *leaseKeeper {
+	return &leaseKeeper{api: api, clk: clk, rec: rec, ref: ref, log: log, holder: fmt.Sprintf("%s/%d", fieldManagerFront, os.Getpid()), runID: runID}
+}
+
+// newRunID draws the front's run ID: 128 random bits, as 32 hexadecimal
+// characters. Run draws it once at each start, and the Lease keeper and the
+// routing record share it (HBEP-5, Request path, The routing record).
+func newRunID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error (Go 1.24 and later): it aborts the program instead
+	return hex.EncodeToString(b[:])
+}
+
+// annotate sets the run ID on a Lease about to be written, keeping its other
+// annotations.
+func (k *leaseKeeper) annotate(l *coordinationv1.Lease) {
+	if l.Annotations == nil {
+		l.Annotations = map[string]string{}
+	}
+	l.Annotations[v1alpha1.AnnotationFrontRun] = k.runID
 }
 
 // run takes the Lease at once and renews it every leaseRenewEvery on the
@@ -161,16 +186,19 @@ func (k *leaseKeeper) take(ctx context.Context) error {
 	switch {
 	case apierrors.IsNotFound(err):
 		k.observe(nil)
-		held, err = leases.Create(ctx, &coordinationv1.Lease{
+		next := &coordinationv1.Lease{
 			ObjectMeta: metav1.ObjectMeta{Namespace: v1alpha1.ControllerNamespace, Name: leaseName},
 			Spec:       k.spec(now),
-		}, metav1.CreateOptions{FieldManager: fieldManagerFront})
+		}
+		k.annotate(next)
+		held, err = leases.Create(ctx, next, metav1.CreateOptions{FieldManager: fieldManagerFront})
 	case err != nil:
 		return fmt.Errorf("read the Lease: %w", err)
 	default:
 		k.observe(prev.Spec.RenewTime)
 		next := prev.DeepCopy()
 		next.Spec = k.spec(now)
+		k.annotate(next) // the run ID of an earlier run, or of none, is replaced in the write that takes the Lease
 		held, err = leases.Update(ctx, next, metav1.UpdateOptions{FieldManager: fieldManagerFront})
 	}
 	if err != nil {
@@ -214,6 +242,8 @@ func (k *leaseKeeper) renew(ctx context.Context) error {
 	next.Spec.HolderIdentity = ptr.To(k.holder)
 	next.Spec.LeaseDurationSeconds = ptr.To(int32(leaseDurationSeconds))
 	next.Spec.RenewTime = &now
+	// Each renewal writes the run ID again, whatever the Lease it renews holds.
+	k.annotate(next)
 	got, err := k.api.CoordinationV1().Leases(v1alpha1.ControllerNamespace).Update(ctx, next, metav1.UpdateOptions{FieldManager: fieldManagerFront})
 	if err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
