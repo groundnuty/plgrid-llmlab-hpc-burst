@@ -371,7 +371,7 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	if o.Preflight && frontRun != nil && o.CheckFrontKeys != nil {
 		// The front would fail its start on a keys file its loader refuses (HBEP-11).
 		if err := o.CheckFrontKeys(frontRun.Config, l.dir); err != nil {
-			return nil, fmt.Errorf("refusing to start: %w; fix the file with hpcburst keys or an edit, since the front would fail its start on it", err)
+			return nil, fmt.Errorf("refusing to start: %w", err)
 		}
 	}
 	if o.Preflight {

@@ -310,6 +310,17 @@ func ReloadFrontKeys(ctx context.Context, o ReloadOptions) ReloadResult {
 		r.NotRunning = true
 		return r
 	}
+	// A front that is not running (its supervisor gone, or held in its backoff with no process, or its process gone)
+	// reads the file at its next start: the command says so at once, never after the wait (HBEP-10).
+	if f0, _, err := openSupervisedFront(l); err != nil {
+		if errors.Is(err, errNoFront) {
+			r := unknown("%v", err)
+			r.NotRunning = true
+			return r
+		}
+	} else {
+		f0.h.Close()
+	}
 	addr := st.Ports.FrontHealthAddr()
 	deadline := time.Now().Add(o.Wait)
 	sleep := func() bool {
@@ -483,6 +494,11 @@ func RestartFront(ctx context.Context, o RestartFrontOptions) RestartFrontReport
 	}
 	logf(o.Log, "front (pid %d): SIGTERM sent; waiting up to %s for it to exit", old.PID, o.Grace)
 	if !waitExited(ctx, []*procHandle{f.h}, o.Grace) {
+		if ctx.Err() != nil {
+			// Interrupted within the grace: the front is stopping as on down, cutting its requests and closing its usage
+			// sink, and is never killed before its grace (HBEP-10); the supervisor starts it again.
+			return end(RestartUnknown, "interrupted while the front (pid %d) stops after SIGTERM: it was not killed, it stops as on down, and the supervisor starts it again", old.PID)
+		}
 		logf(o.Log, "front (pid %d) is still running %s after SIGTERM: sending SIGKILL", old.PID, o.Grace)
 		if _, err := signalHandle(f.h, syscall.SIGKILL); err != nil {
 			return end(RestartUnknown, "SIGKILL to the front (pid %d): %v", old.PID, err)

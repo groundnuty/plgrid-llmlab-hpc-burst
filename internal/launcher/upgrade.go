@@ -88,7 +88,7 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	// The front's keys file, before anything else is read or stopped (HBEP-11).
 	if st.FrontRun != nil && o.CheckFrontKeys != nil {
 		if err := o.CheckFrontKeys(st.FrontRun.Config, l.dir); err != nil {
-			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: %w; fix the file with hpcburst keys or an edit, since the front would fail its start on it", err)
+			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: %w", err)
 		}
 	}
 	sv, err := l.loadStoreVersion()

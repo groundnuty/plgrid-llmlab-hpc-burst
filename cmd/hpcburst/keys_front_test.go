@@ -332,7 +332,7 @@ func TestKeysAndRestartAgainstTheRealFront(t *testing.T) {
 		t.Fatalf("status reports the front as %+v", fe)
 	}
 	if res := r.cli("status", st, r.dir, "--no-api"); !strings.Contains(res.out, "front client "+r.client+": keyless 401") ||
-		!strings.Contains(res.out, "degraded: the keys file on disk was rejected; the front serves its last good set; a restart would fail until it is fixed") {
+		!strings.Contains(res.out, "degraded: the keys file on disk was rejected, the front serves its last good set, and a restart would fail until it is fixed") {
 		t.Errorf("status text:\n%s", res.out)
 	}
 	// restart front refuses to stop a front that serves its last good set.

@@ -109,7 +109,7 @@ type ClientProbe struct {
 // DegradedKeysRejected is EntryHealth.Degraded for a front whose /healthz states a lastError while a set
 // is still in force: the file on disk was rejected by a reload. The exit code stays 0, as for a failing
 // usage sink (the science agent's ruling of 29 Dec 2026; HBEP-11).
-const DegradedKeysRejected = "the keys file on disk was rejected; the front serves its last good set; a restart would fail until it is fixed"
+const DegradedKeysRejected = "the keys file on disk was rejected, the front serves its last good set, and a restart would fail until it is fixed"
 
 // checkFrontClient judges the front's client keys from its /healthz and probes its client port with no key
 // (HBEP-11, the launcher; #834, amended 2026-12-29), when the command gave the reader of the front's

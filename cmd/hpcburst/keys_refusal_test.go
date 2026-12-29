@@ -148,7 +148,8 @@ func TestUpgradeRefusesAKeysFileTheFrontsLoaderRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r := upgrade(); r.code != exitFail || !strings.Contains(r.err, "refusing to upgrade, nothing was stopped") ||
-		!strings.Contains(r.err, "the front's configuration fails the front's own loader") || strings.Contains(r.err, "store-version.json") {
+		!strings.Contains(r.err, "the front's configuration fails the front's own loader") || strings.Contains(r.err, "store-version.json") ||
+		strings.Contains(r.err, "hpcburst keys") {
 		t.Fatalf("upgrade with an unreadable configuration: exit %d, %q; want a refusal before the store's record", r.code, r.err)
 	}
 	for name, pid := range map[string]int{"k3s": k3s, "supervisor": sup} {

@@ -328,6 +328,34 @@ func TestRestartFrontKillsAFrontThatOutlivesItsGrace(t *testing.T) {
 	}
 }
 
+// TestRestartFrontInterruptedWithinItsGraceKillsNothing: a restart interrupted after its SIGTERM, within the
+// grace, never kills the front: it is stopping as on down (cutting its requests and closing its usage sink),
+// and the command ends unknown, saying so.
+func TestRestartFrontInterruptedWithinItsGraceKillsNothing(t *testing.T) {
+	f := frontFixture(t)
+	first := f.frontUp()
+	f.steer("ignore-term", "")
+	t.Cleanup(func() { f.unsteer("ignore-term") })
+	if err := syscall.Kill(first.Proc.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	stubborn := f.entryNamed(frontEntryName, "the stubborn front", func(e EntryRecord) bool {
+		return e.State == entryRunning && e.Proc != nil && e.Proc.PID != first.Proc.PID
+	})
+	awaitHealthy(t, f.st.Ports.FrontHealthAddr())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	rep := RestartFront(ctx, RestartFrontOptions{StateDir: f.l.dir, Grace: time.Minute, Wait: 30 * time.Second, Check: okCheck,
+		ClientAddr: func(string) (string, error) { return clientStub(t, http.StatusUnauthorized), nil }})
+	if rep.Outcome != RestartUnknown || rep.Killed || !strings.Contains(rep.Detail, "it was not killed") {
+		t.Fatalf("an interrupted restart: %+v", rep)
+	}
+	if syscall.Kill(stubborn.Proc.PID, 0) != nil {
+		t.Errorf("the front (pid %d) was killed by an interrupted restart", stubborn.Proc.PID)
+	}
+	_ = syscall.Kill(stubborn.Proc.PID, syscall.SIGKILL)
+}
+
 // TestRestartFrontReportsAFrontThatCrashesAtStart: the supervisor's record shows the new front exited again
 // after the command's signal: exit 1, naming that last exit.
 func TestRestartFrontReportsAFrontThatCrashesAtStart(t *testing.T) {
@@ -436,6 +464,19 @@ func TestReloadWithNoFrontRunning(t *testing.T) {
 	res := ReloadFrontKeys(context.Background(), ReloadOptions{StateDir: filepath.Join(shortDir(t), "st"), SHA256: "aa"})
 	if res.Outcome != ReloadUnknown || !res.NotRunning || time.Since(start) > 5*time.Second {
 		t.Fatalf("reload with no host: %+v after %s", res, time.Since(start))
+	}
+	// A front held in its backoff with no process is not running: said at once, never after the wait.
+	b := newSupervisedFakeHost(t)
+	b.st.FrontRun = &FrontRunConfig{Binary: "/opt/hpcburst-front", Config: "/etc/hb/front.json"}
+	if err := b.l.saveState(b.st); err != nil {
+		t.Fatal(err)
+	}
+	b.writeSupervisorFile(b.supRec, EntryRecord{Name: "front", Health: b.health, State: entryBackoff, Restarts: 4,
+		LastExit: &ExitRecord{Code: 1, Detail: "exit status 1", At: time.Now().UTC()}})
+	start = time.Now()
+	if res := ReloadFrontKeys(context.Background(), ReloadOptions{StateDir: b.l.dir, SHA256: "aa"}); res.Outcome != ReloadUnknown || !res.NotRunning ||
+		time.Since(start) > 5*time.Second || len(b.f.signals()) != 0 {
+		t.Fatalf("reload with the front in its backoff: %+v after %s", res, time.Since(start))
 	}
 	s := newSupervisedFakeHost(t)
 	if res := ReloadFrontKeys(context.Background(), ReloadOptions{StateDir: s.l.dir, SHA256: "aa"}); res.Outcome != ReloadUnknown || !res.NotRunning {

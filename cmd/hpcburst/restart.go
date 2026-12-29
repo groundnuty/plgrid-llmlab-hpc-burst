@@ -123,7 +123,7 @@ func frontKeysCheck(strict bool) func(config, stateDir string) error {
 			return nil
 		}
 		if _, err := front.ReadClientKeys(launcher.ResolveKeysFile(stateDir, cfg.ClientKeysFile)); err != nil {
-			return fmt.Errorf("the front's client keys file fails the front's loader: %w", err)
+			return fmt.Errorf("the front's client keys file fails the front's loader: %w; fix the file with hpcburst keys or an edit, since the front would fail its start on it", err)
 		}
 		return nil
 	}
