@@ -13,6 +13,7 @@ type tokKind int
 const (
 	tokWord tokKind = iota
 	tokAnd
+	tokOr // "||", only in a line sh -c runs (parseShLine)
 	tokRedirect
 )
 
@@ -27,6 +28,8 @@ type simpleCmd struct {
 	words      []string
 	redirect   string
 	redirected bool
+	// or says the operator before this command is "||" (a line sh -c runs); else it is "&&", or it is the first.
+	or bool
 }
 
 // callWords are the words as the call log shows them: the redirection is part
@@ -55,7 +58,10 @@ func opEnds(line string, i int) bool { return i >= len(line) || line[i] == ' ' }
 
 // tokenize splits a line into words and the operators "&&" and ">". An
 // operator counts only when it stands alone and is not quoted.
-func tokenize(line string) ([]token, error) {
+func tokenize(line string) ([]token, error) { return tokenizeOpts(line, false) }
+
+// tokenizeOpts is tokenize, with "||" an operator when allowOr is set.
+func tokenizeOpts(line string, allowOr bool) ([]token, error) {
 	var toks []token
 	var cur strings.Builder
 	inWord, inQuote := false, false
@@ -93,6 +99,9 @@ func tokenize(line string) ([]token, error) {
 			inWord = true
 		case c == '&' && !inWord && strings.HasPrefix(line[i:], "&&") && opEnds(line, i+2):
 			toks = append(toks, token{kind: tokAnd})
+			i++
+		case c == '|' && allowOr && !inWord && strings.HasPrefix(line[i:], "||") && opEnds(line, i+2):
+			toks = append(toks, token{kind: tokOr})
 			i++
 		case c == '>' && !inWord && opEnds(line, i+1):
 			toks = append(toks, token{kind: tokRedirect})
@@ -153,8 +162,13 @@ func doubleQuoted(line string, i int, cur *strings.Builder) (int, error) {
 }
 
 // parseLine reads a line into simple commands. An empty line is no commands.
-func parseLine(line string) ([]simpleCmd, error) {
-	toks, err := tokenize(line)
+func parseLine(line string) ([]simpleCmd, error) { return parseLineOpts(line, false) }
+
+// parseShLine reads a line sh -c runs: parseLine's grammar and "||", each command marked with the operator before it.
+func parseShLine(line string) ([]simpleCmd, error) { return parseLineOpts(line, true) }
+
+func parseLineOpts(line string, allowOr bool) ([]simpleCmd, error) {
+	toks, err := tokenizeOpts(line, allowOr)
 	if err != nil {
 		return nil, err
 	}
@@ -181,10 +195,11 @@ func parseLine(line string) ([]simpleCmd, error) {
 			}
 			cur.redirect, cur.redirected = toks[i+1].text, true
 			i++
-		case tokAnd:
+		case tokAnd, tokOr:
 			if err := finish(); err != nil {
 				return nil, err
 			}
+			cur.or = t.kind == tokOr
 		}
 	}
 	if len(toks) == 0 {

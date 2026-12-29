@@ -10,7 +10,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -32,6 +31,12 @@ const (
 	stagedLockBusy    = 75
 	flockUnsupported  = 65
 	flockNoLocksAvail = 71
+	flockNoInput      = 66 // EX_NOINPUT: the lock file can't be opened
+	flockCantCreate   = 73 // EX_CANTCREAT: nor created
+	// The locked line's own exits for "nothing was removed": the copy is not the one listed (3), or an orphan record's
+	// image is there now (4). The removal's own failures exit otherwise.
+	stagedCopyChanged = 3
+	stagedImageThere  = 4
 )
 
 // The staging layout's names (pkg/agentapi, layout.go).
@@ -108,17 +113,21 @@ func parseEpoch(s string) (time.Time, error) {
 	return time.Unix(n, ns).UTC(), nil
 }
 
-// dirStampsLine prints the time of every directory below checkpoints/ from the revision's depth, in find's order.
+// dirStampsLine prints the time of every directory below checkpoints/ two levels under a revision directory or
+// deeper, in find's order.
 func dirStampsLine(dir string) string {
-	return fmt.Sprintf("find %s -mindepth 3 -type d -printf '%%T@ %%P\\n'", dir)
+	return fmt.Sprintf("find %s -mindepth 5 -type d -printf '%%T@ %%P\\n'", dir)
 }
 
-// treeStampLine prints the time of every directory in one checkpoint, in find's order, each followed by a comma:
-// the form a checkpoint's stamp takes (dirStamps).
-func treeStampLine(abs string) string { return "find " + abs + " -type d -printf %T@," }
+// treeStampLine prints one checkpoint's stamp: the time of each top-level entry but the lock, then of each directory
+// two levels down or deeper, in find's order, each followed by a comma.
+func treeStampLine(abs string) string {
+	return "find " + abs + " -mindepth 1 -maxdepth 1 ! -name " + agentapi.CheckpointLockName + " -printf %T@, && find " +
+		abs + " -mindepth 2 -type d -printf %T@,"
+}
 
-// dirStamps is each revision directory's stamp (treeStampLine's output) from one listing of checkpoints/. A missing
-// checkpoints/ is no stamps.
+// dirStamps is the deep part of each revision directory's stamp (treeStampLine's second find) from one listing of
+// checkpoints/. A missing checkpoints/ is no stamps.
 func (b *Batch) dirStamps(ctx context.Context, dir string) (map[string]string, error) {
 	res, err := b.runStaging(ctx, dirStampsLine(dir))
 	if err != nil {
@@ -251,12 +260,20 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 			}
 		}
 	}
-	// A checkpoint's stamp is the time of every directory in it, in find's own order, each followed by a comma: an
-	// agent stages a file under the checkpoint's lock by a temporary name renamed into place in the file's own
-	// directory, so a re-stage anywhere in it moves one of them.
-	treeStamps, err := b.dirStamps(ctx, s+"/"+agentapi.CheckpointsDir)
+	// A checkpoint's stamp (treeStampLine) is the time of each of its top-level entries but the lock, then of each
+	// directory below them, in find's own order, each followed by a comma. An agent stages a file under the
+	// checkpoint's lock by a temporary name renamed into place in the file's own directory, so a re-stage anywhere in
+	// it moves one of them: a top-level file's own time, or its directory's. The revision directory's own time is
+	// not in it: flock creating a missing lock file there moves it.
+	deepStamps, err := b.dirStamps(ctx, s+"/"+agentapi.CheckpointsDir)
 	if err != nil {
 		return nil, err
+	}
+	topStamps := map[string]string{}
+	for _, e := range ckpts {
+		if parts := strings.Split(e.rel, "/"); len(parts) == 4 && parts[3] != agentapi.CheckpointLockName {
+			topStamps[strings.Join(parts[:3], "/")] += e.stamp + ","
+		}
 	}
 	revNames := make([]string, 0, len(revs))
 	for r := range revs {
@@ -275,7 +292,7 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 			// Only its lock: a pruned checkpoint whose directory the agent's lock keeps. No item.
 		default:
 			add(provider.StagedItem{Kind: provider.StagedCheckpoint, Path: rel, Key: repo + "@" + rev, Repository: repo, Revision: rev,
-				StagedAt: e.mtime, Stamp: treeStamps[r], StampPath: rel})
+				StagedAt: e.mtime, Stamp: topStamps[r] + deepStamps[r], StampPath: rel})
 		}
 	}
 
@@ -464,14 +481,8 @@ func (b *Batch) RemoveStaged(ctx context.Context, it provider.StagedItem) error 
 			"find "+abs+" -mindepth 1 -maxdepth 1 ! -name "+agentapi.CheckpointLockName+" -exec rm -rf \"{}\" +")
 	case provider.StagedSidecar:
 		img := s + "/" + agentapi.StagedImagePath(it.Digest, it.ImageFormat)
-		err := b.underLock(ctx, s, it, s+"/"+agentapi.StagedImageLockPath(it.Digest), "test ! -e "+img+" && rm -f "+abs)
-		var exit *stagedExit
-		if errors.As(err, &exit) && exit.code == 1 {
-			if t, err := b.runStaging(ctx, "test -e "+img); err == nil && t.ExitCode == 0 {
-				return fmt.Errorf("%w: its image is there now", provider.ErrStagedChanged)
-			}
-		}
-		return err
+		return b.underLock(ctx, s, it, s+"/"+agentapi.StagedImageLockPath(it.Digest),
+			fmt.Sprintf("test ! -e %s || exit %d && rm -f %s", img, stagedImageThere, abs))
 	case provider.StagedAside:
 		return b.removeAside(ctx, abs)
 	case provider.StagedBuild:
@@ -508,8 +519,8 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 	}
 	abs := staging + "/" + it.Path
 	// Its time as listed, and its disk use as listed (du's own line: the KiB, a tab, the path as named).
-	check := fmt.Sprintf(`test "$(%s)" = %s && test "$(du -sk %s)" = "%d`+"\t"+`%s"`,
-		stampLine(it, stampAbs), it.Stamp, abs, it.SizeKiB, abs)
+	check := fmt.Sprintf(`test "$(%s)" = %s || exit %d && test "$(du -sk %s)" = "%d`+"\t"+`%s" || exit %d`,
+		stampLine(it, stampAbs), it.Stamp, stagedCopyChanged, abs, it.SizeKiB, abs, stagedCopyChanged)
 	cmd := fmt.Sprintf("flock -E %d -w %d %s sh -c '%s && %s'", stagedLockBusy, stagedLockWait, lock, check, line)
 	res, err := b.runStaging(ctx, cmd)
 	if err != nil {
@@ -522,14 +533,15 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 		return provider.ErrStagedLocked
 	case res.ExitCode == flockUnsupported, res.ExitCode == flockNoLocksAvail:
 		return provider.ErrStagedNoLock
+	case res.ExitCode == stagedCopyChanged:
+		return fmt.Errorf("%w: its time or disk use under the lock is not the one listed", provider.ErrStagedChanged)
+	case res.ExitCode == stagedImageThere:
+		return fmt.Errorf("%w: its image is there now", provider.ErrStagedChanged)
+	case res.ExitCode == flockNoInput, res.ExitCode == flockCantCreate:
+		return fmt.Errorf("remove under the agent's lock: flock can't open the lock file: exit %d", res.ExitCode)
 	}
-	if t, found, err := b.stagedStamp(ctx, it, stampAbs); err == nil && (!found || t != it.Stamp) {
-		return fmt.Errorf("%w: its time under the lock is not the one listed", provider.ErrStagedChanged)
-	}
-	if res, err := b.runStaging(ctx, "du -sk "+abs); err == nil && (res.ExitCode != 0 || !strings.HasPrefix(string(res.Stdout), strconv.FormatInt(it.SizeKiB, 10)+"\t")) {
-		return fmt.Errorf("%w: its disk use under the lock is not the one listed", provider.ErrStagedChanged)
-	}
-	return &stagedExit{code: res.ExitCode}
+	// The removal itself failed, possibly part way: not "changed", which promises nothing was removed.
+	return fmt.Errorf("remove under the agent's lock: the removal failed: %w", &stagedExit{code: res.ExitCode})
 }
 
 // stampForm is find's %T@: seconds since the epoch, with a fraction; treeStampForm a checkpoint's list of them.
@@ -564,18 +576,6 @@ func stampPath(staging string, it provider.StagedItem) (string, error) {
 		return "", fmt.Errorf("%w: the item's stamp is not of the item or its record", provider.ErrInvalidRequest)
 	}
 	return staging + "/" + it.StampPath, nil
-}
-
-// stagedStamp is an item's stamp as stampLine prints it now; found is false when its entry isn't there.
-func (b *Batch) stagedStamp(ctx context.Context, it provider.StagedItem, abs string) (string, bool, error) {
-	res, err := b.runStaging(ctx, stampLine(it, abs))
-	if err != nil {
-		return "", false, err
-	}
-	if res.ExitCode != 0 {
-		return "", false, nil
-	}
-	return strings.TrimRight(string(res.Stdout), "\n"), true, nil
 }
 
 // removeAside makes an aside copy writable and removes it.

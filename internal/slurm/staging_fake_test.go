@@ -420,6 +420,16 @@ func TestRemoveStagedImagesLocksAndRefusals(t *testing.T) {
 		t.Fatal("the image went under a held lock or with no locks")
 	}
 	orphan := listed(t, r, "images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif.sha256")
+	r.plat.HoldLock(stRoot + "/images/.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.lock")
+	if err := r.batch.RemoveStaged(context.Background(), orphan); !errors.Is(err, provider.ErrStagedLocked) {
+		t.Fatalf("an orphan record under its image's held lock: %v, want ErrStagedLocked", err)
+	}
+	r.plat.ReleaseLock(stRoot + "/images/.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.lock")
+	r.plat.SetFlockUnsupported(fakeslurm.FlockENOSYS)
+	if err := r.batch.RemoveStaged(context.Background(), orphan); !errors.Is(err, provider.ErrStagedNoLock) {
+		t.Fatalf("an orphan record without flock support: %v, want ErrStagedNoLock", err)
+	}
+	r.plat.SetFlockUnsupported(fakeslurm.FlockOK)
 	if err := r.batch.RemoveStaged(context.Background(), orphan); err != nil {
 		t.Fatalf("an orphan record: %v", err)
 	}
@@ -427,27 +437,86 @@ func TestRemoveStagedImagesLocksAndRefusals(t *testing.T) {
 		t.Error("the orphan record is still there")
 	}
 	n := len(r.plat.Calls())
-	bad := provider.StagedItem{Kind: provider.StagedAllocation, Tag: "../../x", Key: "../../x", Path: "alloc/../../x", SizeKiB: 1}
-	if err := r.batch.RemoveStaged(context.Background(), bad); !errors.Is(err, provider.ErrInvalidRequest) {
-		t.Fatalf("a tag outside the form: %v, want ErrInvalidRequest", err)
+	for _, tag := range []string{"../../x", "not-a-tag"} {
+		bad := provider.StagedItem{Kind: provider.StagedAllocation, Tag: tag, Key: tag, Path: "alloc/" + tag, SizeKiB: 1}
+		if err := r.batch.RemoveStaged(context.Background(), bad); !errors.Is(err, provider.ErrInvalidRequest) {
+			t.Fatalf("tag %q outside the form: %v, want ErrInvalidRequest", tag, err)
+		}
 	}
 	if len(r.plat.Calls()) != n {
 		t.Errorf("a refused item ran %d commands, want none", len(r.plat.Calls())-n)
 	}
 }
 
-// A checkpoint file named outside the safe characters (a Hub name with + or @) is removed with its checkpoint: no
-// file name reaches the command line.
+// A checkpoint file named in shell syntax (a space, a quote, parentheses, a semicolon, a dollar) is removed with its
+// checkpoint: no file name reaches the command line (the fake refuses such a line, as a real shell would misread it).
 func TestStagedNamesOutsideTheSafeCharacters(t *testing.T) {
 	r := stagedTreeRig(t)
 	rel := "checkpoints/org/model/" + stRev
-	if err := r.plat.WriteFile(stRoot+"/"+rel+"/weights+v2@final.bin", make([]byte, 10), 0o644); err != nil {
+	odd := "weights v2's (final);$x.bin" // a space, a quote, parentheses, a semicolon and a dollar: shell syntax
+	if err := r.plat.WriteFile(stRoot+"/"+rel+"/"+odd, make([]byte, 10), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.batch.RemoveStaged(context.Background(), listed(t, r, rel)); err != nil {
-		t.Fatalf("a checkpoint with a + and @ file name: %v", err)
+		t.Fatalf("a checkpoint with a file name in shell syntax: %v", err)
 	}
-	if _, ok := r.plat.Files()[stRoot+"/"+rel+"/weights+v2@final.bin"]; ok {
-		t.Error("the file named outside the safe characters is still there")
+	if _, ok := r.plat.Files()[stRoot+"/"+rel+"/"+odd]; ok {
+		t.Error("the file named in shell syntax is still there")
+	}
+}
+
+// A checkpoint with no lock file yet (staged by older code) is removed: flock creating the lock moves the revision
+// directory's time, which the stamp leaves out. It fails a stamp that includes the revision directory's own time.
+func TestRemoveStagedACheckpointWithNoLockFileYet(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/nolock/" + stRev
+	if err := r.plat.WriteFile(stRoot+"/"+rel+"/model.safetensors", make([]byte, 3000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	it := listed(t, r, rel)
+	r.clock.Advance(time.Minute)
+	if err := r.batch.RemoveStaged(context.Background(), it); err != nil {
+		t.Fatalf("a checkpoint with no lock file: %v", err)
+	}
+	files := r.plat.Files()
+	if _, ok := files[stRoot+"/"+rel+"/model.safetensors"]; ok {
+		t.Error("the checkpoint's file is still there")
+	}
+	if _, ok := files[stRoot+"/"+rel+"/.hpcburst-stage.lock"]; !ok {
+		t.Error("flock left no lock file")
+	}
+}
+
+// A removal that fails part way, or a lock file flock can't open, is a failure, never "changed" (which promises
+// nothing was removed). It fails an implementation that reads every non-zero exit as a copy that changed.
+func TestRemoveStagedAFailureIsNotChanged(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	it := listed(t, r, rel)
+	run := func(line string) {
+		t.Helper()
+		if res, err := r.runner.Run(context.Background(), slurm.Command{Line: line}); err != nil || res.ExitCode != 0 {
+			t.Fatalf("%s: %v", line, err)
+		}
+	}
+	run("chmod 555 " + stRoot + "/" + rel + "/original") // holds a file: rm -rf through it fails
+	err := r.batch.RemoveStaged(context.Background(), it)
+	if err == nil || errors.Is(err, provider.ErrStagedChanged) || errors.Is(err, provider.ErrStagedLocked) {
+		t.Fatalf("a removal that fails part way: %v, want a failure that is not ErrStagedChanged", err)
+	}
+	img := listed(t, r, "images/"+stHex+".sif")
+	if err := r.plat.MkdirAll(stRoot+"/images/x", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run("rm -f " + stRoot + "/images/." + stHex + ".lock")
+	if err := r.plat.MkdirAll(stRoot+"/images/."+stHex+".lock", 0o755); err != nil {
+		t.Fatal(err) // a directory where the lock file goes: flock can't open it
+	}
+	err = r.batch.RemoveStaged(context.Background(), img)
+	if err == nil || errors.Is(err, provider.ErrStagedChanged) || errors.Is(err, provider.ErrStagedNoLock) {
+		t.Fatalf("a lock file flock can't open: %v, want a failure", err)
+	}
+	if _, ok := r.plat.Files()[stRoot+"/images/"+stHex+".sif"]; !ok {
+		t.Error("the image went without its lock")
 	}
 }

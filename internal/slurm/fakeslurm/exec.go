@@ -26,11 +26,13 @@ type shell struct {
 	// outlives the lock, is bound by them (srun.go).
 	ctx     context.Context
 	timeout time.Duration
-	now     time.Time
-	umask   fs.FileMode
-	stdin   []byte
-	stdout  bytes.Buffer
-	stderr  bytes.Buffer
+	// exited is set by "exit N" in a line sh -c runs, which then ends.
+	exited bool
+	now    time.Time
+	umask  fs.FileMode
+	stdin  []byte
+	stdout bytes.Buffer
+	stderr bytes.Buffer
 	// runErr is a runner error that a command decided on after it had done
 	// its work (a lost sbatch reply); the line then returns it with no result.
 	runErr error
@@ -71,6 +73,7 @@ var commands = map[string]command{
 func init() {
 	commands["flock"] = (*shell).flock
 	commands["sh"] = (*shell).shC
+	commands["exit"] = (*shell).exit
 }
 
 // execLine runs the commands of one line with mu held (srun lets go of it

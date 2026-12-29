@@ -22,7 +22,7 @@ func TestFakeStaged(t *testing.T) {
 	for _, it := range []provider.StagedItem{img, ck, un} {
 		b.PutStaged(it)
 	}
-	for _, p := range []string{"alloc/hb-x-0123456789ab/credential", "agent/dd/hb-agent"} {
+	for _, p := range []string{"alloc/hb-x-0123456789ab/credential", "alloc/stray/x", "agent/dd/hb-agent"} {
 		if err := b.EnsureFile(ctx, file(p, "example", 0o600)); err != nil {
 			t.Fatal(err)
 		}
@@ -36,7 +36,7 @@ func TestFakeStaged(t *testing.T) {
 		kinds[it.Path] = it.Kind
 	}
 	for p, k := range map[string]provider.StagedKind{"images/x.sif": provider.StagedImage, "checkpoints/o/n/r": provider.StagedCheckpoint,
-		"images/.tmp-x": provider.StagedUnrecognised, "alloc/hb-x-0123456789ab": provider.StagedAllocation, "agent/dd": provider.StagedBuild} {
+		"images/.tmp-x": provider.StagedUnrecognised, "alloc/hb-x-0123456789ab": provider.StagedAllocation, "alloc/stray": provider.StagedUnrecognised, "agent/dd": provider.StagedBuild} {
 		if kinds[p] != k {
 			t.Errorf("%s listed as %q, want %q", p, kinds[p], k)
 		}

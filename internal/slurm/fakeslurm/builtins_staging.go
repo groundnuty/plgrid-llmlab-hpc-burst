@@ -234,23 +234,42 @@ func (sh *shell) flock(args []string) int {
 	return sh.runWords(args[3:])
 }
 
-// shC is "sh -c '<line>'": the line, in the fake's grammar, run in this shell: its commands in order, the first
-// that exits non-zero ending it.
+// shC is "sh -c '<line>'": the line, in the fake's grammar with "||" too, run in this shell left to right as sh
+// does: a command after "&&" runs when the last status is 0, one after "||" when it is not, and "exit N" ends the
+// line with N.
 func (sh *shell) shC(args []string) int {
 	if len(args) != 2 || args[0] != "-c" {
 		return sh.fail(2, "sh: the fake supports only: sh -c '<line>'")
 	}
-	cmds, err := parseLine(args[1])
+	cmds, err := parseShLine(args[1])
 	if err != nil {
 		return sh.fail(2, "sh: %v", err)
 	}
 	code := 0
-	for _, c := range cmds {
-		if code = sh.run(c); code != 0 || sh.runErr != nil {
+	for i, c := range cmds {
+		if i > 0 && (c.or == (code == 0)) {
+			continue // "&&" after a failure, or "||" after a success
+		}
+		code = sh.run(c)
+		if sh.runErr != nil || sh.exited {
+			sh.exited = false
 			return code
 		}
 	}
 	return code
+}
+
+// exit is "exit N": it ends the line sh -c runs with N.
+func (sh *shell) exit(args []string) int {
+	if len(args) != 1 {
+		return sh.fail(2, "exit: the fake supports only: exit N")
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 0 || n > 255 {
+		return sh.fail(2, "exit: %s: numeric argument required", args[0])
+	}
+	sh.exited = true
+	return n
 }
 
 // runWords runs a command given as words, as flock runs its command.

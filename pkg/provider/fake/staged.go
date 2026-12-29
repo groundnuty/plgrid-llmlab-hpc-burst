@@ -78,6 +78,9 @@ func (b *Batch) stagedLocked() []provider.StagedItem {
 		switch parts[0] {
 		case "alloc":
 			it = provider.StagedItem{Kind: provider.StagedAllocation, Path: "alloc/" + parts[1], Key: parts[1], Tag: parts[1]}
+			if !agentapi.IsTag(parts[1]) {
+				it = provider.StagedItem{Kind: provider.StagedUnrecognised, Path: "alloc/" + parts[1], Key: "alloc/" + parts[1]}
+			}
 		case provider.BuildAgent, provider.BuildFrpc, provider.BuildEnvoy:
 			it = provider.StagedItem{Kind: provider.StagedBuild, Path: parts[0] + "/" + parts[1], Key: parts[0] + "/" + parts[1], BuildKind: parts[0], Digest: parts[1]}
 		default:

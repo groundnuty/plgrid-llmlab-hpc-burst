@@ -401,3 +401,25 @@ func TestSubstitutionComparesATime(t *testing.T) {
 		t.Error("not removed on the time listed")
 	}
 }
+
+// A line sh -c runs takes "||" and "exit N" as sh does, left to right: the staging prune's locked line exits 3 when
+// the copy is not the one listed, and runs its removal otherwise. A top-level line still refuses "||".
+func TestShCOrAndExit(t *testing.T) {
+	r := newRig(t, Config{})
+	r.p.WriteFile("/s/f", []byte("x"), 0o600)
+	if _, _, code := r.run(`sh -c 'test a = b || exit 3 && rm -f /s/f'`); code != 3 {
+		t.Errorf("a failed comparison: exit %d, want 3", code)
+	}
+	if _, ok := r.p.Files()["/s/f"]; !ok {
+		t.Fatal("removed after a failed comparison")
+	}
+	if _, _, code := r.run(`sh -c 'test a = a || exit 3 && rm -f /s/f'`); code != 0 {
+		t.Errorf("a passed comparison: exit %d, want 0", code)
+	}
+	if _, ok := r.p.Files()["/s/f"]; ok {
+		t.Error("not removed after a passed comparison")
+	}
+	if _, err := parseLine("a || b"); err == nil {
+		t.Error("a top-level line took ||")
+	}
+}
