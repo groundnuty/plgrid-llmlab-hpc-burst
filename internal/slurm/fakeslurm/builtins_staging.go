@@ -21,6 +21,8 @@ func (sh *shell) find(args []string) int {
 	}
 	start, rest := args[0], args[1:]
 	minDepth, maxDepth, typ, format := 0, -1, "", "%p\\n"
+	var notName string
+	var exec []string // "-exec rm -rf {} +": the entries found are removed instead of printed
 	for len(rest) > 0 {
 		if len(rest) < 2 {
 			return sh.fail(2, "find: the fake supports only: find <path> [-mindepth N] [-maxdepth N] [-type d|f] [-printf FORMAT]")
@@ -43,6 +45,16 @@ func (sh *shell) find(args []string) int {
 			typ = rest[1]
 		case "-printf":
 			format = rest[1]
+		case "!":
+			if len(rest) < 3 || rest[1] != "-name" {
+				return sh.fail(2, "find: the fake supports only: ! -name NAME")
+			}
+			notName, rest = rest[2], rest[1:]
+		case "-exec":
+			if len(rest) < 5 || rest[1] != "rm" || rest[2] != "-rf" || rest[3] != "{}" || rest[4] != "+" {
+				return sh.fail(2, "find: the fake supports only: -exec rm -rf {} +")
+			}
+			exec, rest = rest[1:4], rest[3:]
 		default:
 			return sh.fail(2, "find: the fake supports only: find <path> [-mindepth N] [-maxdepth N] [-type d|f] [-printf FORMAT]")
 		}
@@ -53,16 +65,21 @@ func (sh *shell) find(args []string) int {
 	if _, ok := fsys.entry(root); !ok {
 		return sh.fail(1, "find: '%s': No such file or directory", start)
 	}
+	var matched []string
 	var walk func(p, rel string, depth int)
 	walk = func(p, rel string, depth int) {
 		e, ok := fsys.entry(p)
 		if !ok {
 			return
 		}
-		if depth >= minDepth && (typ == "" || (typ == "d") == e.dir) {
+		if depth >= minDepth && (typ == "" || (typ == "d") == e.dir) && (notName == "" || path.Base(p) != notName) {
 			named := start
 			if rel != "" {
 				named = strings.TrimSuffix(start, "/") + "/" + rel
+			}
+			if exec != nil {
+				matched = append(matched, p)
+				return // removed, so not descended into
 			}
 			sh.out("%s", findFormat(format, e, rel, path.Base(p), named))
 		}
@@ -77,7 +94,13 @@ func (sh *shell) find(args []string) int {
 		}
 	}
 	walk(root, "", 0)
-	return 0
+	code := 0
+	for _, p := range matched {
+		if err := fsys.removeTree(p); err != nil {
+			code = sh.fail(1, "rm: cannot remove '%s': %v", p, err)
+		}
+	}
+	return code
 }
 
 func findFormat(format string, e fsEntry, rel, base, named string) string {
@@ -172,7 +195,8 @@ func (sh *shell) du(args []string) int {
 // flock is "flock [-E CODE] -w SECONDS <file> <command> [args...]": it creates the lock file when it is missing,
 // as flock(1) does, and runs the command with the lock taken. A lock another holder has (Platform.HoldLock) is a
 // wait that runs out: the exit is CODE, 1 by default. Where flock is unsupported (SetFlockUnsupported), it fails
-// at once with "Function not implemented", exit 1, and runs nothing.
+// at once as util-linux flock does: ENOSYS exit 65, ENOLCK exit 71; a lock file it can't open, exit 66. It runs
+// nothing then. In run mode it takes no real lock: a stand-in runs no agent beside a prune.
 func (sh *shell) flock(args []string) int {
 	code := 1
 	if len(args) >= 2 && args[0] == "-E" {
@@ -192,14 +216,17 @@ func (sh *shell) flock(args []string) int {
 	fsys := sh.p.fs
 	if !fsys.isFile(name) {
 		if fsys.isDir(name) || !fsys.isDir(path.Dir(name)) {
-			return sh.fail(1, "flock: cannot open lock file %s: No such file or directory", args[2])
+			return sh.fail(66, "flock: cannot open lock file %s: No such file or directory", args[2]) // EX_NOINPUT
 		}
 		if err := fsys.write(name, nil, sh.fileMode(), sh.s.user); err != nil {
-			return sh.fail(1, "flock: cannot open lock file %s: %v", args[2], err)
+			return sh.fail(66, "flock: cannot open lock file %s: %v", args[2], err)
 		}
 	}
-	if sh.p.flockUnsupported {
-		return sh.fail(1, "flock: %s: Function not implemented", args[2])
+	switch sh.p.flockUnsupported {
+	case FlockENOSYS:
+		return sh.fail(65, "flock: %s: Function not implemented", args[2]) // EX_DATAERR, as util-linux
+	case FlockENOLCK:
+		return sh.fail(71, "flock: %s: No locks available", args[2]) // EX_OSERR
 	}
 	if sh.p.locks[name] {
 		return code

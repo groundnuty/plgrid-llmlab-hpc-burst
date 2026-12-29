@@ -24,10 +24,14 @@ import (
 )
 
 // stagedLockWait is how long a removal waits for the agent's lock (flock -w), and stagedLockBusy the exit flock gives
-// when the wait runs out (-E), told apart from its other failures.
+// when the wait runs out (-E), told apart from its other failures. util-linux flock exits EX_DATAERR (65) when flock(2)
+// fails with ENOSYS or EOPNOTSUPP and EX_OSERR (71) with ENOLCK: the errors the agent stages without a lock on
+// (internal/agent/stage/lock.go, flockUnsupported), told by the exit, never by a message in the login node's locale.
 const (
-	stagedLockWait = 30
-	stagedLockBusy = 75
+	stagedLockWait    = 30
+	stagedLockBusy    = 75
+	flockUnsupported  = 65
+	flockNoLocksAvail = 71
 )
 
 // The staging layout's names (pkg/agentapi, layout.go).
@@ -50,6 +54,9 @@ type foundEntry struct {
 	mtime time.Time
 	stamp string // the modification time as find printed it
 	rel   string
+	// other is an entry that is neither a directory nor a regular file (a symbolic link, a FIFO ...): never an item
+	// of the layout, so listed unrecognised.
+	other bool
 }
 
 // parseFound reads findLine's output. A line it can't read is an error: the listing is then not read.
@@ -63,7 +70,7 @@ func parseFound(out []byte) ([]foundEntry, error) {
 			continue
 		}
 		f := strings.SplitN(line, " ", 4)
-		if len(f) != 4 || (f[0] != "d" && f[0] != "f") {
+		if len(f) != 4 || len(f[0]) != 1 {
 			return nil, fmt.Errorf("a listing line has %d fields", len(f))
 		}
 		size, err := strconv.ParseInt(f[1], 10, 64)
@@ -74,7 +81,7 @@ func parseFound(out []byte) ([]foundEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		es = append(es, foundEntry{dir: f[0] == "d", size: size, mtime: t, stamp: f[2], rel: f[3]})
+		es = append(es, foundEntry{dir: f[0] == "d", other: f[0] != "d" && f[0] != "f", size: size, mtime: t, stamp: f[2], rel: f[3]})
 	}
 	return es, sc.Err()
 }
@@ -181,10 +188,10 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 		return nil, err
 	}
 	sidecars := map[string]foundEntry{}
-	images := map[string]bool{}
+	images := map[string]bool{} // "<hex>.sif" for a SIF file, "<hex>.sandbox" for a sandbox directory
 	for _, e := range imgs {
-		if m := stagedImageName.FindStringSubmatch(e.rel); m != nil {
-			images[m[1]] = true
+		if m := stagedImageName.FindStringSubmatch(e.rel); m != nil && (m[2] == "sandbox") == e.dir {
+			images[e.rel] = true
 		}
 		if m := stagedSidecar.FindStringSubmatch(e.rel); m != nil && !e.dir {
 			sidecars[e.rel] = e
@@ -193,6 +200,8 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 	for _, e := range imgs {
 		rel := agentapi.ImagesDir + "/" + e.rel
 		switch m := stagedImageName.FindStringSubmatch(e.rel); {
+		case e.other:
+			add(provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime})
 		case m != nil && (m[2] == "sandbox") == e.dir:
 			format := agentapi.ImageFormatSIF
 			sidecar := e.rel + ".sha256"
@@ -207,8 +216,8 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 				StagedAt: at, Stamp: stamp, StampPath: stampPath})
 		case stagedSidecar.MatchString(e.rel) && !e.dir:
 			m := stagedSidecar.FindStringSubmatch(e.rel)
-			if images[m[1]] {
-				continue // the record of an image listed above
+			if images[strings.TrimSuffix(strings.TrimSuffix(e.rel, ".sha256"), ".manifest")] {
+				continue // the record of an image listed above, of its own format
 			}
 			format := agentapi.ImageFormatSIF
 			if strings.HasPrefix(m[2], "sandbox") {
@@ -291,7 +300,7 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 	}
 	for _, e := range allocs {
 		rel := "alloc/" + e.rel
-		if e.dir && CheckValue("tag", e.rel) == nil && !strings.Contains(e.rel, "..") {
+		if e.dir && agentapi.IsTag(e.rel) {
 			add(provider.StagedItem{Kind: provider.StagedAllocation, Path: rel, Key: e.rel, Tag: e.rel, StagedAt: e.mtime})
 		} else {
 			add(provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime})
@@ -305,39 +314,55 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 	return items, nil
 }
 
-// stagedSizes fills each item's SizeKiB from one du -sk of every item's path. An item that went between the listing
-// and du keeps -1.
+// stagedSizes fills each item's SizeKiB from du -sk of the items' paths, as few commands as keep each line under
+// stagedDuLine bytes (a long line is refused by the login node's exec). An item whose path is outside the safe
+// characters (an unrecognised one) is not measured, nor one that went between the listing and du: both keep -1.
 func (b *Batch) stagedSizes(ctx context.Context, staging string, items []provider.StagedItem) error {
-	if len(items) == 0 {
-		return nil
-	}
-	args := make([]string, len(items))
-	for i := range items {
-		items[i].SizeKiB = -1
-		if err := checkRelPath(items[i].Path); err != nil {
-			return fmt.Errorf("%w: a listed path is outside the staging layout", provider.ErrInvalidRequest)
-		}
-		args[i] = staging + "/" + items[i].Path
-	}
-	res, err := b.runStaging(ctx, "du -sk "+strings.Join(args, " "))
-	if err != nil {
-		return fmt.Errorf("disk use of the staged items: %w", err)
-	}
-	if res.ExitCode != 0 && res.ExitCode != 1 { // 1: a path went since the listing
-		return fmt.Errorf("disk use of the staged items: exit %d", res.ExitCode)
-	}
+	const stagedDuLine = 64 * 1024
 	sizes := map[string]int64{}
-	sc := bufio.NewScanner(bytes.NewReader(res.Stdout))
-	for sc.Scan() {
-		kib, p, ok := strings.Cut(sc.Text(), "\t")
-		if !ok {
-			continue
+	var batch []string
+	length := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
 		}
-		n, err := strconv.ParseInt(kib, 10, 64)
+		res, err := b.runStaging(ctx, "du -sk "+strings.Join(batch, " "))
+		batch, length = nil, 0
 		if err != nil {
 			return fmt.Errorf("disk use of the staged items: %w", err)
 		}
-		sizes[p] = n
+		if res.ExitCode != 0 && res.ExitCode != 1 { // 1: a path went since the listing
+			return fmt.Errorf("disk use of the staged items: exit %d", res.ExitCode)
+		}
+		sc := bufio.NewScanner(bytes.NewReader(res.Stdout))
+		for sc.Scan() {
+			kib, p, ok := strings.Cut(sc.Text(), "\t")
+			if !ok {
+				continue
+			}
+			n, err := strconv.ParseInt(kib, 10, 64)
+			if err != nil {
+				return fmt.Errorf("disk use of the staged items: %w", err)
+			}
+			sizes[p] = n
+		}
+		return nil
+	}
+	for i := range items {
+		items[i].SizeKiB = -1
+		if checkRelPath(items[i].Path) != nil {
+			continue
+		}
+		p := staging + "/" + items[i].Path
+		if length+len(p)+1 > stagedDuLine {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		batch, length = append(batch, p), length+len(p)+1
+	}
+	if err := flush(); err != nil {
+		return err
 	}
 	for i := range items {
 		if n, ok := sizes[staging+"/"+items[i].Path]; ok {
@@ -400,8 +425,8 @@ func stagedPath(it provider.StagedItem) (string, error) {
 //   - an Allocation's directory: RemoveAllocationFiles.
 func (b *Batch) RemoveStaged(ctx context.Context, it provider.StagedItem) error {
 	if it.Kind == provider.StagedAllocation {
-		if it.Path != agentapi.AllocationDir(it.Tag) || it.Key != it.Tag {
-			return fmt.Errorf("%w: the item's path is not its tag's", provider.ErrInvalidRequest)
+		if !agentapi.IsTag(it.Tag) || it.Path != agentapi.AllocationDir(it.Tag) || it.Key != it.Tag {
+			return fmt.Errorf("%w: the item is not an Allocation's directory by its tag", provider.ErrInvalidRequest)
 		}
 		if err := b.checkStagedCopy(ctx, it); err != nil {
 			return err
@@ -433,31 +458,10 @@ func (b *Batch) RemoveStaged(ctx context.Context, it provider.StagedItem) error 
 		}
 		return b.removeAside(ctx, aside)
 	case provider.StagedCheckpoint:
-		res, err := b.runStaging(ctx, findLine(abs, 1, 1))
-		if err != nil {
-			return fmt.Errorf("list the checkpoint's files: %w", err)
-		}
-		if res.ExitCode != 0 {
-			return fmt.Errorf("list the checkpoint's files: exit %d", res.ExitCode)
-		}
-		es, err := parseFound(res.Stdout)
-		if err != nil {
-			return err
-		}
-		var victims []string
-		for _, e := range es {
-			if e.rel == agentapi.CheckpointLockName {
-				continue
-			}
-			if CheckValue("name", e.rel) != nil || strings.Contains(e.rel, "/") || strings.Contains(e.rel, "..") {
-				return fmt.Errorf("%w: a checkpoint holds a name outside the safe characters", provider.ErrInvalidRequest)
-			}
-			victims = append(victims, abs+"/"+e.rel)
-		}
-		if len(victims) == 0 {
-			return nil
-		}
-		return b.underLock(ctx, s, it, abs+"/"+agentapi.CheckpointLockName, "rm -rf "+strings.Join(victims, " "))
+		// Every entry but the lock, by find itself: no file name of the checkpoint reaches the command line, so a
+		// Hub file name outside the safe characters is removed as any other.
+		return b.underLock(ctx, s, it, abs+"/"+agentapi.CheckpointLockName,
+			"find "+abs+" -mindepth 1 -maxdepth 1 ! -name "+agentapi.CheckpointLockName+" -exec rm -rf \"{}\" +")
 	case provider.StagedSidecar:
 		img := s + "/" + agentapi.StagedImagePath(it.Digest, it.ImageFormat)
 		err := b.underLock(ctx, s, it, s+"/"+agentapi.StagedImageLockPath(it.Digest), "test ! -e "+img+" && rm -f "+abs)
@@ -516,7 +520,7 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 		return nil
 	case res.ExitCode == stagedLockBusy:
 		return provider.ErrStagedLocked
-	case bytes.Contains(res.Stderr, []byte("Function not implemented")), bytes.Contains(res.Stderr, []byte("Operation not supported")):
+	case res.ExitCode == flockUnsupported, res.ExitCode == flockNoLocksAvail:
 		return provider.ErrStagedNoLock
 	}
 	if t, found, err := b.stagedStamp(ctx, it, stampAbs); err == nil && (!found || t != it.Stamp) {

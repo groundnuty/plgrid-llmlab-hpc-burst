@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
 
@@ -97,6 +98,14 @@ func (b *Batch) stagedLocked() []provider.StagedItem {
 // agent's lock free and supported where the item has one; an Allocation's directory goes as RemoveAllocationFiles
 // would, a build's with its files.
 func (b *Batch) RemoveStaged(_ context.Context, it provider.StagedItem) error {
+	switch {
+	case strings.HasPrefix(it.Path, "/") || strings.Contains(it.Path, ".."):
+		return fmt.Errorf("%w: a path outside the staging directory", provider.ErrInvalidRequest)
+	case it.Kind == provider.StagedAllocation && (!agentapi.IsTag(it.Tag) || it.Path != agentapi.AllocationDir(it.Tag)):
+		return fmt.Errorf("%w: not an Allocation's directory by its tag", provider.ErrInvalidRequest)
+	case it.Kind == provider.StagedBuild && it.Path != it.BuildKind+"/"+it.Digest:
+		return fmt.Errorf("%w: a build's path is not its key's", provider.ErrInvalidRequest)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.log("remove-staged", it.Path)

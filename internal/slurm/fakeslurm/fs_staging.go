@@ -170,9 +170,19 @@ func (p *Platform) ReleaseLock(name string) {
 	delete(p.locks, path.Clean(name))
 }
 
-// SetFlockUnsupported makes flock fail as on a file system mounted without flock support ("Function not
-// implemented"), where the agent stages without a lock.
-func (p *Platform) SetFlockUnsupported(v bool) {
+// FlockSupport is how the platform's file system answers flock(2): FlockOK, or one of the errors on which the agent
+// stages without a lock.
+type FlockSupport int
+
+const (
+	FlockOK     FlockSupport = iota
+	FlockENOSYS              // "Function not implemented": no flock mount option
+	FlockENOLCK              // "No locks available"
+)
+
+// SetFlockUnsupported makes flock fail as on a file system without flock support, where the agent stages without a
+// lock.
+func (p *Platform) SetFlockUnsupported(v FlockSupport) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.flockUnsupported = v

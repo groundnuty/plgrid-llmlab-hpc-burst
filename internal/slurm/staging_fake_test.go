@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/fakeslurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
 
@@ -37,6 +38,7 @@ func stagedTreeRig(t *testing.T) *fakeRig {
 	put("images/"+stHex2+".sandbox/bin/sh", 2048)
 	put("images/"+stHex2+".sandbox/etc/os-release", 10)
 	put("images/"+stHex2+".sandbox.manifest", 300)
+	put("images/"+stHex+".sandbox.manifest", 300) // a sandbox's record beside a SIF of the same digest: no sandbox, an orphan
 	put("images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif.sha256", 100)
 	put("images/."+stHex+".lock", 0)
 	put("images/.pruned-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd-0011223344556677", 4096)
@@ -52,7 +54,8 @@ func stagedTreeRig(t *testing.T) *fakeRig {
 	put("frpc/"+stHex+"/frpc", 2000)
 	put("envoy/"+stHex+"/envoy", 2000)
 	put("alloc/hb-example-1234-0123456789ab/agent.json", 100)
-	put("alloc/stray", 10)
+	put("alloc/stray/x", 10)
+	put("alloc/not-a-tag/x", 10)
 	return r
 }
 
@@ -87,6 +90,8 @@ func TestListStagedListsEachKind(t *testing.T) {
 		"envoy/" + stHex:                                               provider.StagedBuild,
 		"alloc/hb-example-1234-0123456789ab":                           provider.StagedAllocation,
 		"alloc/stray":                                                  provider.StagedUnrecognised,
+		"alloc/not-a-tag":                                              provider.StagedUnrecognised,
+		"images/" + stHex + ".sandbox.manifest":                        provider.StagedSidecar,
 	}
 	for p, k := range want {
 		it, ok := got[p]
@@ -165,8 +170,8 @@ func listed(t *testing.T, r *fakeRig, rel string) provider.StagedItem {
 // leaves the tree.
 func TestRemoveStagedAnImage(t *testing.T) {
 	r := stagedTreeRig(t)
-	if err := r.plat.MkdirAll(stRoot+"/images/"+stHex2+".sandbox/bin", 0o555); err != nil {
-		t.Fatal(err)
+	if res, err := r.runner.Run(context.Background(), slurm.Command{Line: "chmod 555 " + stRoot + "/images/" + stHex2 + ".sandbox/bin"}); err != nil || res.ExitCode != 0 {
+		t.Fatalf("make the sandbox's bin/ read-only: %v", err)
 	}
 	for _, rel := range []string{"images/" + stHex + ".sif", "images/" + stHex2 + ".sandbox"} {
 		if err := r.batch.RemoveStaged(context.Background(), listed(t, r, rel)); err != nil {
@@ -228,6 +233,7 @@ func TestRemoveStagedOnlyTheCopyListed(t *testing.T) {
 	r := stagedTreeRig(t)
 	rel := "checkpoints/org/model/" + stRev
 	it := listed(t, r, rel)
+	r.clock.Advance(time.Minute)
 	if err := r.plat.WriteFile(stRoot+"/"+rel+"/tokenizer.json", make([]byte, 4000), 0o644); err != nil {
 		t.Fatal(err) // the agent stages a file into it: the directory's time and size move
 	}
@@ -257,7 +263,7 @@ func TestRemoveStagedWaitsForTheAgentsLock(t *testing.T) {
 		t.Fatalf("remove under a held lock: %v, want ErrStagedLocked", err)
 	}
 	r.plat.ReleaseLock(stRoot + "/" + rel + "/.hpcburst-stage.lock")
-	r.plat.SetFlockUnsupported(true)
+	r.plat.SetFlockUnsupported(fakeslurm.FlockENOSYS)
 	img := listed(t, r, "images/"+stHex+".sif")
 	if err := r.batch.RemoveStaged(context.Background(), img); !errors.Is(err, provider.ErrStagedNoLock) {
 		t.Fatalf("remove without flock support: %v, want ErrStagedNoLock", err)
@@ -372,5 +378,76 @@ func TestRemoveStagedSeesASameSizeRestageInASubdirectory(t *testing.T) {
 	}
 	if _, ok := r.plat.Files()[sub+"/consolidated.pth"]; !ok {
 		t.Error("the re-staged file was removed")
+	}
+}
+
+// The copy's staged-at time alone tells: a file of the same size replaced at the top level of a checkpoint, the
+// clock moved, is not removed. It fails a check of the size alone.
+func TestRemoveStagedTheTimeAloneTells(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	it := listed(t, r, rel)
+	r.clock.Advance(time.Minute)
+	if err := r.plat.WriteFile(stRoot+"/"+rel+"/.config.json.part-1", make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.runner.Run(context.Background(), slurm.Command{Line: "mv -f " + stRoot + "/" + rel + "/.config.json.part-1 " + stRoot + "/" + rel + "/config.json"}); err != nil || res.ExitCode != 0 {
+		t.Fatalf("the agent's rename: %v", err)
+	}
+	if err := r.batch.RemoveStaged(context.Background(), it); !errors.Is(err, provider.ErrStagedChanged) {
+		t.Fatalf("a same-size re-stage, the time moved: %v, want ErrStagedChanged", err)
+	}
+}
+
+// An image's lock held, or a file system without locks (ENOLCK as well as ENOSYS), removes no image and no orphan
+// record; an orphan record with no image goes; an Allocation's tag outside the tag form is refused before any
+// command. It fails a removal that locks the wrong path for an image, misses ENOLCK, or acts on a path outside
+// stagingDir.
+func TestRemoveStagedImagesLocksAndRefusals(t *testing.T) {
+	r := stagedTreeRig(t)
+	img := listed(t, r, "images/"+stHex+".sif")
+	r.plat.HoldLock(stRoot + "/images/." + stHex + ".lock")
+	if err := r.batch.RemoveStaged(context.Background(), img); !errors.Is(err, provider.ErrStagedLocked) {
+		t.Fatalf("an image under its held lock: %v, want ErrStagedLocked", err)
+	}
+	r.plat.ReleaseLock(stRoot + "/images/." + stHex + ".lock")
+	r.plat.SetFlockUnsupported(fakeslurm.FlockENOLCK)
+	if err := r.batch.RemoveStaged(context.Background(), img); !errors.Is(err, provider.ErrStagedNoLock) {
+		t.Fatalf("an image with no locks available: %v, want ErrStagedNoLock", err)
+	}
+	r.plat.SetFlockUnsupported(fakeslurm.FlockOK)
+	if _, ok := r.plat.Files()[stRoot+"/images/"+stHex+".sif"]; !ok {
+		t.Fatal("the image went under a held lock or with no locks")
+	}
+	orphan := listed(t, r, "images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif.sha256")
+	if err := r.batch.RemoveStaged(context.Background(), orphan); err != nil {
+		t.Fatalf("an orphan record: %v", err)
+	}
+	if _, ok := r.plat.Files()[stRoot+"/images/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.sif.sha256"]; ok {
+		t.Error("the orphan record is still there")
+	}
+	n := len(r.plat.Calls())
+	bad := provider.StagedItem{Kind: provider.StagedAllocation, Tag: "../../x", Key: "../../x", Path: "alloc/../../x", SizeKiB: 1}
+	if err := r.batch.RemoveStaged(context.Background(), bad); !errors.Is(err, provider.ErrInvalidRequest) {
+		t.Fatalf("a tag outside the form: %v, want ErrInvalidRequest", err)
+	}
+	if len(r.plat.Calls()) != n {
+		t.Errorf("a refused item ran %d commands, want none", len(r.plat.Calls())-n)
+	}
+}
+
+// A checkpoint file named outside the safe characters (a Hub name with + or @) is removed with its checkpoint: no
+// file name reaches the command line.
+func TestStagedNamesOutsideTheSafeCharacters(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	if err := r.plat.WriteFile(stRoot+"/"+rel+"/weights+v2@final.bin", make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.batch.RemoveStaged(context.Background(), listed(t, r, rel)); err != nil {
+		t.Fatalf("a checkpoint with a + and @ file name: %v", err)
+	}
+	if _, ok := r.plat.Files()[stRoot+"/"+rel+"/weights+v2@final.bin"]; ok {
+		t.Error("the file named outside the safe characters is still there")
 	}
 }

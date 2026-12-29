@@ -22,7 +22,7 @@ func TestFakeStaged(t *testing.T) {
 	for _, it := range []provider.StagedItem{img, ck, un} {
 		b.PutStaged(it)
 	}
-	for _, p := range []string{"alloc/hb-x/credential", "agent/dd/hb-agent"} {
+	for _, p := range []string{"alloc/hb-x-0123456789ab/credential", "agent/dd/hb-agent"} {
 		if err := b.EnsureFile(ctx, file(p, "example", 0o600)); err != nil {
 			t.Fatal(err)
 		}
@@ -36,7 +36,7 @@ func TestFakeStaged(t *testing.T) {
 		kinds[it.Path] = it.Kind
 	}
 	for p, k := range map[string]provider.StagedKind{"images/x.sif": provider.StagedImage, "checkpoints/o/n/r": provider.StagedCheckpoint,
-		"images/.tmp-x": provider.StagedUnrecognised, "alloc/hb-x": provider.StagedAllocation, "agent/dd": provider.StagedBuild} {
+		"images/.tmp-x": provider.StagedUnrecognised, "alloc/hb-x-0123456789ab": provider.StagedAllocation, "agent/dd": provider.StagedBuild} {
 		if kinds[p] != k {
 			t.Errorf("%s listed as %q, want %q", p, kinds[p], k)
 		}
@@ -70,7 +70,7 @@ func TestFakeStaged(t *testing.T) {
 	if err := b.RemoveStaged(ctx, alloc); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := b.Files()["alloc/hb-x/credential"]; ok {
+	if _, ok := b.Files()["alloc/hb-x-0123456789ab/credential"]; ok {
 		t.Error("the Allocation's directory kept its credential")
 	}
 }

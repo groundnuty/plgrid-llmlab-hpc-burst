@@ -359,12 +359,17 @@ func TestStagingCommands(t *testing.T) {
 	if _, ok := r.p.Files()["/s/a/lk"]; !ok {
 		t.Error("flock didn't create its lock file")
 	}
-	r.p.SetFlockUnsupported(true)
-	if _, errOut, code := r.run("flock -E 75 -w 30 /s/a/lk rm -f /s/a/b/f2"); code != 1 || !strings.Contains(errOut, "Function not implemented") {
+	r.p.SetFlockUnsupported(FlockENOSYS)
+	if _, errOut, code := r.run("flock -E 75 -w 30 /s/a/lk rm -f /s/a/b/f2"); code != 65 || !strings.Contains(errOut, "Function not implemented") {
 		t.Errorf("flock unsupported: exit %d, %q", code, errOut)
 	}
-	r.p.SetFlockUnsupported(false)
-	r.p.MkdirAll("/s/a/b", 0o555)
+	r.p.SetFlockUnsupported(FlockOK)
+	if _, _, code := r.run("chmod 555 /s/a/b"); code != 0 {
+		t.Fatal("chmod 555")
+	}
+	if _, _, code := r.run("rm -rf /s/a"); code != 1 {
+		t.Errorf("rm -rf of a tree with a read-only directory holding a file: exit %d, want 1 (Permission denied)", code)
+	}
 	if _, _, code := r.run("mv -fT /s/a /s/c && chmod -R u+w /s/c && rm -rf /s/c"); code != 0 {
 		t.Errorf("a tree renamed, made writable and removed: exit %d", code)
 	}

@@ -145,7 +145,7 @@ type Platform struct {
 	// locks are the lock files flock finds held (HoldLock); flockUnsupported makes flock fail as on a file system
 	// without flock support (fs_staging.go).
 	locks            map[string]bool
-	flockUnsupported bool
+	flockUnsupported FlockSupport
 
 	inflight, maxInflight int
 }

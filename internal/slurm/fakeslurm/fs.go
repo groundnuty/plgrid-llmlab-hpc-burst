@@ -199,8 +199,16 @@ func (f *fsState) mkdirAll(p string, mode fs.FileMode) error {
 	return nil
 }
 
-// removeTree removes p and everything below it.
+// removeTree removes p and everything below it. As on a real file system, an entry can't be removed from a
+// directory its owner can't write: a tree holding such a directory with anything in it is refused whole ("Permission
+// denied"), and nothing is removed (a sandbox image's read-only directories; the staging prune makes them writable
+// first).
 func (f *fsState) removeTree(p string) error {
+	for q, m := range f.dirs {
+		if (q == p || strings.HasPrefix(q, p+"/")) && m&0o200 == 0 && len(f.children(q)) > 0 {
+			return fmt.Errorf("Permission denied")
+		}
+	}
 	delete(f.files, p)
 	if p == "/" {
 		return nil
