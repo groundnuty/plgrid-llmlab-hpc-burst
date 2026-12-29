@@ -48,14 +48,23 @@ import (
 // attachChatPath is the one path an attach-mode run posts to.
 const attachChatPath = "/v1/chat/completions"
 
-// The bounds of an attach-mode run. Each request is bounded by AttachRequestCap, whatever the deployment's own deadline says, and a run sends at most
-// AttachMostRequests (the text, the tool call, two images and the stream); the read of the checkpoint's template files, for the recompute of the deployment ID, is bounded by
-// HubReadCap; and the API reads (each bounded by attachReadCap, about ten of them) and the calls round them have 5 minutes: so AttachWorstCase bounds the whole run, and
-// hack/live-checks.sh's timeout for the attach row is above it (hack/livechecks compares them).
+// The bounds of an attach-mode run. Each request is bounded by AttachRequestCap, whatever the deployment's own deadline says, and a run that judges one Instance sends
+// at most AttachMostRequests (the text, the tool call, two images and the stream); the read of the checkpoint's template files, for the recompute of the deployment ID, is
+// bounded by HubReadCap; and the API reads (each bounded by attachReadCap, about ten of them) and the calls round them have 5 minutes: so AttachWorstCase bounds the whole
+// run, and hack/live-checks.sh's timeout for the attach row is above it (hack/livechecks compares them). The attach row judges one Instance and refuses a deployment with more
+// (AttachConfig.Spread), so these are its bounds.
+//
+// `hpcburst check` judges every ready Instance of the deployment's own when it has more than one (HBEP-10, Operator checks, amended 2026-12-29): each check then makes
+// at most AttachMostAttempts attempts, the image check's pair counting as one, so it sends at most CheckMostRequests, six of each of the five, 30; CheckWorstCase is
+// those at their cap, the Hub read and the same margin, 4 h 10 min. The margin is for the reads of about two Instances: each further Instance judged adds five reads, each
+// bounded by attachReadCap. No live row runs the command, so no row's timeout stands over CheckWorstCase.
 const (
 	AttachRequestCap   = 8 * time.Minute
 	AttachMostRequests = 5
 	AttachWorstCase    = AttachMostRequests*AttachRequestCap + HubReadCap + 5*time.Minute
+	AttachMostAttempts = 6
+	CheckMostRequests  = AttachMostAttempts * AttachMostRequests
+	CheckWorstCase     = CheckMostRequests*AttachRequestCap + HubReadCap + 5*time.Minute
 	// attachReadCap bounds one API read; attachBodyMax one reply's body.
 	attachReadCap = 30 * time.Second
 	attachBodyMax = 8 << 20
@@ -124,6 +133,10 @@ type AttachConfig struct {
 	HubTokenFile string
 	// Logf receives what the run reads and cannot read, in words that name no value.
 	Logf func(format string, args ...any)
+	// Spread judges every ready Instance of the deployment's own when it has more than one, a handover's or spec.instances' (HBEP-10, Operator checks, amended
+	// 2026-12-29): the command sets it. Without it a deployment with more than one is refused before any request, as it always was: the attach row, whose verdict and
+	// post are one Instance's, leaves it off.
+	Spread bool
 }
 
 // attachTargetOf splits <namespace>/<name>, each in DNS-1123 form.
@@ -267,6 +280,15 @@ type attachWorld struct {
 	unreadKV         bool
 	unreadRecord     bool
 	unreadThroughput bool
+
+	// spread says the run judges every ready Instance of the deployment's own when it has more than one (AttachConfig.Spread); judged are those Instances, with what
+	// Start read of each (attach_spread.go); session is the run's prefix of the session header and attempts the attempts sent under it; owners are the Instances a
+	// reply named that are not judged, by UID, as the run read them again: the <namespace>/<name> of one of the deployment's own, "" for another's.
+	spread   bool
+	judged   []spreadInstance
+	session  string
+	attempts int
+	owners   map[string]string
 }
 
 var _ AttachWorld = (*attachWorld)(nil)
@@ -287,6 +309,15 @@ func NewAttach(cfg AttachConfig) (AttachWorld, error) {
 // NewAttachFromReader is NewAttach over the Reader it is given: the dry tests' seam, with a fake Reader. The HTTP client is always attachHTTPClient's, so a test
 // cannot give the world a laxer one, and the Reader is wrapped as a readOnlyAPI whatever it was.
 func NewAttachFromReader(cfg AttachConfig, rd client.Reader) (AttachWorld, error) {
+	w, err := newAttachWorld(cfg, rd)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// newAttachWorld is NewAttachFromReader's world, as the world itself: the command's report (Inspect) runs a spread run through it.
+func newAttachWorld(cfg AttachConfig, rd client.Reader) (*attachWorld, error) {
 	ns, name, err := attachTargetOf(cfg.Deployment)
 	if err != nil {
 		return nil, err
@@ -305,7 +336,8 @@ func NewAttachFromReader(cfg AttachConfig, rd client.Reader) (AttachWorld, error
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &attachWorld{reader: readOnlyAPI{r: rd}, hc: attachHTTPClient(), front: front, key: cfg.Key, ns: ns, name: name, logf: logf, templates: cfg.Templates}, nil
+	return &attachWorld{reader: readOnlyAPI{r: rd}, hc: attachHTTPClient(), front: front, key: cfg.Key, ns: ns, name: name, logf: logf, templates: cfg.Templates,
+		spread: cfg.Spread}, nil
 }
 
 // get is one API read, bounded.
@@ -350,6 +382,15 @@ var ErrManaged = errors.New("the deployment is a managed one (HBEP-5): it has no
 type Undecided struct {
 	Reasons  []string
 	Identity *Identity
+	// Each is, for a run that judges more than one Instance, what was read of each one's deployment ID, by its <namespace>/<name>: the legs of its identity check
+	// that the API settles, as Identity is for one.
+	Each []NamedIdentity
+}
+
+// NamedIdentity is one Instance's deployment ID as the API holds it, with the Instance's <namespace>/<name>.
+type NamedIdentity struct {
+	Name     string
+	Identity Identity
 }
 
 func (u *Undecided) Error() string { return "attach refused: " + strings.Join(u.Reasons, "; ") }
@@ -455,6 +496,8 @@ func (w *attachWorld) Start(ctx context.Context) (Started, error) {
 	switch {
 	case len(ready) == 0:
 		return Started{}, &Undecided{Reasons: whyNoReadyInstance(&md, own)}
+	case len(ready) > 1 && w.spread:
+		return w.startSpread(ctx, ready, others)
 	case len(ready) > 1:
 		return Started{}, undecided("the deployment has %d ready Instances (%s), and the pinned name reaches them all, so the status the run reads and the replies it counts cannot be tied to one: no request was sent", len(ready), instanceNames(ready))
 	}
@@ -482,48 +525,52 @@ func (w *attachWorld) Start(ctx context.Context) (Started, error) {
 	w.pinned = md.Spec.Model + "@" + provider + "/" + w.display
 	sv := md.Spec.Source.Served
 	maxLen, hasFlag := maxModelLenOf(sv)
-	st := Started{Model: w.pinned, AskedMaxModelLen: maxLen, NoMaxModelLenFlag: !hasFlag, ToolNotApplicable: !toolFlagsOn(sv)}
-	st.Identity = w.identity(ctx, in)
+	st := w.started(maxLen, hasFlag)
+	st.Identity, w.idRecord = w.identity(ctx, in)
 	if t := w.in.Status.ReadyTime; t != nil {
 		st.ReadyAt = t.Time
 	}
-	st.Engine = EngineObs{Name: sv.Engine.Name, Version: sv.Engine.Version, ImageDigest: sv.Engine.ImageDigest}
-	if maxLen == 0 {
-		w.logf("the deployment's flags ask for no max-model-len, or for one that is not a positive number")
-	}
-	if u := w.recompute(ctx, st.Identity); u != nil {
+	ok, u := w.recompute(ctx, st.Identity, w.idRecord)
+	if u != nil {
+		u.Identity = &st.Identity
 		return Started{}, u
 	}
+	w.recomputed = ok
 	return st, nil
 }
 
-// recompute recomputes the deployment ID from the deployment's current serving spec and compares it with the Instance's; nil when they are the same, or when there is
-// no identity record to recompute from (that is a failure of the identity check, which the run goes on to make). Anything else is an *Undecided: the Instance may serve a
-// spec the deployment no longer holds (a handover can leave that for a while), or the ID cannot be recomputed (the record cannot be read or holds no file list, the chat
-// template cannot be read from the Hub). The Undecided carries the Instance's identity as read.
-func (w *attachWorld) recompute(ctx context.Context, id Identity) *Undecided {
-	u := func(format string, a ...any) *Undecided {
-		r := undecided(format, a...)
-		r.Identity = &id
-		return r
+// started is what Start gives once the Instance (or the Instances) it judges are decided: the pinned name, the engine and the flags.
+func (w *attachWorld) started(maxLen int64, hasFlag bool) Started {
+	sv := w.md.Spec.Source.Served
+	if maxLen == 0 {
+		w.logf("the deployment's flags ask for no max-model-len, or for one that is not a positive number")
 	}
+	return Started{Model: w.pinned, AskedMaxModelLen: maxLen, NoMaxModelLenFlag: !hasFlag, ToolNotApplicable: !toolFlagsOn(sv),
+		Engine: EngineObs{Name: sv.Engine.Name, Version: sv.Engine.Version, ImageDigest: sv.Engine.ImageDigest}}
+}
+
+// recompute recomputes the deployment ID from the deployment's current serving spec, with the file list and accelerator class of the Instance's identity record (its
+// data, as identity read it), and compares it with the Instance's: true when they are the same; false, and no *Undecided, when there is no identity record to recompute
+// from (that is a failure of the identity check, which the run goes on to make). Anything else is an *Undecided: the Instance may serve a spec the deployment no longer
+// holds (a handover can leave that for a while), or the ID cannot be recomputed (the record cannot be read or holds no file list, the chat template cannot be read from the
+// Hub). The caller puts the Instance's identity as read on it.
+func (w *attachWorld) recompute(ctx context.Context, id Identity, record []byte) (bool, *Undecided) {
 	switch {
 	case id.Unread:
-		return u("the identity record could not be read, so the deployment ID cannot be recomputed from the deployment's current spec: no request was sent")
-	case w.idRecord == nil:
+		return false, undecided("the identity record could not be read, so the deployment ID cannot be recomputed from the deployment's current spec: no request was sent")
+	case record == nil:
 		// The identity record is not there (or the Instance names none): the identity check fails on that, whatever else it finds, and nothing can be recomputed
 		// from it. The run goes on, and its requests judge the rest.
-		return nil
+		return false, nil
 	}
-	got, err := RecomputeID(ctx, w.md.Spec.Source.Served, w.idRecord, w.templates)
+	got, err := RecomputeID(ctx, w.md.Spec.Source.Served, record, w.templates)
 	switch {
 	case err != nil:
-		return u("the deployment ID cannot be recomputed from the deployment's current spec (%v): no request was sent", err)
+		return false, undecided("the deployment ID cannot be recomputed from the deployment's current spec (%v): no request was sent", err)
 	case got != id.DeploymentID:
-		return u("the Instance's deployment ID %s is not the %s that the deployment's current spec gives: the Instance serves a spec the deployment no longer holds, so no request was sent", id.DeploymentID, got)
+		return false, undecided("the Instance's deployment ID %s is not the %s that the deployment's current spec gives: the Instance serves a spec the deployment no longer holds, so no request was sent", id.DeploymentID, got)
 	}
-	w.recomputed = true
-	return nil
+	return true, nil
 }
 
 // attachProviderRE is the shape of a Provider's name as a pinned name carries it: a name of Kubernetes' own kind, with no "/" or "@" or "#" in it.
@@ -532,21 +579,20 @@ var attachProviderRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?
 // identity reads what the API holds of the Instance's deployment ID, as internal/alpha's liveRun.identityOf reads the same: the ID in its spec, its display form
 // in the Instance's label, the identity record the spec names, and that record's own labels. The job's name in the queue, the Allocation's external name and its
 // observed tag are the cluster's and the Allocation's, and are not read. A record that is not there leaves its fields empty, which the check fails; one that cannot
-// be read for another reason leaves them empty and Unread, which the check leaves unknown.
-func (w *attachWorld) identity(ctx context.Context, in v1alpha1.Instance) Identity {
+// be read for another reason leaves them empty and Unread, which the check leaves unknown. The record's data is returned beside it, nil when it was not read.
+func (w *attachWorld) identity(ctx context.Context, in v1alpha1.Instance) (Identity, []byte) {
 	o := Identity{Read: true, DeploymentID: string(in.Spec.DeploymentID), DisplayLabel: in.Labels[v1alpha1.LabelDeploymentID], IdentityRecord: in.Spec.IdentityRecord}
 	if in.Spec.IdentityRecord == "" {
-		return o
+		return o, nil
 	}
 	var rec appsv1.ControllerRevision
 	if err := w.get(ctx, client.ObjectKey{Namespace: w.ns, Name: in.Spec.IdentityRecord}, &rec); err != nil {
 		w.logf("the identity record could not be read: %v", err)
 		o.Unread = !apierrors.IsNotFound(err)
-		return o
+		return o, nil
 	}
-	w.idRecord = rec.Data.Raw
 	o.RecordDisplayLabel, o.RecordKind = rec.Labels[v1alpha1.LabelDeploymentID], rec.Labels[v1alpha1.LabelRecord]
-	return o
+	return o, rec.Data.Raw
 }
 
 // Deployment is a copy of the ModelDeployment Start read.
@@ -591,9 +637,9 @@ func (w *attachWorld) noAnswer() {
 	w.mu.Unlock()
 }
 
-// post sends one chat completion to the front: the run's one kind of request, a POST to attachChatPath with the client key as its bearer. The caller closes
-// the body and calls cancel.
-func (w *attachWorld) post(ctx context.Context, body string) (*http.Response, context.CancelFunc, error) {
+// post sends one chat completion to the front: the run's one kind of request, a POST to attachChatPath with the client key as its bearer, and, when session is not
+// empty, that session header (a run that judges more than one Instance; HBEP-5, Conversation key). The caller closes the body and calls cancel.
+func (w *attachWorld) post(ctx context.Context, body, session string) (*http.Response, context.CancelFunc, error) {
 	rctx, cancel := context.WithTimeout(ctx, AttachRequestCap)
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, w.front+attachChatPath, strings.NewReader(body))
 	if err != nil {
@@ -602,6 +648,9 @@ func (w *attachWorld) post(ctx context.Context, body string) (*http.Response, co
 	}
 	req.Header.Set("Authorization", "Bearer "+w.key)
 	req.Header.Set("Content-Type", "application/json")
+	if session != "" {
+		req.Header.Set("X-Session-Id", session)
+	}
 	resp, err := w.hc.Do(req)
 	if err != nil {
 		cancel()
@@ -612,7 +661,7 @@ func (w *attachWorld) post(ctx context.Context, body string) (*http.Response, co
 
 // Chat sends one non-stream chat. Every reply that came is kept for the attribution count, as the rows' are, except one the key was refused for (keep).
 func (w *attachWorld) Chat(ctx context.Context, body string) Reply {
-	resp, cancel, err := w.post(ctx, body)
+	resp, cancel, err := w.post(ctx, body, "")
 	if err != nil {
 		w.logf("a request to the front got no answer")
 		w.noAnswer()
@@ -648,7 +697,7 @@ type streamChunk struct {
 // of a 200 reply ended any other way. Opened is the first data line and Ended the end of the body, so the rate is the client's own, first byte to end.
 func (w *attachWorld) Stream(ctx context.Context, body string) Stream {
 	start := time.Now()
-	resp, cancel, err := w.post(ctx, body)
+	resp, cancel, err := w.post(ctx, body, "")
 	if err != nil {
 		w.logf("the stream got no answer")
 		w.noAnswer()
@@ -657,6 +706,11 @@ func (w *attachWorld) Stream(ctx context.Context, body string) Stream {
 	defer cancel()
 	defer resp.Body.Close()
 	w.keep(resp.StatusCode, resp.Header)
+	return w.readStream(resp, start)
+}
+
+// readStream reads a stream's reply to its end: Stream's reading, for a stream that got an HTTP response.
+func (w *attachWorld) readStream(resp *http.Response, start time.Time) Stream {
 	if !judged(resp.StatusCode) {
 		w.logf("the stream was refused")
 		return Stream{ID: resp.Header.Get("Hpcburst-Request-Id"), Opened: start, Ended: time.Now(), NoAnswer: true}
@@ -706,8 +760,13 @@ func (w *attachWorld) Stream(ctx context.Context, body string) Stream {
 
 // instance is the Instance as the API holds it now. A failed read is the caller's to record, in the flag of the observation that read it.
 func (w *attachWorld) instance(ctx context.Context) (v1alpha1.Instance, bool) {
+	return w.instanceNamed(ctx, w.in.Name)
+}
+
+// instanceNamed is the Instance of that name, as the API holds it now.
+func (w *attachWorld) instanceNamed(ctx context.Context, name string) (v1alpha1.Instance, bool) {
 	var in v1alpha1.Instance
-	if err := w.get(ctx, client.ObjectKey{Namespace: w.ns, Name: w.in.Name}, &in); err != nil {
+	if err := w.get(ctx, client.ObjectKey{Namespace: w.ns, Name: name}, &in); err != nil {
 		w.logf("the Instance could not be read: %v", err)
 		return v1alpha1.Instance{}, false
 	}
@@ -724,22 +783,28 @@ func (w *attachWorld) mark(flag *bool, failed bool) {
 // Record reads the Instance's latest verification record, by the name its status holds.
 func (w *attachWorld) Record(ctx context.Context) RecordObs {
 	w.mark(&w.unreadRecord, false)
-	in, ok := w.instance(ctx)
+	r, unread := w.recordOf(ctx, w.in.Name)
+	w.mark(&w.unreadRecord, unread)
+	return r
+}
+
+// recordOf reads the latest verification record of the Instance of that name, by the name its status holds; unread says a read failed for a reason that says nothing
+// of the object (the Instance's, which names the record, or the record's own, other than "not found").
+func (w *attachWorld) recordOf(ctx context.Context, name string) (RecordObs, bool) {
+	in, ok := w.instanceNamed(ctx, name)
 	if !ok {
-		w.mark(&w.unreadRecord, true) // the record is named by the Instance's status, which could not be read
-		return RecordObs{}
+		return RecordObs{}, true // the record is named by the Instance's status, which could not be read
 	}
 	if in.Status.VerificationRecord == "" {
 		w.logf("the Instance names no verification record")
-		return RecordObs{}
+		return RecordObs{}, false
 	}
 	var rec appsv1.ControllerRevision
 	if err := w.get(ctx, client.ObjectKey{Namespace: w.ns, Name: in.Status.VerificationRecord}, &rec); err != nil {
 		w.logf("the verification record could not be read: %v", err)
-		w.mark(&w.unreadRecord, !apierrors.IsNotFound(err))
-		return RecordObs{}
+		return RecordObs{}, !apierrors.IsNotFound(err)
 	}
-	return RecordOf(rec.Data.Raw)
+	return RecordOf(rec.Data.Raw), false
 }
 
 // KVCacheTokens is the Instance's status.kvCacheTokens now: a service that has run for a while has reported it, so there is no wait for it.

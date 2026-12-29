@@ -74,6 +74,11 @@ type CheckResult struct {
 }
 
 // Report is what `hpcburst check` reports. Instance and DeploymentID are left out when no single Instance was found.
+//
+// A run that judged more than one Instance (HBEP-10, Operator checks, amended 2026-12-29) leaves Instance out and holds Instances, each judged Instance with its own
+// checks and verdict; its Checks are then each check's worst over the Instances and the run, each failure and reason naming its Instance or the run, and its DeploymentID
+// is the one recomputed from the deployment's spec. LaterInstances are the Instances of the deployment's own that became ready during the run and answered a request:
+// listed, not judged.
 type Report struct {
 	Deployment   DeploymentRef `json:"deployment"`
 	Instance     *InstanceRef  `json:"instance,omitempty"`
@@ -82,7 +87,27 @@ type Report struct {
 	Checks       []CheckResult `json:"checks"`
 	Verdict      Verdict       `json:"verdict"`
 	// Reasons are the failures of a fail verdict, or what makes an unknown one (a check that is unknown, a condition decided before any request).
-	Reasons []string `json:"reasons,omitempty"`
+	Reasons        []string         `json:"reasons,omitempty"`
+	Instances      []InstanceReport `json:"instances,omitempty"`
+	LaterInstances []LaterRef       `json:"laterInstances,omitempty"`
+}
+
+// InstanceReport is one Instance of a run that judged more than one: its <namespace>/<name>, UID, Provider and full deployment ID, its checks (the eight, judged from the
+// replies that named it and its own objects), and its verdict with its reasons.
+type InstanceReport struct {
+	Name         string        `json:"name"`
+	UID          string        `json:"uid"`
+	Provider     string        `json:"provider"`
+	DeploymentID string        `json:"deploymentID"`
+	Checks       []CheckResult `json:"checks"`
+	Verdict      Verdict       `json:"verdict"`
+	Reasons      []string      `json:"reasons,omitempty"`
+}
+
+// LaterRef is an Instance of the deployment's own that was not ready when the run started and answered a request: <namespace>/<name> and its UID.
+type LaterRef struct {
+	Name string `json:"name"`
+	UID  string `json:"uid"`
 }
 
 // JudgeChecks is the verdict of a list of checks and of the conditions decided before any request (pre): FAIL when a check failed, and a failure wins over every
@@ -200,11 +225,29 @@ type Inspection struct {
 // unknown, "not run", with nothing sent.
 func Inspect(ctx context.Context, in Inspection) (Report, error) {
 	rep := Report{Deployment: DeploymentRef{Namespace: in.Namespace, Name: in.Name}}
-	w, err := NewAttachFromReader(AttachConfig{Front: in.Front, Key: in.Key, Deployment: in.Namespace + "/" + in.Name, Templates: in.Templates, Logf: in.Logf}, in.Reader)
+	w, err := newAttachWorld(AttachConfig{Front: in.Front, Key: in.Key, Deployment: in.Namespace + "/" + in.Name, Templates: in.Templates, Logf: in.Logf, Spread: true}, in.Reader)
 	if err != nil {
 		return rep, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
-	o, err := Observe(ctx, w, Settings{Images: in.Images, Logf: in.Logf})
+	// The run starts here, not in Observe, since a deployment with more than one ready Instance takes the spread run (attach_spread.go); with one, the run is
+	// Observe's, step for step.
+	s := Settings{Images: in.Images, Logf: in.Logf}
+	var (
+		o  Obs
+		so *SpreadObs
+	)
+	st, err := w.Start(ctx)
+	switch {
+	case err == nil && len(w.judged) > 1:
+		so = w.runSpread(ctx, st, s)
+		o = Obs{AskedMaxModelLen: st.AskedMaxModelLen, NoMaxModelLenFlag: st.NoMaxModelLenFlag, ToolNotApplicable: st.ToolNotApplicable, Engine: st.Engine}
+	case err == nil:
+		o, err = runStarted(ctx, w, st, s)
+		if err == nil {
+			a := w.Attached()
+			o.Attach = &a
+		}
+	}
 	if errors.Is(err, ErrManaged) {
 		return rep, ErrManaged
 	}
@@ -224,6 +267,28 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 		u      *Undecided
 	)
 	switch {
+	case so != nil:
+		opt := Options{Images: in.Images, ListNotApplicable: true}
+		each, worst := JudgeSpread(o, so, opt)
+		for i, x := range so.Instances {
+			ir := InstanceReport{Name: x.Name, UID: x.UID, Provider: x.Provider, DeploymentID: x.DeploymentID}
+			ro := x.readingsObs(o)
+			for _, c := range each[i] {
+				ir.Checks = append(ir.Checks, render(c, &ro))
+			}
+			ir.Verdict, ir.Reasons = JudgeChecks(each[i], nil)
+			rep.Instances = append(rep.Instances, ir)
+		}
+		for _, l := range so.Later {
+			rep.LaterInstances = append(rep.LaterInstances, LaterRef{Name: l.Name, UID: l.UID})
+		}
+		rep.DeploymentID = so.DeploymentID
+		checks = append(worst, notReadChecks...)
+		for _, c := range checks {
+			rep.Checks = append(rep.Checks, render(c, nil))
+		}
+		rep.Verdict, rep.Reasons = JudgeChecks(checks, nil)
+		return rep, nil
 	case errors.As(err, &u):
 		pre = u.Reasons
 		checks = notRun(u, md.Spec.Source.Served != nil && !toolFlagsOn(md.Spec.Source.Served), in.Images)
@@ -266,6 +331,13 @@ func notRun(u *Undecided, noTool, images bool) []Check {
 	if u.Identity != nil {
 		idf = append(failing(IdentityIDChecks(*u.Identity)...), idf...)
 	}
+	var each []Finding
+	for _, n := range u.Each {
+		for _, f := range IdentityIDChecks(n.Identity) {
+			each = append(each, Finding{Text: n.Name + ": " + f})
+		}
+	}
+	idf = append(each, idf...)
 	idc := NewCheck(NameIdentity, idf, "")
 	idc.NotRead = IdentityNotRead
 	cs = append(cs, idc, NewCheck(NameText, notRunFindings(), ""))

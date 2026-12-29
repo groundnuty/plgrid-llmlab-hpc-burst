@@ -449,6 +449,9 @@ func TestCheckUnknownCases(t *testing.T) {
 	readyAs := func(name string, uid types.UID) *v1alpha1.Instance {
 		return modelchecktest.Instance(name, uid, v1alpha1.InstanceReady)
 	}
+	// Two ready Instances of its own are judged both since 29 Dec 2026 (check_spread_test.go); on two Providers no one pinned name reaches them, and it stays UNKNOWN.
+	elsewhere := readyAs("example-deployment-r2", "00000000-0000-4000-8000-0000000000c3")
+	elsewhere.Labels[v1alpha1.LabelProvider] = "another-provider"
 	otherMD := modelchecktest.Deployment()
 	otherMD.Name, otherMD.UID = "other-deployment", types.UID("00000000-0000-4000-8000-0000000000c0")
 	other := modelchecktest.Instance("other-deployment-aaaaa", "00000000-0000-4000-8000-0000000000d1", v1alpha1.InstanceReady)
@@ -474,8 +477,8 @@ func TestCheckUnknownCases(t *testing.T) {
 		sent bool   // requests were sent (the unknown is a reply's)
 	}{
 		{"no ready Instance", modelchecktest.Opts{Instances: []*v1alpha1.Instance{pending}}, nil, "the deployment has no ready Instance (1 of its own, none ready)", false},
-		{"two ready Instances", modelchecktest.Opts{Instances: []*v1alpha1.Instance{readyAs("example-deployment-r1", "00000000-0000-4000-8000-0000000000c2"), readyAs("example-deployment-r2", "00000000-0000-4000-8000-0000000000c3")}},
-			nil, "the deployment has 2 ready Instances (example-ns/example-deployment-r1, example-ns/example-deployment-r2)", false},
+		{"two ready Instances on two Providers", modelchecktest.Opts{Instances: []*v1alpha1.Instance{readyAs("example-deployment-r1", "00000000-0000-4000-8000-0000000000c2"), elsewhere}},
+			nil, "the deployment's 2 ready Instances (example-ns/example-deployment-r1 on example-provider with deployment ID 00fd653a1154, example-ns/example-deployment-r2 on another-provider with deployment ID 00fd653a1154) are on more than one Provider or deployment ID", false},
 		{"another deployment's ready Instance on the same pinned name", modelchecktest.Opts{Instances: []*v1alpha1.Instance{readyAs(modelchecktest.InstanceName, modelchecktest.InstanceUID), other},
 			Extra: []client.Object{otherMD}}, nil, "2 ready Instances (example-ns/example-deployment-aaaaa, example-ns/other-deployment-aaaaa) have this Provider and deployment ID", false},
 		{"a recomputed ID that differs", modelchecktest.Opts{Variant: &modelchecktest.Stale}, nil, modelchecktest.StaleID, false},
@@ -835,7 +838,7 @@ func TestCheckUsageErrorsAreFoundBeforeAnythingIsConnected(t *testing.T) {
 	}
 }
 
-// When no single Instance was found (none ready, two of its own, another deployment's ready Instance on the same pinned name), none is named as the one checked: the JSON
+// When no single Instance was found (none ready, two of its own on two Providers, another deployment's ready Instance on the same pinned name), none is named as the one checked: the JSON
 // leaves `instance` and `deploymentID` out, the text says "instance: none checked", and the reason names EVERY ready Instance the pinned name reaches, the deployment's own
 // included.
 func TestCheckWhenNoSingleInstanceIsFoundNoneIsNamedAsTheOneChecked(t *testing.T) {
@@ -845,6 +848,7 @@ func TestCheckWhenNoSingleInstanceIsFoundNoneIsNamedAsTheOneChecked(t *testing.T
 	other.OwnerReferences[0].Name, other.OwnerReferences[0].UID = otherMD.Name, otherMD.UID
 	own := modelchecktest.Instance(modelchecktest.InstanceName, modelchecktest.InstanceUID, v1alpha1.InstanceReady)
 	second := modelchecktest.Instance("example-deployment-bbbbb", "00000000-0000-4000-8000-0000000000c2", v1alpha1.InstanceReady)
+	second.Labels[v1alpha1.LabelProvider] = "another-provider"
 	pending := modelchecktest.Instance("example-deployment-p", "00000000-0000-4000-8000-0000000000c1", v1alpha1.InstancePending)
 	for _, c := range []struct {
 		name  string
@@ -852,7 +856,7 @@ func TestCheckWhenNoSingleInstanceIsFoundNoneIsNamedAsTheOneChecked(t *testing.T
 		names []string // every ready Instance the reason must name
 	}{
 		{"no ready Instance", modelchecktest.Opts{Instances: []*v1alpha1.Instance{pending}}, nil},
-		{"two ready Instances of its own", modelchecktest.Opts{Instances: []*v1alpha1.Instance{own, second}}, []string{"example-ns/example-deployment-aaaaa", "example-ns/example-deployment-bbbbb"}},
+		{"two ready Instances of its own on two Providers", modelchecktest.Opts{Instances: []*v1alpha1.Instance{own, second}}, []string{"example-ns/example-deployment-aaaaa", "example-ns/example-deployment-bbbbb"}},
 		{"another deployment's ready Instance on the pinned name", modelchecktest.Opts{Instances: []*v1alpha1.Instance{own, other}, Extra: []client.Object{otherMD}},
 			[]string{"example-ns/example-deployment-aaaaa", "example-ns/other-deployment-aaaaa"}},
 	} {

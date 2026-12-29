@@ -93,19 +93,22 @@ func (rt *cli) cmdCheck(ctx context.Context, args []string, stdout, stderr io.Wr
 }
 
 // printCheck is the text of a report: one line per check with its result and facts (a failed check's failures under it), then the verdict, and the deployment, the
-// Instance, the ID and the engine it checked.
+// Instance, the ID and the engine it checked. A run that judged more than one Instance gives each Instance's lines in turn, with its verdict, before the checks over them
+// all, and names every Instance it judged and every later one it heard from.
 func printCheck(w io.Writer, rep modelcheck.Report) error {
 	var b strings.Builder
-	for _, c := range rep.Checks {
-		fmt.Fprintf(&b, "%-13s %s", c.Result, c.Name)
-		if c.Facts != "" {
-			fmt.Fprintf(&b, ": %s", c.Facts)
-		}
-		b.WriteByte('\n')
-		for _, f := range c.Failures {
-			fmt.Fprintf(&b, "              - %s\n", f)
+	for _, in := range rep.Instances {
+		fmt.Fprintf(&b, "instance %s (uid %s) on provider %s, deployment ID %s:\n", in.Name, in.UID, in.Provider, in.DeploymentID)
+		printCheckLines(&b, in.Checks)
+		fmt.Fprintf(&b, "  its verdict: %s\n", strings.ToUpper(string(in.Verdict)))
+		for _, r := range in.Reasons {
+			fmt.Fprintf(&b, "    %s\n", r)
 		}
 	}
+	if len(rep.Instances) > 0 {
+		fmt.Fprintf(&b, "over the %d Instances and the run:\n", len(rep.Instances))
+	}
+	printCheckLines(&b, rep.Checks)
 	fmt.Fprintf(&b, "verdict: %s\n", strings.ToUpper(string(rep.Verdict)))
 	for _, r := range rep.Reasons {
 		fmt.Fprintf(&b, "  %s\n", r)
@@ -115,10 +118,21 @@ func printCheck(w io.Writer, rep modelcheck.Report) error {
 		fmt.Fprintf(&b, " (model %s)", rep.Deployment.Model)
 	}
 	b.WriteByte('\n')
-	if rep.Instance != nil {
+	switch {
+	case rep.Instance != nil:
 		fmt.Fprintf(&b, "instance: %s (uid %s) on provider %s\n", rep.Instance.Name, rep.Instance.UID, rep.Instance.Provider)
 		fmt.Fprintf(&b, "deployment ID: %s\n", rep.DeploymentID)
-	} else {
+	case len(rep.Instances) > 0:
+		for _, in := range rep.Instances {
+			fmt.Fprintf(&b, "instance: %s (uid %s) on provider %s\n", in.Name, in.UID, in.Provider)
+		}
+		for _, l := range rep.LaterInstances {
+			fmt.Fprintf(&b, "later instance, listed and not judged: %s (uid %s)\n", l.Name, l.UID)
+		}
+		if rep.DeploymentID != "" {
+			fmt.Fprintf(&b, "deployment ID: %s\n", rep.DeploymentID)
+		}
+	default:
 		b.WriteString("instance: none checked\n")
 	}
 	if rep.Engine.Name != "" {
@@ -126,4 +140,18 @@ func printCheck(w io.Writer, rep modelcheck.Report) error {
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// printCheckLines are a list of checks, one line each with its result and facts, and a failed check's failures under it.
+func printCheckLines(b *strings.Builder, cs []modelcheck.CheckResult) {
+	for _, c := range cs {
+		fmt.Fprintf(b, "%-13s %s", c.Result, c.Name)
+		if c.Facts != "" {
+			fmt.Fprintf(b, ": %s", c.Facts)
+		}
+		b.WriteByte('\n')
+		for _, f := range c.Failures {
+			fmt.Fprintf(b, "              - %s\n", f)
+		}
+	}
 }

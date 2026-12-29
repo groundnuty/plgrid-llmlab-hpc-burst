@@ -116,8 +116,8 @@ func (f *Front) ResponseHeaders() []http.Header {
 	return slices.Clone(f.hdrs)
 }
 
-// kindOf is the kind of a request, by its body: the stream, the image request, the tool call or the arithmetic text.
-func kindOf(body []byte) string {
+// KindOf is the kind of a request, by its body: the stream, the image request, the tool call or the arithmetic text.
+func KindOf(body []byte) string {
 	var req struct {
 		Stream bool              `json:"stream"`
 		Tools  []json.RawMessage `json:"tools"`
@@ -173,7 +173,7 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		display = Display
 	}
 	pinned := Model + "@" + Provider + "/" + display
-	kind := kindOf(b)
+	kind := KindOf(b)
 	target := Backend{Name: InstanceName, UID: string(InstanceUID), Display: display, Fault: f.Fault}
 	if len(f.Backends) > 0 {
 		i := f.pick(r, kind, b)

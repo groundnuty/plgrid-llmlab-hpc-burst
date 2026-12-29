@@ -42,9 +42,11 @@ const (
 
 // attachAllowedImports are the packages the world's files may import: the standard library's parts that read and format, an HTTP client, the Kubernetes types
 // and the Reader's client, and the framework's API types. The list is an allow-list, so a package that can write, start a process or open a shell is refused
-// without being named; the named ones below say why it exists.
+// without being named; the named ones below say why it exists. crypto/rand is for the run's prefix of the session header of a run that judges more than one Instance
+// (attach_spread.go, rand.Text): it reads the kernel's randomness and nothing else, and a prefix no other run shares puts each run's attempts at fresh places on the
+// front's ring.
 var attachAllowedImports = []string{
-	"bufio", "context", "encoding/json", "errors", "fmt", "io", "net/http", "net/url", "regexp", "sort", "strconv", "strings", "sync", "time",
+	"bufio", "context", "crypto/rand", "encoding/json", "errors", "fmt", "io", "net/http", "net/url", "regexp", "sort", "strconv", "strings", "sync", "time",
 	"k8s.io/api/apps/v1",
 	"k8s.io/apimachinery/pkg/api/errors",
 	"k8s.io/apimachinery/pkg/runtime",
@@ -92,11 +94,16 @@ var attachOSNames = []string{"Getenv", "ReadFile"}
 // transport of its own and a server.
 var attachHTTPForbidden = []string{"Get", "Head", "Post", "PostForm", "NewRequest", "DefaultClient", "DefaultTransport", "Transport", "RoundTripper", "DefaultServeMux", "ListenAndServe", "Handle", "HandleFunc"}
 
-// attachWorldFields are the types the world's fields may have.
+// attachWorldFields are the types the world's fields may have. The world holds Instances as the one it judges (v1alpha1.Instance) or, in a run that judges more than one
+// (attach_spread.go), as the judged ones, each a spreadInstance whose fields spreadInstanceFields lists; the other Instances a reply named are held by UID as a name
+// (map[string]string), never as objects. No slice or map of Instances: the world keeps no Instance it does not judge.
 var attachWorldFields = []string{
 	"client.Reader", "*http.Client", "string", "func(format string, args ...any)", "v1alpha1.ModelDeployment", "v1alpha1.Instance", "sync.Mutex", "[]http.Header",
-	"TemplateReader", "[]byte", "bool", "int",
+	"TemplateReader", "[]byte", "bool", "int", "[]spreadInstance", "map[string]string",
 }
+
+// spreadInstanceFields are the types a judged Instance's fields may have: the Instance, its deployment ID as read, and whether the ID recomputed equals it.
+var spreadInstanceFields = []string{"v1alpha1.Instance", "Identity", "bool"}
 
 // attachWorldMethods are the methods the world must have: the seam of the sequencer and the one its attach-mode adds. A guard over a file that holds none of
 // them would pass on a file that was emptied.
@@ -276,6 +283,9 @@ func guardAttachSource(name string, src []byte, kind int) []string {
 					t := exprString(fld.Type)
 					if x.Name.Name == "attachWorld" && !slices.Contains(attachWorldFields, t) {
 						add("the world's field of type %s is not one of %v", t, attachWorldFields)
+					}
+					if x.Name.Name == "spreadInstance" && !slices.Contains(spreadInstanceFields, t) {
+						add("a judged Instance's field of type %s is not one of %v", t, spreadInstanceFields)
 					}
 					if clientName != "" && strings.Contains(t, clientName+".") && t != clientName+".Reader" {
 						add("a field of type %s holds more than a Reader", t)
@@ -574,6 +584,8 @@ func attachGuardMutants() []attachGuardMutant {
 		{"a dot-import of the client package", "\nimport . \"sigs.k8s.io/controller-runtime/pkg/client\"\n", "dot-imports sigs.k8s.io/controller-runtime/pkg/client", false},
 		{"reflect, which could call a method by name", "\nimport _ \"reflect\"\n", "imports reflect, which no attach-mode file may", false},
 		{"a wider client in the world", "\ntype mutantWorld struct{ c client.Client }\n", "a field of type client.Client holds more than a Reader", false},
+		{"a judged Instance that holds other Instances", "\ntype spreadInstance struct{ others []v1alpha1.Instance }\n", "a judged Instance's field of type []v1alpha1.Instance is not one of", false},
+		{"math/rand in place of the kernel's randomness", "\nimport _ \"math/rand\"\n", "imports math/rand, which is not on the list", false},
 		// The one HTTP helper.
 		{"a second HTTP verb", "\nfunc mutantGet(w *attachWorld) { w.hc.Get(w.front) }\n", "uses .hc other than as the receiver of Do", false},
 		{"an alias of the HTTP client", "\nfunc mutantAlias(w *attachWorld) { hc := w.hc; hc.Get(w.front) }\n", "uses .hc other than as the receiver of Do", false},
@@ -648,7 +660,8 @@ func TestTheAttachGuardSeesWhatItIsMeantToSee(t *testing.T) {
 	// Mutations of what the world already holds, each by one replacement.
 	for _, m := range []struct{ name, old, new, want string }{
 		{"the world's Reader widened to a client", "\treader client.Reader\n", "\treader client.Client\n", "the world's field of type client.Client is not one of"},
-		{"the world holds an extra field", "\tname   string\n", "\tname   string\n\textra  map[string]string\n", "the world's field of type map[string]string is not one of"},
+		{"the world holds an extra field", "\tname   string\n", "\tname   string\n\textra  map[string]v1alpha1.Instance\n", "the world's field of type map[string]v1alpha1.Instance is not one of"},
+		{"the world holds Instances it does not judge", "\tname   string\n", "\tname   string\n\textra  []v1alpha1.Instance\n", "the world's field of type []v1alpha1.Instance is not one of"},
 		{"the path is another", `const attachChatPath = "/v1/chat/completions"`, `const attachChatPath = "/v1/models"`, `attachChatPath is "/v1/models", want /v1/chat/completions`},
 		{"the verb is GET", "http.MethodPost, w.front+attachChatPath", "http.MethodGet, w.front+attachChatPath", "builds a request that is not a POST of <front> + attachChatPath"},
 		{"the URL is not the front's chat path", "http.MethodPost, w.front+attachChatPath", "http.MethodPost, w.front+\"/other\"", "builds a request that is not a POST of <front> + attachChatPath"},

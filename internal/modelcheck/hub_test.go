@@ -213,4 +213,8 @@ func TestTheHubReadIsBoundedByItsCap(t *testing.T) {
 	if HubReadCap != 5*time.Minute || AttachWorstCase < AttachMostRequests*AttachRequestCap+HubReadCap {
 		t.Errorf("the attach row's worst case %s does not hold the Hub read's cap %s", AttachWorstCase, HubReadCap)
 	}
+	// The command's, judging more than one Instance: six attempts of each check's requests (the text, the tool call, the image pair and the stream), 30 at their cap.
+	if AttachMostAttempts != 6 || CheckMostRequests != 30 || CheckWorstCase < CheckMostRequests*AttachRequestCap+HubReadCap || CheckWorstCase != 250*time.Minute {
+		t.Errorf("the command's worst case %s does not hold %d requests of %s and the Hub read's cap %s", CheckWorstCase, CheckMostRequests, AttachRequestCap, HubReadCap)
+	}
 }
