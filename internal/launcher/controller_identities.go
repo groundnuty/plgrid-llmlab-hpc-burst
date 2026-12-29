@@ -360,8 +360,9 @@ func issueControllerTokens(ctx context.Context, cs kubernetes.Interface, cfg *re
 var controllerIdentitySteps = struct {
 	namespace func(ctx context.Context, cfg *rest.Config) error
 	install   func(ctx context.Context, cfg *rest.Config, log io.Writer) error
+	routing   func(ctx context.Context, cfg *rest.Config, log io.Writer) error
 	issue     func(ctx context.Context, cfg *rest.Config, l layout, log io.Writer) ([]ControllerIdentity, error)
-}{ensureControllerNamespace, InstallControllerRBAC, IssueControllerIdentities}
+}{ensureControllerNamespace, InstallControllerRBAC, InstallFrontRouting, IssueControllerIdentities}
 
 // prepareControllerIdentities leaves the controller identities ready: the namespace hpcburst-system, the
 // ServiceAccounts, roles and bindings installed and reset to the manifest, and a fresh token and kubeconfig
@@ -377,14 +378,20 @@ func prepareControllerIdentities(ctx context.Context, l layout, ports Ports, log
 }
 
 // prepareControllerIdentitiesWith is prepareControllerIdentities against the API server cfg reaches as an
-// administrator: the namespace, then the roles, then the tokens, and none of the later steps after a failed
-// earlier one.
+// administrator: the namespace, then the roles, then the front's routing record and the agents' read of it
+// (InstallFrontRouting: the empty ConfigMap when it is absent, and the agents' Role and RoleBinding there, which
+// need the namespace; HBEP-11, Controllers), then the tokens, and none of the later steps after a failed earlier
+// one. up and upgrade both come here (startControllerSupervisor), so both install the routing record's objects
+// after they create the namespace and before the supervisor starts the front.
 func prepareControllerIdentitiesWith(ctx context.Context, cfg *rest.Config, l layout, log io.Writer) ([]ControllerIdentity, error) {
 	if err := controllerIdentitySteps.namespace(ctx, cfg); err != nil {
 		return nil, err
 	}
 	if err := controllerIdentitySteps.install(ctx, cfg, log); err != nil {
 		return nil, fmt.Errorf("install the controllers' roles: %w", err)
+	}
+	if err := controllerIdentitySteps.routing(ctx, cfg, log); err != nil {
+		return nil, fmt.Errorf("install the front's routing record and the agents' read of it: %w", err)
 	}
 	ids, err := controllerIdentitySteps.issue(ctx, cfg, l, log)
 	if err != nil {

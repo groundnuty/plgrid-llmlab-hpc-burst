@@ -740,18 +740,25 @@ func TestControllerIdentitiesAreMadeReadyInOrder(t *testing.T) {
 		got = append(got, "install")
 		return stepErr(fail, "install")
 	}
+	controllerIdentitySteps.routing = func(ctx context.Context, cfg *rest.Config, log io.Writer) error {
+		got = append(got, "routing")
+		return stepErr(fail, "routing")
+	}
 	controllerIdentitySteps.issue = func(ctx context.Context, cfg *rest.Config, l layout, log io.Writer) ([]ControllerIdentity, error) {
 		got = append(got, "issue")
 		return nil, stepErr(fail, "issue")
 	}
+	// The front's routing record and the agents' read of it come after the namespace they live in, and before the
+	// tokens, so before the supervisor starts the front (HBEP-11, Controllers; HBEP-10, Identities and roles).
 	for _, c := range []struct {
 		fail string
 		want []string
 	}{
-		{"", []string{"namespace", "install", "issue"}},
+		{"", []string{"namespace", "install", "routing", "issue"}},
 		{"namespace", []string{"namespace"}},
 		{"install", []string{"namespace", "install"}},
-		{"issue", []string{"namespace", "install", "issue"}},
+		{"routing", []string{"namespace", "install", "routing"}},
+		{"issue", []string{"namespace", "install", "routing", "issue"}},
 	} {
 		got, fail = nil, c.fail
 		_, err := prepareControllerIdentitiesWith(context.Background(), &rest.Config{}, layout{"/run/st"}, nil)
