@@ -5,8 +5,9 @@ package agentcli
 // resourceVersion it read as the precondition, so an edit made since fails the write. The controller then clears the
 // record, writes status.lastReopen, raises Reopened, and the deployment follows its spec.
 //
-// Like end --now, it is for a caller who may edit the ModelDeployment directly: an agent identity may edit only its
-// purpose annotation (HBEP-10, The capacity guard), so an agent's write is refused, and the command says so.
+// Like end --now, it is for a caller who may edit the ModelDeployment directly. An agent identity, one made by hpcburst
+// identity add, may edit only its purpose annotation (HBEP-10, The capacity guard), so its write is refused, and the
+// command says so; the host's operator identity, the admin kubeconfig, can reopen.
 //
 // It refuses a deployment whose spec.endTime has passed, naming the fix: a reopen then records a new end in the same
 // pass (HBEP-7, The named reopen). It never moves the end time itself: an --end-time flag would make an agent command
@@ -93,7 +94,7 @@ func (rt *cli) reopen(ctx context.Context, o *options, name string, stdout, stde
 			case apierrors.IsConflict(err):
 				return failf(stderr, exitFail, "ModelDeployment %s/%s changed since it was read, so nothing was written; run the command again", ns, name)
 			case strings.Contains(err.Error(), "only the purpose annotation"):
-				return failf(stderr, exitFail, "ModelDeployment %s/%s: the write was refused: an agent identity may edit only a ModelDeployment's purpose annotation (HBEP-10, The capacity guard), so reopening needs a caller who may edit it directly, the operator, as for hpcburst end --now: %v", ns, name, err)
+				return failf(stderr, exitFail, "ModelDeployment %s/%s: the write was refused: reopening needs the host's operator identity, since the capacity guard lets an agent identity (one made by hpcburst identity add) edit only a ModelDeployment's purpose annotation; run it with the host's admin kubeconfig: %v", ns, name, err)
 			}
 			return failf(stderr, exitFail, "set the reopen annotation of ModelDeployment %s/%s: %v", ns, name, err)
 		}

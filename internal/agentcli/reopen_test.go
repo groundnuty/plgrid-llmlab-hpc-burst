@@ -98,7 +98,7 @@ func TestReopenByAnAgentNamesTheCapacityGuard(t *testing.T) {
 	if code := w.run("", "reopen", "m", "-n", testNS); code != exitFail {
 		t.Fatalf("exit %d, want 1", code)
 	}
-	if !strings.Contains(w.errs.String(), "reopening needs a caller who may edit it directly, the operator") {
+	if !strings.Contains(w.errs.String(), "reopening needs the host's operator identity") || !strings.Contains(w.errs.String(), "run it with the host's admin kubeconfig") {
 		t.Errorf("stderr %q", w.errs.String())
 	}
 }
