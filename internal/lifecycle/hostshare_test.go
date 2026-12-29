@@ -106,7 +106,19 @@ func shareProvider(name string, cpus int32) *providerView {
 	pv := planProvider()
 	pv.name = name
 	pv.partition.CPUsPerGPU = i32(cpus)
+	pv.hasClass = true // a batch Provider of the deployment's class, so usable unless a test sets a problem
 	return pv
+}
+
+// specUnsupported is the pass's SpecUnsupported messages.
+func specUnsupported(p *pass) []string {
+	var out []string
+	for _, d := range p.degraded {
+		if d.reason == v1alpha1.ReasonSpecUnsupported {
+			out = append(out, d.message)
+		}
+	}
+	return out
 }
 
 func narrowedEvents(rec *MemoryRecorder) []RecordedEvent {
@@ -129,8 +141,8 @@ func TestHostShareEveryPass(t *testing.T) {
 	t.Run("no allowed Provider fits: SpecUnsupported at once, naming the values", func(t *testing.T) {
 		p, rec := hostSharePass(share, []*providerView{shareProvider("a", 2), shareProvider("b", 3)}, "a")
 		p.checkHostShare()
-		if p.specErr == "" || !strings.Contains(p.specErr, "cpusPerGpu 4 is above partition gpu-part's cpusPerGpu 2") || len(p.degraded) != 1 || p.degraded[0].reason != v1alpha1.ReasonSpecUnsupported {
-			t.Fatalf("specErr %q, degraded %+v", p.specErr, p.degraded)
+		if su := specUnsupported(p); len(su) != 1 || !strings.Contains(su[0], "cpusPerGpu 4 is above partition gpu-part's cpusPerGpu 2") || p.specErr != "" {
+			t.Fatalf("degraded %+v, specErr %q; want one SpecUnsupported naming both values, and no specErr (the pass goes on)", p.degraded, p.specErr)
 		}
 		if n := len(narrowedEvents(rec)); n != 0 {
 			t.Fatalf("%d HostShareNarrowed events with no Provider left that fits; SpecUnsupported says it", n)
@@ -148,8 +160,8 @@ func TestHostShareEveryPass(t *testing.T) {
 		unknown.partition = v1alpha1.PartitionProfile{}
 		p, _ := hostSharePass(share, []*providerView{shareProvider("a", 2), unknown})
 		p.checkHostShare()
-		if p.specErr == "" {
-			t.Fatal("a Provider with no partition counted as fitting")
+		if len(specUnsupported(p)) != 1 {
+			t.Fatalf("a Provider with no partition counted as fitting: %+v", p.degraded)
 		}
 	})
 	t.Run("ended, zero instances, or no share: not judged", func(t *testing.T) {
@@ -180,8 +192,8 @@ func TestHostShareEveryPass(t *testing.T) {
 			!strings.Contains(ev[0].Message, "Provider a") || !strings.Contains(ev[0].Message, "cpusPerGpu 4 is above partition gpu-part's cpusPerGpu 2") || !strings.Contains(ev[0].Message, "go to b") {
 			t.Fatalf("events %+v", ev)
 		}
-		if p.specErr != "" {
-			t.Fatalf("SpecUnsupported while b fits: %q", p.specErr)
+		if len(p.degraded) != 0 {
+			t.Fatalf("Degraded while b fits: %+v", p.degraded)
 		}
 		p, rec = pass(2)
 		p.checkHostShare()
@@ -284,5 +296,66 @@ func TestNarrowedSetHoldsOnlyWhatIsNarrowedNow(t *testing.T) {
 	p.checkHostShare()
 	if p.r.narrowed.size() != 0 {
 		t.Fatalf("a deployment without a host share kept its entry: %d", p.r.narrowed.size())
+	}
+}
+
+// noProvider: a Provider that refused only the host share doesn't make the deployment SpecUnsupported while another
+// allowed Provider's partition fits it but can't take the Instance now (unusable): that one's own condition
+// (ProviderUnavailable) stands. With no partition fitting, the refusal is SpecUnsupported, as for a GPU count. It
+// fails a noProvider that counts every sizing refusal alike.
+func TestHostShareRefusalIsUnsupportedOnlyWhenNothingFits(t *testing.T) {
+	setup := func(bCPUs int32) *pass {
+		a, b := shareProvider("a", 2), shareProvider("b", bCPUs)
+		b.problem = "Provider b is not Ready"
+		p, _ := hostSharePass(memShare(i32(4), ""), []*providerView{a, b})
+		p.r.Config.FrontConfigured = true
+		p.sizingRefused = map[string]string{"a": "resources.cpusPerGpu 4 is above partition gpu-part's cpusPerGpu 2 on Provider a"}
+		p.hostShareRefused = map[string]bool{"a": true}
+		return p
+	}
+	p := setup(8) // b fits, but is not usable
+	p.noProvider()
+	if su := specUnsupported(p); len(su) != 0 || p.specErr != "" {
+		t.Fatalf("SpecUnsupported %v while b's partition fits: b's own condition must stand", su)
+	}
+	p = setup(2) // nothing fits
+	p.noProvider()
+	if su := specUnsupported(p); len(su) == 0 || p.specErr == "" {
+		t.Fatalf("no SpecUnsupported with no partition fitting: %+v", p.degraded)
+	}
+}
+
+// The reconcile pass's own steps forget the narrowed entry: forgetNarrowedIfUnjudged for a deployment that is gone
+// or managed, judgeHostShare for one whose spec fails checkServed. It fails a pass that keeps those entries.
+func TestThePassForgetsTheNarrowedEntry(t *testing.T) {
+	key := types.NamespacedName{Namespace: "ns", Name: "md"}
+	narrowed := func(p *pass) *pass {
+		p.key = key
+		p.r.narrowed.mark(key, p.md.UID, "a")
+		return p
+	}
+	for name, mut := range map[string]func(*pass){
+		"gone": func(p *pass) { p.md = nil; p.forgetNarrowedIfUnjudged() },
+		"managed": func(p *pass) {
+			p.md.Spec.Source.Managed = &v1alpha1.ManagedCatalogEntry{}
+			p.forgetNarrowedIfUnjudged()
+		},
+		"a spec that fails checkServed": func(p *pass) {
+			p.specErr = "a data-parallel-size above 1"
+			p.judgeHostShare()
+		},
+	} {
+		p, _ := hostSharePass(memShare(i32(4), ""), []*providerView{shareProvider("a", 2), shareProvider("b", 8)}, "a")
+		narrowed(p)
+		mut(p)
+		if n := p.r.narrowed.size(); n != 0 {
+			t.Errorf("%s: the narrowed entry kept (%d)", name, n)
+		}
+	}
+	p, _ := hostSharePass(memShare(i32(4), ""), []*providerView{shareProvider("a", 2), shareProvider("b", 8)}, "a")
+	narrowed(p)
+	p.forgetNarrowedIfUnjudged()
+	if p.r.narrowed.size() != 1 {
+		t.Error("a served deployment's entry forgotten by forgetNarrowedIfUnjudged")
 	}
 }

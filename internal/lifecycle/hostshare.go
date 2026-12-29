@@ -113,6 +113,24 @@ func hostShareOf(pvs []*providerView, share *v1alpha1.HostShare) hostShareView {
 	return v
 }
 
+// forgetNarrowedIfUnjudged drops the deployment's narrowed entry when the pass judges no host share: the deployment
+// is gone, or managed. The reconcile pass calls it first.
+func (p *pass) forgetNarrowedIfUnjudged() {
+	if p.md == nil || p.md.Spec.Source.Managed != nil {
+		p.r.narrowed.forget(p.key)
+	}
+}
+
+// judgeHostShare is the served pass's step: the every-pass check while the spec passes checkServed, else the
+// deployment's narrowed entry is dropped (a spec that fails has its own SpecUnsupported, and judges no host share).
+func (p *pass) judgeHostShare() {
+	if p.specErr == "" {
+		p.checkHostShare()
+		return
+	}
+	p.r.narrowed.forget(p.key)
+}
+
 // checkHostShare is the every-pass check of the deployment's host share against its allowed Providers' partitions.
 func (p *pass) checkHostShare() {
 	share := p.md.Spec.Resources

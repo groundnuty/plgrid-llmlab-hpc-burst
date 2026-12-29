@@ -45,15 +45,17 @@ func TestHostShareFits(t *testing.T) {
 // the same Providers and partitions: names first in order, then selector matches by name; a Provider's first allowed
 // partition as its profile describes it.
 func TestProviderSelectionAndPartition(t *testing.T) {
-	all := []Provider{
+	all := []Provider{ // listed out of order, so an unsorted selector match shows
 		{ObjectMeta: metav1.ObjectMeta{Name: "c", Labels: map[string]string{"site": "x"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "d", Labels: map[string]string{"site": "x"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "b", Labels: map[string]string{"site": "x"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "a"}},
 	}
-	// The names in their given order (c before a), then the selector's other match (b), never sorted together.
+	// The names in their given order (c before a), then the selector's other matches by name (b, d), never sorted
+	// together with the names.
 	got, err := SelectedProviderNames(ProviderSelection{Names: []string{"c", "a"}, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"site": "x"}}}, all)
-	if err != nil || strings.Join(got, ",") != "c,a,b" {
-		t.Fatalf("%v %v, want c,a,b", got, err)
+	if err != nil || strings.Join(got, ",") != "c,a,b,d" {
+		t.Fatalf("%v %v, want c,a,b,d", got, err)
 	}
 	// The first allowed partition, found among the profile's however they are ordered.
 	prof := &PlatformProfile{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: PlatformProfileSpec{Partitions: []PartitionProfile{

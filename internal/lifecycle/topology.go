@@ -275,7 +275,7 @@ func partitionSizingShare(pv *providerView, perWorker, workers int32, leaseLimit
 		return v1alpha1.BatchParameters{}, refuse("%s, above the %d per node of partition %s; alpha Instances are single-node (HBEP-7, Provisioning)", needs, bound.Most, part.Name)
 	}
 	if ok, why := v1alpha1.HostShareFits(part, share); !ok {
-		return v1alpha1.BatchParameters{}, refuse("%s on Provider %s (HBEP-4, open question 11: a host share may only lower the partition's)", why, pv.name)
+		return v1alpha1.BatchParameters{}, &unsupported{hostShare: true, msg: fmt.Sprintf("%s on Provider %s (HBEP-4, open question 11: a host share may only lower the partition's)", why, pv.name)}
 	}
 	cpusPerGPU, memPerGPU := *part.CPUsPerGPU, *part.MemPerGPU
 	if share != nil && share.CPUsPerGPU != nil {
