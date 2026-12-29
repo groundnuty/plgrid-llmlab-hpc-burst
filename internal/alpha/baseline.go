@@ -153,7 +153,7 @@ const (
 	// LLMLabProviderName and LLMLabDeploymentName are the managed Provider's and its ModelDeployment's names in the run's stack. The stack is the
 	// run's alone, so the names are fixed, as the examples have them.
 	LLMLabProviderName   = "llmlab"
-	LLMLabDeploymentName = "llmlab-qwen3-vl"
+	LLMLabDeploymentName = "llmlab-bielik"
 )
 
 // The inputs of the caps (the file's comment, "The caps").

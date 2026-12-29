@@ -313,11 +313,21 @@ func TestADeadWorkersRequestsGoToItsSibling(t *testing.T) {
 // restarts it at once, before any request reaches it. Its new process starts only once Envoy holds it out
 // of its routing; meanwhile and until it is verified again, its session's requests go to worker-0 and
 // none reaches worker-1; verified again, it takes them once more.
+//
+// The agent's router probe is held back for the whole test (holdRouterProbe). After the kill worker-1 is dead and
+// Envoy may still route to it, so a probe would eject it as an outlier (one failed connection does), the window
+// this test needs closes (killInWindow re-arms), and each ejection lasts 30 s times the ejections so far, past the
+// wait for both workers healthy again (go race on #883: two ejections in the re-arms, the third 90 s). The hold
+// also makes Envoy's own active check, which this test's restart hook reads (failing), the one that holds
+// worker-1 out, and it keeps the probe out of worker-1's rq_total, which sessionOn and the last check read: a
+// probe counted there could pass either for the session's request. The hold keeps the router watch's reads of
+// Envoy, on which the agent's restart and the report's routerHolds wait (#876), so nothing here needs the probe.
 func TestARestartedWorkersProcessWaitsForEnvoy(t *testing.T) {
 	h := newHarness(t, harnessOptions{envoy: testenv.EnvoyBinary(t), baseEnv: []string{"CUDA_VISIBLE_DEVICES=0,1"}})
 	d := workersRouterState(h, 2)
 	h.set(d)
 	h.waitReport("Envoy holding both workers healthy", time.Minute, routerHolds(map[string]bool{"worker-0": true, "worker-1": true}))
+	holdRouterProbe(t) // no probe may reach the dead worker-1, or count in worker-1's rq_total, which the test reads
 	session := sessionOn(t, h, "worker-1")
 	killAt := killInWindow(t, h, &d, 1)
 	seen := hookRestart(t, h, "worker-1")
