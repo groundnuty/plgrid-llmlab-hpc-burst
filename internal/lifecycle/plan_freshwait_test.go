@@ -47,6 +47,12 @@ func TestPlanningWaitsCountTheOwnWait(t *testing.T) {
 	if got := p.planningWaits(pv); len(got) != 1 {
 		t.Errorf("waits %+v once the status holds job 101, want it once", got)
 	}
+	pv.prov.Status.QueueWaits = nil
+	p.allocs["a-own"].Status.AtProvider.QueueWaitRecorded = true
+	if got := p.planningWaits(pv); len(got) != 0 {
+		t.Errorf("waits %+v for a wait the Provider recorded and no longer holds (aged out), want none", got)
+	}
+	p.allocs["a-own"].Status.AtProvider.QueueWaitRecorded = false
 	delete(p.allocs, "a-own")
 	pv.prov.Status.QueueWaits = nil
 	if w, observed := planningWait(p.planningWaits(pv)); w != time.Hour || observed {
@@ -107,6 +113,21 @@ func markQueued(rg *rig, name string) {
 	rg.t.Fatalf("could not mark Allocation %s", name)
 }
 
+// unrecord makes every Allocation's wait unrecorded (status.atProvider.queueWaitRecorded false), as when the
+// Provider's write of a started job's wait lags the Allocation's start or fails, which the Provider then retries.
+func unrecord(rg *rig) {
+	rg.t.Helper()
+	for _, a := range rg.allocations("md") {
+		if !a.Status.AtProvider.QueueWaitRecorded {
+			continue
+		}
+		a.Status.AtProvider.QueueWaitRecorded = false
+		if err := rg.c.Status().Update(rg.ctx, &a); err != nil {
+			rg.t.Fatal(err)
+		}
+	}
+}
+
 // freshPlanRow runs a fresh Provider's row on a 72 h lease and checks, by hand, when the primary's replacement comes:
 // the hard end (the fake's start + 72 h, a fact read from the Instance) minus the drain window (2 h 10 min), minus
 // (wait + the measured start-to-ready time (ready minus the job's start, facts) + the 30 min margin). Until 10 min
@@ -115,8 +136,9 @@ func markQueued(rg *rig, name string) {
 func freshPlanRow(t *testing.T, queuedWait time.Duration, mark bool, wait time.Duration) {
 	rg := newRig(t, withMaxTime(72*time.Hour))
 	rg.batch.Enqueue(pfake.Script{QueueWait: queuedWait})
-	rg.afterSync = func() { // after every Provider sync, before every pass: the status holds no wait
+	rg.afterSync = func() { // after every Provider sync, before every pass: the Provider's write of the wait lags
 		hoSetWaits(rg)
+		unrecord(rg)
 		if mark {
 			for _, a := range rg.allocations("md") {
 				markQueued(rg, a.Name)
@@ -133,7 +155,7 @@ func freshPlanRow(t *testing.T, queuedWait time.Duration, mark bool, wait time.D
 	if rg.readyCount("md") != 1 {
 		t.Fatal("the primary is not ready after 2 h")
 	}
-	rg.afterSync = func() { hoSetWaits(rg) } // the mark stays on the primary's Allocation; none on the replacement's
+	rg.afterSync = func() { hoSetWaits(rg); unrecord(rg) } // the mark stays on the primary's Allocation; none on the replacement's
 	a, in := rg.allocations("md")[0], rg.instances("md")[0]
 	obs := a.Status.AtProvider
 	if obs.StartTime == nil || obs.SubmitTime == nil || in.Status.ReadyTime == nil || in.Status.LeaseEnd == nil {

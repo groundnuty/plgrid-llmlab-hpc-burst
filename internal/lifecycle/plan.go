@@ -89,8 +89,9 @@ func formatMinutes(d time.Duration) v1alpha1.Duration {
 }
 
 // planningWaits is a Provider's waits as the pass plans from them: those its status records, and the own wait, its
-// job's submission to its start, of each started Allocation of the deployment on that Provider whose job the status
-// does not yet hold. A Provider records a job's wait in a status write of its own, which the pass can see after the
+// job's submission to its start, of each started Allocation of the deployment on that Provider whose wait the
+// Provider has not yet recorded (status.atProvider.queueWaitRecorded false, and its job not among the status's: one
+// recorded and no longer there has aged out of the window). A Provider records a job's wait in a status write of its own, which the pass can see after the
 // Allocation's start, so a first deployment on a fresh Provider would otherwise plan from none. Kept to the newest
 // MaxQueueWaits by start, as the status keeps them, so an own wait older than all of a full status's (one that has
 // aged out) is trimmed again. Not counted: a queued successor's pend, which was behind our own cap, not the scheduler's
@@ -116,7 +117,7 @@ func (p *pass) planningWaits(pv *providerView) []v1alpha1.QueueWait {
 		if pv == nil || a.Labels[v1alpha1.LabelProvider] != pv.name || obs.SubmitTime == nil || obs.StartTime == nil || obs.JobID == "" {
 			continue
 		}
-		if held[obs.JobID] || a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "" || obs.Requeued || obs.RestartCount > 0 {
+		if held[obs.JobID] || obs.QueueWaitRecorded || a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "" || obs.Requeued || obs.RestartCount > 0 {
 			continue
 		}
 		w := v1alpha1.QueueWait{JobID: obs.JobID, SubmitTime: *obs.SubmitTime, StartTime: *obs.StartTime}

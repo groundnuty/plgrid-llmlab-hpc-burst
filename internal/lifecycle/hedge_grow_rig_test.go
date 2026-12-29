@@ -318,9 +318,9 @@ func TestAReplacementHedgesByItsWaits(t *testing.T) {
 // Instances, and R1's hedge time is read as growHedges reads it (needOf, startDeadline, hedgeTime).
 //   - A's 20 waits all 0 s: R1 is planned at 17:19:30 and submitted at 17:19:40, so its expected start, 17:19:40, is not
 //     after the passed deadline (now, 17:19:50): its hedge time is 17:29:40, not now.
-//   - no wait known on A (none recorded, and P and its Allocation gone, so no own wait): the 1 h default is never taken
-//     for an observed wait (amended 2026-12-29), so R1's expected start is the deadline minus the margin, long past,
-//     and its hedge time is its submission plus 10 min.
+//   - no wait observed on A: R1 is planned from the 1 h default (amended 2026-12-29), and the default is never taken
+//     for an observed wait, so R1's expected start is the deadline minus the margin, long past, and its hedge time is
+//     its submission plus 10 min.
 //   - A's waits 10 h: R1's expected start, its submission plus 10 h, is after the passed deadline: its hedge time is now.
 func TestAReplacementWhosePredecessorIsGoneWaitsTheMinimumWait(t *testing.T) {
 	for _, c := range []struct {
@@ -334,13 +334,13 @@ func TestAReplacementWhosePredecessorIsGoneWaitsTheMinimumWait(t *testing.T) {
 			stepUntilClock(h.rig, hoT(17, 19, 0), 5*time.Minute, nil)
 			stepUntilClock(h.rig, hoT(17, 19, 50), 10*time.Second, nil) // R1 made at 17:19:30, submitted at 17:19:40
 		}, false},
-		{"no wait known on A", func(h *hedgeRig) {
+		{"no wait observed on A", func(h *hedgeRig) {
 			stepUntilClock(h.rig, hoT(8, 1, 10), 10*time.Second, nil)
 			setWaits(h.rig, rigProvider, 0, 0) // P's own 0 s wait, recorded when its job started, is cleared
-			// P's own wait still plans R1 (amended 2026-12-29): made at 17:19:30, submitted at 17:19:40. With P and its
-			// Allocation gone from the pass below, no wait is known on A.
-			stepUntilClock(h.rig, hoT(17, 19, 0), 5*time.Minute, nil)
-			stepUntilClock(h.rig, hoT(17, 19, 50), 10*time.Second, nil)
+			// No wait is known (P's own was recorded, so it isn't counted again), so R1 is planned from the 1 h default
+			// (amended 2026-12-29): 17:50:20 minus (1 h + 50 s + 30 min) = 16:19:30, submitted at 16:19:40.
+			stepUntilClock(h.rig, hoT(16, 19, 0), 5*time.Minute, nil)
+			stepUntilClock(h.rig, hoT(16, 20, 0), 10*time.Second, nil)
 		}, false},
 		{"A's waits 10 h: predicted late", func(h *hedgeRig) {
 			setWaits(h.rig, rigProvider, 20, 10*time.Hour)
