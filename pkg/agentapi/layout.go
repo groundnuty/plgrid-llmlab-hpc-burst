@@ -3,6 +3,7 @@ package agentapi
 import (
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -114,6 +115,27 @@ func StagedImagePath(digest string, format ImageFormat) string {
 // checkpoints/<repository>/<revision>.
 func StagedCheckpointDir(repository, revision string) string {
 	return path.Join("checkpoints", repository, revision)
+}
+
+// CheckpointsDir is where the agent stages checkpoints, relative to stagingDir.
+const CheckpointsDir = "checkpoints"
+
+// CheckpointRepositoryForm and CheckpointRevisionForm are the forms a staged checkpoint's repository (<owner>/<name>)
+// and revision (a full commit id) take: the agent stages nothing else, and the staging inventory recognises nothing
+// else (HBEP-11, What is staged).
+var (
+	CheckpointRepositoryForm = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	CheckpointRevisionForm   = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
+
+// CheckpointLockName is the agent's lock file inside a checkpoint's revision directory: every download, move aside
+// and the staging prune's removal runs under it, and it is never removed (HBEP-7, What it runs: Staging).
+const CheckpointLockName = ".hpcburst-stage.lock"
+
+// StagedImageLockPath is the agent's lock beside an image, relative to stagingDir: images/.<64 hex>.lock. Every pull
+// or build, move aside, and the staging prune's removal runs under it, and it is never removed.
+func StagedImageLockPath(digest string) string {
+	return path.Join(ImagesDir, "."+strings.TrimPrefix(digest, "sha256:")+".lock")
 }
 
 // DialHomeDir is the dial-home directory relative to the user's home on the
