@@ -128,6 +128,12 @@ func portsFor(name string, p stack.Ports) stack.Ports {
 		p.Base, p.ClientAddr = 28620, "127.0.0.1:28633"
 		return p
 	}
+	// The serving-window row runs in its own block, 28640-28659 (IMPL-COMMON's for #834's serving-window row), so its live run can't collide
+	// with a stand-in: up's block from 28640, the client listener at base+13, the dial-home listener the settings name.
+	if name == SanoServingWindowName {
+		p.Base, p.ClientAddr = 28640, "127.0.0.1:28653"
+		return p
+	}
 	if name == BetaBulkName {
 		p.ClientAddr = "127.0.0.1:29716"
 		if p.DialHomeListen != "" {

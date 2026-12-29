@@ -161,3 +161,14 @@ func TestTheServingWindowPostNamesNoPath(t *testing.T) {
 		}
 	}
 }
+
+// The row runs in its own port block, 28640-28659 (IMPL-COMMON), and keeps the dial-home listener the settings name.
+func TestTheServingWindowRowRunsInItsOwnPortBlock(t *testing.T) {
+	p := portsFor(SanoServingWindowName, livePorts("192.0.2.10:29999"))
+	if p.Base != 28640 || p.ClientAddr != "127.0.0.1:28653" || p.DialHomeListen != "192.0.2.10:29999" {
+		t.Errorf("ports %+v, want base 28640, the client at 127.0.0.1:28653 and the settings' listener", p)
+	}
+	if q := portsFor(SanoOperatorCommandsName, livePorts("x")); q.Base != 28620 {
+		t.Errorf("the operator-commands row's base is %d: each row keeps its own block", q.Base)
+	}
+}
