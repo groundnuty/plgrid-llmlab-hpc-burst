@@ -24,9 +24,19 @@ const (
 	// TunnelRunOver is what a tunnel row's run budget, and the script's timeout for it, keep over its lease: what follows the
 	// lease in the worst case, with the factor (TestEachStackRowsWorstCaseIsItsWaitsAddedUp), and the two minutes before
 	// the test's deadline at which its waits give up.
-	TunnelRunOver = 29 * time.Minute
-	// CloseTimeout bounds Close: hpcburst down and the cancel of the run's jobs.
-	CloseTimeout = 5 * time.Minute
+	TunnelRunOver = 38 * time.Minute
+	// EpilogMargin is what a cancelled job's epilog may take once its processes are gone (Slurm's KillWait past), while its state still
+	// carries COMPLETING; PassesMargin is what the Provider's controller's passes take round its delete path (the delete's own pass and its
+	// scancel over ssh, a pass every 5 s while it deletes, and the removal of the Allocation's files over ssh). Both are in each profile's
+	// Teardown.Bound.
+	EpilogMargin = time.Minute
+	PassesMargin = time.Minute
+	// StopAndCancel is what Close keeps after the run's Allocations are gone: hpcburst down (stack.DownTimeout) and the cancel of the run's
+	// jobs (EndJobs, a look every 5 s).
+	StopAndCancel = 5 * time.Minute
+	// MaxAllocationsGoneWait is the longest of the profiles' bounds (teardowns): the bound of a row whose profile has none there, and the
+	// script's release's (hack/live-checks.sh, ALLOCATIONS_GONE_SECONDS), which waits for any row's Allocations.
+	MaxAllocationsGoneWait = 7 * time.Minute
 	// ReadyMargin is what a job that started has beyond health.startTimeout to become ready.
 	ReadyMargin = 5 * time.Minute
 	// EndMargin is what a job has beyond the drain window to end.
@@ -36,6 +46,48 @@ const (
 	GuardEvery       = 10 * time.Second
 	GuardResultLooks = 6
 )
+
+// Teardown is what a profile says of an Allocation's delete path once Close has deleted it directly (liveRun.releaseRun, after the verdict):
+// the Provider's controller cancels a job that still runs, and the job carries COMPLETING through Slurm's KillWait (the grace between SIGTERM
+// and SIGKILL, from the profile's facts) and its epilog, which holds the finalizer (internal/providerctl, observeDeleting); then the
+// accounting record waits for the job's final read, at most the profile's lostGrace; then the files go and the finalizer is lifted. An
+// Allocation whose submission is still unresolved, its attempt in flight or unknown with no job yet seen, holds the finalizer until the
+// profile's inflightWindow has passed since the attempt (hold mode; a job that registers after it is a held orphan that never ran), and its
+// files were staged before the submit, so it waits for that instead.
+type Teardown struct {
+	KillWait, LostGrace, InflightWindow time.Duration
+}
+
+// Bound is the longest the delete path takes from the direct delete: the longer of a running job's (KillWait, EpilogMargin, LostGrace) and
+// an unresolved submission's (InflightWindow), and PassesMargin.
+func (t Teardown) Bound() time.Duration {
+	return max(t.KillWait+EpilogMargin+t.LostGrace, t.InflightWindow) + PassesMargin
+}
+
+// teardowns are each stack row profile's Teardown, from the profile as shipped (TestEachProfilesTeardownIsItsOwn reads every one): Athena's
+// and Helios's KillWait is 180 s (scontrol show config, 30 Oct 2026), Sano's 30 s; every one keeps the framework's lostGrace of 2 min and
+// inflightWindow of 5 min.
+var teardowns = map[string]Teardown{
+	"athena":     {KillWait: 180 * time.Second, LostGrace: 2 * time.Minute, InflightWindow: 5 * time.Minute},
+	"athena-now": {KillWait: 180 * time.Second, LostGrace: 2 * time.Minute, InflightWindow: 5 * time.Minute},
+	"helios":     {KillWait: 180 * time.Second, LostGrace: 2 * time.Minute, InflightWindow: 5 * time.Minute},
+	"sano":       {KillWait: 30 * time.Second, LostGrace: 2 * time.Minute, InflightWindow: 5 * time.Minute},
+}
+
+// AllocationsGoneWait bounds Close's wait, before hpcburst down, for every Allocation of the row's run to be gone from the API once Close has
+// deleted the run's deployments and then its Allocations directly: its profile's Teardown.Bound, or MaxAllocationsGoneWait for a row whose
+// profile has none. An Allocation's going is the only sign that the Provider's controller removed its files at the provider, its staging
+// directory with its credential, and lifted its finalizer (HBEP-4).
+func (r Row) AllocationsGoneWait() time.Duration {
+	if t, ok := teardowns[r.ProfileName()]; ok {
+		return t.Bound()
+	}
+	return MaxAllocationsGoneWait
+}
+
+// CloseTimeout bounds the row's Close: the release of the run's deployments and Allocations and the wait for them to go
+// (AllocationsGoneWait), then hpcburst down and the cancel of the run's jobs (StopAndCancel).
+func (r Row) CloseTimeout() time.Duration { return r.AllocationsGoneWait() + StopAndCancel }
 
 // SuccessorWait is how long a no-overlap row waits, from the predecessor's lease end, for its successor to be ready:
 // the wait in the queue the job may take once the GPU is free, then the start it needs. A job not started when the wait
@@ -61,7 +113,9 @@ const StageAgentWait = 5 * time.Minute
 
 // WorstCase is the longest a stack row's test can take when every wait it has runs to its end, added up from the
 // steps' own waits: the stack's start, the first job's wait in the queue (FirstClock), its lease, then what comes after, Close included.
-// The script's timeout for the row must be above it, or the timeout fires before the row's bound can.
+// Close is the row's CloseTimeout: the direct release of the run's deployments and Allocations after its verdict, and the wait for them
+// to go before hpcburst down (its profile's AllocationsGoneWait), then the stop and the cancel. No row drains its deployment for the
+// release: a drain after the verdict proves nothing. The script's timeout for the row must be above it, or the timeout fires before the row's bound can.
 //
 //   - A tunnel row: the job's drain start, a drain window and EndMargin for the job to end, one catch-up, Close.
 //   - The handover: the drain start, a request's deadline for the streams that cross it, a drain window and EndMargin
@@ -90,38 +144,39 @@ func (r Row) WorstCase(pendingMax time.Duration) time.Duration {
 	dw := DrainWindow(tm.MaxRequestDuration, tm.DrainMargin, 0)
 	first, _ := FirstClock(r, pendingMax, r.Lease, dw)
 	lastLooks := GuardResultLooks * GuardEvery
+	closing := r.CloseTimeout()
 	switch r.Name {
 	case "alpha-athena-handover", SanoHandoverName:
-		return StartupWait + first + (r.Lease - dw) + tm.MaxRequestDuration + dw + EndMargin + lastLooks + 2*stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + first + (r.Lease - dw) + tm.MaxRequestDuration + dw + EndMargin + lastLooks + 2*stack.CatchUpWorstCase + closing
 	case "alpha-helios-nooverlap":
-		return StartupWait + first + r.Lease + SuccessorWait(tm, pendingMax) + lastLooks + 2*stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + first + r.Lease + SuccessorWait(tm, pendingMax) + lastLooks + 2*stack.CatchUpWorstCase + closing
 	case BetaRouterName, BetaHeliosRouterName, BetaKeeperName:
-		return StartupWait + first + (r.Lease - dw) + dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + first + (r.Lease - dw) + dw + EndMargin + 2*stack.CatchUpWorstCase + closing
 	case BetaBulkName:
 		// The router row's sum, and the staging of the shipped agent the test shim execs, before the deployment (issue #521, option (A)).
-		return StartupWait + StageAgentWait + first + (r.Lease - dw) + dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + StageAgentWait + first + (r.Lease - dw) + dw + EndMargin + 2*stack.CatchUpWorstCase + closing
 	case SanoModelNanbeigeName, SanoModelInklingName:
 		// A model row (sanomodel.go): every request, the KV reads and the stream are steps before the drain start, which the lease covers, as the
 		// router row's are; there is no worker restart and no events read last. The deployment's end adds a drain window and EndMargin for the job to end,
 		// and its one catch-up (the Allocations'), then Close.
-		return StartupWait + first + r.Lease + EndMargin + stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + first + r.Lease + EndMargin + stack.CatchUpWorstCase + closing
 	case SanoOperatorCommandsName:
 		// The operator-commands row (opcmd.go): check and the first can-submit are steps before the drain start, which the lease covers; the end
 		// comes well before it, by end --now, and then the job's end (a drain window, the idle limit after which retention releases the emptied
 		// Allocation, and EndMargin), the after-end can-submit, the endTime edit's passes (OperatorPassesWait) and the last can-submit are past the
 		// job, each its own term; one catch-up (the Allocations' and Instances', after the passes), then Close.
-		return StartupWait + first + r.Lease + dw + tm.IdleLimit + EndMargin + 2*OperatorCommandTimeout + OperatorPassesWait + stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + first + r.Lease + dw + tm.IdleLimit + EndMargin + 2*OperatorCommandTimeout + OperatorPassesWait + stack.CatchUpWorstCase + closing
 	case "alpha-athena-now-serve", SanoServeName:
-		return StartupWait + first + (r.Lease - dw) + stack.WaitDeadline + dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + first + (r.Lease - dw) + stack.WaitDeadline + dw + EndMargin + 2*stack.CatchUpWorstCase + closing
 	case BetaBaselineName, BetaAthenaBaselineName:
 		// Row A's sum on a one-job row, with what comes before the GPU job: the managed leg's catalog wait and P0 (BaselineP0Wait). The phases are
 		// within the lease before the drain start: each is bounded and checked to fit before it starts (RunBaseline).
-		return StartupWait + BaselineP0Wait + first + (r.Lease - dw) + dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
+		return StartupWait + BaselineP0Wait + first + (r.Lease - dw) + dw + EndMargin + 2*stack.CatchUpWorstCase + closing
 	case "alpha-athena-now-nooverlap":
 		return StartupWait + first + r.Lease + EndMargin + SuccessorAllocationWait + r.StartWait + tm.StartTimeout + ReadyMargin + lastLooks +
-			dw + EndMargin + 2*stack.CatchUpWorstCase + CloseTimeout
+			dw + EndMargin + 2*stack.CatchUpWorstCase + closing
 	}
-	return StartupWait + first + (r.Lease - dw) + dw + EndMargin + stack.CatchUpWorstCase + CloseTimeout
+	return StartupWait + first + (r.Lease - dw) + dw + EndMargin + stack.CatchUpWorstCase + closing
 }
 
 // Scaled is the waits the code adds past a row's bounds, with the margin (BudgetFactorPercent).
