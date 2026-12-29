@@ -2,7 +2,9 @@ package alpha
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -113,4 +115,29 @@ func (r *Recorder) SaveJSON(name string, v any) error {
 // SaveText writes text to name, mode 600.
 func (r *Recorder) SaveText(name, text string) error {
 	return os.WriteFile(filepath.Join(r.dir, name), []byte(text), 0o600)
+}
+
+// ReadText reads name back, and says whether it exists.
+func (r *Recorder) ReadText(name string) (string, bool, error) {
+	b, err := os.ReadFile(filepath.Join(r.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return string(b), true, nil
+}
+
+// RecordedPass says whether the record directory holds a record whose verdict is "pass" (RecordFile, written by Run). No record, a record that
+// cannot be read, or any other verdict is no recorded PASS: the live steps' close keeps a run's evidence then (liveRun.Close).
+func RecordedPass(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, RecordFile))
+	if err != nil {
+		return false
+	}
+	var rec struct {
+		Verdict string `json:"verdict"`
+	}
+	return json.Unmarshal(b, &rec) == nil && rec.Verdict == "pass"
 }

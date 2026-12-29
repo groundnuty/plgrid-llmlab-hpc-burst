@@ -156,10 +156,15 @@ func (s secondHeldRun) catchUpFailed(lists int32) error {
 }
 
 // catchUpFailsSteps is a handover whose scenario ends as the stand-ins' does when their result catch-up's LIST of Allocations fails: the
-// real catch-up, over a real Recorder and a client whose every LIST of Allocations fails, beside a second job that never started.
-type catchUpFailsSteps struct{ *liveRun }
+// real catch-up, over a real Recorder and a client whose every LIST of Allocations fails, beside a second job that never started. The
+// failures end with the scenario (done, as scenarioThen ends them), so that Close's wait for the run's leaving Allocations reads the API.
+type catchUpFailsSteps struct {
+	*liveRun
+	done *atomic.Bool
+}
 
 func (s catchUpFailsSteps) Handover(ctx context.Context, _ Plan) (HandoverObs, error) {
+	defer s.done.Store(true)
 	// syncWatch's body, written out: a function of this package that calls syncWatch is in the watch's inventory under its name
 	// (stack.WatchUses), and one more Handover there would stand in for liveRun's own.
 	const what = "the handover's result"
@@ -282,13 +287,13 @@ esac
 			env := append(os.Environ(), "HB_TEST_STATUS="+status, "HB_TEST_KILL="+strings.Join(kill, " "))
 			h := &stack.Host{T: t, B: stack.Binaries{HPCBurst: bin}, State: state, Env: env, Ports: stack.Ports{Base: 29880}}
 			rec, _ := watchWithResets(t, resetPlan{})
-			lists := new(atomic.Int32)
+			lists, done := new(atomic.Int32), new(atomic.Bool)
 			stop := &stackStop{wait: c.wait}
 			if c.near {
 				stop.deadline = func() (time.Time, bool) { return time.Now().Add(20 * time.Second), true }
 			}
 			r := &liveRun{t: t, guardFail: make(chan struct{}), h: h, watch: rec, stop: stop,
-				c: allocationListFails{Client: crfake.NewClientBuilder().WithScheme(eventScheme(t)).Build(), failed: lists}}
+				c: allocationListFails{Client: crfake.NewClientBuilder().WithScheme(eventScheme(t)).Build(), failed: lists, done: done}}
 			r.w.md = &v1alpha1.ModelDeployment{ObjectMeta: metav1.ObjectMeta{Name: "alpha-0a1b2c3d4e", Namespace: "alpha-rehearsal"}}
 			row := rowOf("alpha-athena-handover")
 			cfg := Config{Row: row, Out: filepath.Join(t.TempDir(), "out"), PendingMax: 10 * time.Minute, FrontLabel: testFrontLabel}
@@ -296,7 +301,7 @@ esac
 			if err != nil {
 				t.Fatal(err)
 			}
-			failures, runErr := Run(context.Background(), cfg, catchUpFailsSteps{r}, tags, t.Logf)
+			failures, runErr := Run(context.Background(), cfg, catchUpFailsSteps{liveRun: r, done: done}, tags, t.Logf)
 			s := secondHeldRun{row: row, cfg: cfg, failures: failures, err: runErr, stop: *r.stop}
 			// What the stand-in checked before this review: the row ends FAIL, and every text of the run's error is there.
 			if got := rowOutcome(row, failures, runErr, nil); got != "FAIL" {
