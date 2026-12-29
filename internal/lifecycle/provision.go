@@ -563,7 +563,7 @@ func (p *pass) ensureAllocation(in *v1alpha1.Instance) error {
 	if pv == nil || !pv.usable() || pv.tooShort != "" {
 		return nil // retried on a later pass, when the Provider is usable again
 	}
-	params, err := partitionSizingFor(pv, in.Spec.Launch.GPUs, v1alpha1.LaunchWorkers(in.Spec.Launch), p.md.Spec.LeaseLimit)
+	params, err := partitionSizingShare(pv, in.Spec.Launch.GPUs, v1alpha1.LaunchWorkers(in.Spec.Launch), p.md.Spec.LeaseLimit, p.md.Spec.Resources)
 	if err != nil {
 		// The Provider's limits changed between the two creates (a zero GPU
 		// cap, say), and the pending Instance already counts as a primary, so

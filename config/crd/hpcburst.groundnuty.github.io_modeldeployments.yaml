@@ -203,6 +203,39 @@ spec:
                 x-kubernetes-validations:
                 - message: name at least one provider, or give a label selector
                   rule: (has(self.names) && size(self.names) > 0) || has(self.selector)
+              resources:
+                description: |-
+                  Resources lowers the CPUs and memory per GPU the deployment's Allocations
+                  request, below its Provider's partition (beta; HBEP-4, open question 11;
+                  HBEP-7, Provisioning; #834). Each value set must be at most the
+                  partition's: a Provider whose partition gives less is refused for the
+                  deployment's new Allocations, and with no allowed Provider that fits the
+                  deployment is Degraded with SpecUnsupported. A value left out takes the
+                  partition's.
+                properties:
+                  cpusPerGpu:
+                    description: CPUsPerGPU is the CPUs per GPU, at most the partition's
+                      cpusPerGpu.
+                    format: int32
+                    maximum: 4096
+                    minimum: 1
+                    type: integer
+                  memPerGpu:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: MemPerGPU is the memory per GPU, at most the partition's
+                      memPerGpu.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: resources.memPerGpu must be positive
+                      rule: quantity(string(self)).isGreaterThan(quantity('0'))
+                type: object
+                x-kubernetes-validations:
+                - message: 'resources sets cpusPerGpu, memPerGpu or both: an empty
+                    resources lowers nothing'
+                  rule: has(self.cpusPerGpu) || has(self.memPerGpu)
               retentionPolicy:
                 description: |-
                   RetentionPolicy is the default retention policy of the Allocations that

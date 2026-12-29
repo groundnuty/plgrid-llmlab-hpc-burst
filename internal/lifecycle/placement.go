@@ -123,7 +123,7 @@ func (p *pass) targetOf(pv *providerView, o placeOpts, record bool) *placeTarget
 		p.at(until)
 		return nil
 	}
-	params, err := partitionSizingFor(pv, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit)
+	params, err := partitionSizingShare(pv, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit, p.md.Spec.Resources)
 	if err != nil {
 		if o.quiet || !record {
 			return nil

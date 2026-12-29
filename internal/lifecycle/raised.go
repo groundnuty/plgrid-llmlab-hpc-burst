@@ -23,6 +23,7 @@ var raisedByLifecycle = map[string][]string{
 		reasonObservationGap, v1alpha1.ReasonPlanStale, v1alpha1.ReasonReferenceSuspect,
 		v1alpha1.ReasonFairShareStale, v1alpha1.ReasonFairShareUnfreeable,
 		v1alpha1.ReasonEndTimeIgnored, v1alpha1.ReasonReopenRefused, v1alpha1.EventReasonKeptAfterFailure,
+		v1alpha1.EventReasonHostShareNarrowed,
 		// EventsNotLogged, raised through this controller's recorder by the durable log's publisher
 		// (internal/eventcount) when it has one (beta; HBEP-8, The durable log, When it is down).
 		eventcount.ReasonEventsNotLogged,

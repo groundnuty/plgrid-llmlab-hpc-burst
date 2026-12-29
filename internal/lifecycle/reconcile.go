@@ -69,6 +69,12 @@ type Reconciler struct {
 
 	memOnce sync.Once
 	mem     *memory
+
+	// narrowed remembers, per ModelDeployment, the hosting Providers whose partitions stopped fitting its host
+	// share, so HostShareNarrowed is raised once each time one stops fitting (hostshare.go). It lives in memory: a
+	// restarted controller raises it at most once more.
+	narrowed narrowedSet
+
 	// slotsOnce and slotTab: the per-Provider submit-slot locks and
 	// expectations every worker shares (slots.go).
 	slotsOnce sync.Once
@@ -467,6 +473,9 @@ func (p *pass) prepareServed() error {
 	}
 	if !p.shutdown {
 		p.checkTimeLimits()
+	}
+	if p.specErr == "" {
+		p.checkHostShare()
 	}
 	if !p.r.Config.FrontConfigured {
 		p.degrade(v1alpha1.ReasonFrontNotConfigured, "no front address and dial-home mode are configured, so no Allocation is submitted (HBEP-11, Single-user host); record one with hpcburst up --front-mode and --front-addr")

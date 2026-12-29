@@ -8,8 +8,6 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -66,28 +64,7 @@ func (p *providerView) usable() bool { return p.problem == "" && p.hasClass && !
 // those listed by name, in order, then those only the selector matches, by
 // name (HBEP-7, What the controller reads).
 func selectedProviderNames(sel v1alpha1.ProviderSelection, all []v1alpha1.Provider) ([]string, error) {
-	out := append([]string(nil), sel.Names...)
-	seen := map[string]bool{}
-	for _, n := range out {
-		seen[n] = true
-	}
-	if sel.Selector != nil {
-		s, err := metav1.LabelSelectorAsSelector(sel.Selector)
-		if err != nil {
-			return nil, fmt.Errorf("providers.selector: %w", err)
-		}
-		var matched []string
-		for i := range all {
-			p := &all[i]
-			if !seen[p.Name] && s.Matches(labels.Set(p.Labels)) {
-				matched = append(matched, p.Name)
-				seen[p.Name] = true
-			}
-		}
-		slices.Sort(matched)
-		out = append(out, matched...)
-	}
-	return out, nil
+	return v1alpha1.SelectedProviderNames(sel, all)
 }
 
 // loadProviders resolves the deployment's allowed Providers with their
@@ -221,15 +198,7 @@ func (r *Reconciler) cachedProfile(ctx context.Context, name string) (*v1alpha1.
 // the first it allows. The error says why there is none, in the words of
 // providerView.problem.
 func allowedPartition(p *v1alpha1.Provider, prof *v1alpha1.PlatformProfile) (v1alpha1.PartitionProfile, error) {
-	if len(p.Spec.AllowedPartitions) == 0 {
-		return v1alpha1.PartitionProfile{}, fmt.Errorf("Provider %s allows no partition", p.Name)
-	}
-	part := p.Spec.AllowedPartitions[0]
-	idx := slices.IndexFunc(prof.Spec.Partitions, func(pp v1alpha1.PartitionProfile) bool { return pp.Name == part })
-	if idx < 0 {
-		return v1alpha1.PartitionProfile{}, fmt.Errorf("Provider %s allows partition %s, which PlatformProfile %s does not describe", p.Name, part, prof.Name)
-	}
-	return prof.Spec.Partitions[idx], nil
+	return v1alpha1.AllowedPartition(p, prof)
 }
 
 // classes returns the accelerator classes the allowed batch partitions offer,
@@ -261,6 +230,15 @@ func partitionSizing(pv *providerView, gpus int32, leaseLimit *v1alpha1.Duration
 // Allocation's GPU count is their product, on one node, refused, never capped, above the same limits
 // (HBEP-7, Several workers, Sizing). With one worker it is partitionSizing, its refusals word for word.
 func partitionSizingFor(pv *providerView, perWorker, workers int32, leaseLimit *v1alpha1.Duration) (v1alpha1.BatchParameters, error) {
+	return partitionSizingShare(pv, perWorker, workers, leaseLimit, nil)
+}
+
+// partitionSizingShare is partitionSizingFor with the deployment's host share (spec.resources; HBEP-4, open question
+// 11; HBEP-7, Provisioning; #834). A share above the partition is refused on this Provider, never clamped, with the
+// same refusal a GPU count that doesn't fit gets, so placement goes on to the next allowed Provider and none left is
+// SpecUnsupported. A value the share sets replaces the partition's before the QOS caps; one it leaves out is the
+// partition's. With no share it is partitionSizingFor exactly.
+func partitionSizingShare(pv *providerView, perWorker, workers int32, leaseLimit *v1alpha1.Duration, share *v1alpha1.HostShare) (v1alpha1.BatchParameters, error) {
 	// Each worker's rung and the router's and the whole Instance's must fit the restarts status.restarts
 	// keeps, so each part's spent rung stays visible (HBEP-7, Several workers, Health and restarts). With
 	// one worker it always fits: (1 + 2) x maxAttemptsPerRung is 24.
@@ -296,6 +274,16 @@ func partitionSizingFor(pv *providerView, perWorker, workers int32, leaseLimit *
 		}
 		return v1alpha1.BatchParameters{}, refuse("%s, above the %d per node of partition %s; alpha Instances are single-node (HBEP-7, Provisioning)", needs, bound.Most, part.Name)
 	}
+	if ok, why := v1alpha1.HostShareFits(part, share); !ok {
+		return v1alpha1.BatchParameters{}, refuse("%s on Provider %s (HBEP-4, open question 11: a host share may only lower the partition's)", why, pv.name)
+	}
+	cpusPerGPU, memPerGPU := *part.CPUsPerGPU, *part.MemPerGPU
+	if share != nil && share.CPUsPerGPU != nil {
+		cpusPerGPU = *share.CPUsPerGPU
+	}
+	if share != nil && share.MemPerGPU != nil {
+		memPerGPU = *share.MemPerGPU
+	}
 	tl, tlBound, err := allocationTimeLimit(pv, leaseLimit)
 	if err != nil {
 		return v1alpha1.BatchParameters{}, err
@@ -306,7 +294,7 @@ func partitionSizingFor(pv *providerView, perWorker, workers int32, leaseLimit *
 		return v1alpha1.BatchParameters{}, fmt.Errorf("the time limit %s, set by %s on partition %s, is under a minute: Slurm counts whole minutes", tl, tlBound, part.Name)
 	}
 	// CPUs and memory are capped at the effective per-job and per-user caps (HBEP-4, Submission, GPU sizing; #745).
-	cpus := gpus * *part.CPUsPerGPU
+	cpus := gpus * cpusPerGPU
 	for _, c := range []struct {
 		cap  *int32
 		name string
@@ -318,7 +306,7 @@ func partitionSizingFor(pv *providerView, perWorker, workers int32, leaseLimit *
 			cpus = *c.cap
 		}
 	}
-	mem := part.MemPerGPU.DeepCopy()
+	mem := memPerGPU.DeepCopy()
 	mem.Mul(int64(gpus))
 	for _, c := range []struct {
 		cap  *resource.Quantity
