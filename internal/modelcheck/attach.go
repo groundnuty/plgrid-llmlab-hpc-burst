@@ -56,8 +56,9 @@ const attachChatPath = "/v1/chat/completions"
 //
 // `hpcburst check` judges every ready Instance of the deployment's own when it has more than one (HBEP-10, Operator checks, amended 2026-12-29): each check then makes
 // at most AttachMostAttempts attempts, the image check's pair counting as one, so it sends at most CheckMostRequests, six of each of the five, 30; CheckWorstCase is
-// those at their cap, the Hub read and the same margin, 4 h 10 min. The margin is for the reads of about two Instances: each further Instance judged adds five reads, each
-// bounded by attachReadCap. No live row runs the command, so no row's timeout stands over CheckWorstCase.
+// those at their cap, the Hub read and the same margin, 4 h 10 min. The margin is for the reads of about two Instances: each further Instance judged adds five reads, and
+// each UID a reply names that is not judged one list (more only while that list fails, up to one for each such reply), each bounded by attachReadCap. No live row runs the
+// command, so no row's timeout stands over CheckWorstCase.
 const (
 	AttachRequestCap   = 8 * time.Minute
 	AttachMostRequests = 5

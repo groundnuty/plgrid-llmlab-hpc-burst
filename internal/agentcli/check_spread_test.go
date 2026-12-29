@@ -721,3 +721,53 @@ func TestCheckALegThatFailsBeforeAnyRequestWinsWithMoreThanOneInstance(t *testin
 		t.Errorf("the front took %d requests", n)
 	}
 }
+
+// Each Instance's KV check reads its OWN verification record, by the name its own status holds: B's record says its engine serves a lower context, so B's KV check fails
+// and A's, whose record is the fixtures', is ok.
+func TestCheckEachInstancesKVCheckReadsItsOwnVerificationRecord(t *testing.T) {
+	b := modelchecktest.Instance(instB, types.UID(uidB), v1alpha1.InstanceReady)
+	b.Status.VerificationRecord = "ver-" + uidB + "-1"
+	recB := modelchecktest.VerificationRecord(32768)
+	recB.Name = b.Status.VerificationRecord
+	o := modelchecktest.Opts{Instances: []*v1alpha1.Instance{modelchecktest.Instance(instA, types.UID(uidA), v1alpha1.InstanceReady), b}, Extra: []client.Object{recB}}
+	w := spreadCheck(t, o, backend(instA, uidA), backend(instB, uidB))
+	code, r := w.spreadJSON()
+	if code != exitFail {
+		t.Fatalf("exit %d, reasons %q", code, r.Check.Reasons)
+	}
+	if got := r.instanceResults(); got[nameA][nKV] != "ok" || got[nameB][nKV] != "fail" {
+		t.Errorf("the KV checks: A %s, B %s", got[nameA][nKV], got[nameB][nKV])
+	}
+	if !slices.Contains(r.Check.Reasons, nameB+": the KV check: the engine serves max-model-len 32768, the example asks 262144") {
+		t.Errorf("the reasons %q", r.Check.Reasons)
+	}
+}
+
+// With more than one Instance, a request that gets no HTTP response is UNKNOWN for the run, never a failure, and does not stop the attempts: every check of replies makes
+// its 6 attempts, as the front counted them, while each Instance's own objects are still judged (KV ok).
+func TestCheckNoAnswerWithMoreThanOneInstanceIsUnknown(t *testing.T) {
+	gone := func(name, uid string) modelchecktest.Backend {
+		return modelchecktest.Backend{Name: name, UID: uid, Fault: "all-no-response"}
+	}
+	w := spreadCheck(t, modelchecktest.Opts{Instances: handover()}, gone(instA, uidA), gone(instB, uidB))
+	code, r := w.spreadJSON()
+	if code != exitUnknown || r.Check.Verdict != "unknown" {
+		t.Fatalf("exit %d, verdict %s, reasons %q", code, r.Check.Verdict, r.Check.Reasons)
+	}
+	for _, c := range r.Check.Checks {
+		if len(c.Failures) != 0 {
+			t.Errorf("%s fails %q", c.Name, c.Failures)
+		}
+	}
+	top := results(r.Check.Checks)
+	if top[nText] != "unknown" || top[nStream] != "unknown" || top[nAttribution] != "unknown" || top[nKV] != "ok" {
+		t.Errorf("over them: %v", top)
+	}
+	if !slices.Contains(r.Check.Reasons, "the run: the text check: the front gave no answer") {
+		t.Errorf("the reasons %q", r.Check.Reasons)
+	}
+	want := map[string]int{"text": 6, "tool": 6, "stream": 6}
+	if got := kinds(w); !mapsEqual(intsToStrings(got), intsToStrings(want)) {
+		t.Errorf("the front took %v, want %v", got, want)
+	}
+}

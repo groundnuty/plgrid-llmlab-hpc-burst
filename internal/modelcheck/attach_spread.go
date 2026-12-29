@@ -153,8 +153,9 @@ func (w *attachWorld) whose(ctx context.Context, status int, h http.Header) answ
 }
 
 // ownerOf says whose the Instance of that UID is: the <namespace>/<name> of one of the deployment's own (its controller owner reference names the deployment by name and
-// UID), or "" for one that is not (another deployment's, or no Instance the namespace holds). The deployment's Instances are read again, once for each UID not read yet;
-// false when that read failed.
+// UID), or "" for one that is not (another deployment's, or no Instance the namespace holds: one that answered and has gone since, which does not come back). The
+// deployment's Instances are read again, once for each UID not read yet, and what the read found or did not find is kept; false when that read failed, which the next
+// reply naming such a UID tries again (each read bounded by attachReadCap).
 func (w *attachWorld) ownerOf(ctx context.Context, uid string) (string, bool) {
 	if uid == "" {
 		return "", true
@@ -179,6 +180,9 @@ func (w *attachWorld) ownerOf(ctx context.Context, uid string) (string, bool) {
 			name = in.Namespace + "/" + in.Name
 		}
 		w.owners[string(in.UID)] = name
+	}
+	if _, found := w.owners[uid]; !found {
+		w.owners[uid] = ""
 	}
 	return w.owners[uid], true
 }
