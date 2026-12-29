@@ -160,11 +160,6 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 		return nil, fmt.Errorf("snapshot of the objects before the upgrade: %w", err)
 	}
 	logf(o.Log, "upgrading %s to %s: %d objects recorded", st.Version, bin.Version, len(before))
-	// The stack id, before the backup, which records it: a state directory whose first up came before the marker gets
-	// its id here (stackid.go).
-	if _, err := l.ensureStackID(); err != nil {
-		return nil, err
-	}
 
 	nst, backup, stopDur, readyAt, err := replaceHost(ctx, l, st, bin, realHost{}, o.Grace, o.ReadyTimeout, o.Log)
 	if err != nil {
@@ -283,6 +278,12 @@ func replaceHost(ctx context.Context, l layout, st *State, bin Binary, ops hostO
 		return nil, "", 0, 0, fmt.Errorf("stopping the old host: %w", err)
 	}
 	stopDur = time.Since(t0)
+	// The stack id, once the old host is stopped (so no controller started without one still submits beside it) and
+	// before the backup, which records it: a state directory whose first up came before the marker gets its id here
+	// (stackid.go).
+	if _, err := l.ensureStackID(); err != nil {
+		return nil, "", stopDur, 0, fmt.Errorf("the old host is stopped, but the stack id could not be written (nothing was started; hpcburst up starts %s again): %w", st.Version, err)
+	}
 	backup, err = backupStore(l, st.Version)
 	if err != nil {
 		return nil, "", stopDur, 0, fmt.Errorf("the old host is stopped, but the store could not be backed up (nothing was started; hpcburst up starts %s again): %w", st.Version, err)

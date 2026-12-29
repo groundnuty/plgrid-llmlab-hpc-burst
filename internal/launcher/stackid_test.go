@@ -2,10 +2,13 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 )
@@ -180,5 +183,67 @@ func TestAnUpRefusedOnTheStoreVersionWritesNoStackID(t *testing.T) {
 	}
 	if _, err := os.Stat(l.stackIDFile()); !os.IsNotExist(err) {
 		t.Errorf("a refused up wrote %s: %v", l.stackIDFile(), err)
+	}
+}
+
+// An upgrade writes the stack id once the old host is stopped, so no controller started without one still submits
+// beside it, and before the backup, which records it; a stop that fails writes none.
+func TestAnUpgradeWritesTheStackIDAfterTheStopAndBeforeTheBackup(t *testing.T) {
+	st := &State{Version: "v1.35.9+k3s1", Ports: Ports{API: 1, HTTPS: 2, KCM: 3, LB: 4}}
+	newBin := Binary{Version: mustVersion(t, "v1.36.5+k3s1")}
+	l := storeLayout(t)
+	putStore(t, l, "v1", "tok", "")
+	if err := l.saveStoreVersion("v1.35.9+k3s1", "up"); err != nil {
+		t.Fatal(err)
+	}
+	failing := &fakeHostOps{t: t, l: l, stopErr: errors.New("the stop failed")}
+	if _, _, _, _, err := replaceHost(context.Background(), l, st, newBin, failing, time.Second, time.Second, nil); err == nil {
+		t.Fatal("an upgrade whose stop failed went on")
+	}
+	if _, err := os.Stat(l.stackIDFile()); !os.IsNotExist(err) {
+		t.Errorf("an upgrade whose stop failed wrote %s: %v", l.stackIDFile(), err)
+	}
+	ops := &fakeHostOps{t: t, l: l}
+	_, backup, _, _, err := replaceHost(context.Background(), l, st, newBin, ops, time.Second, time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := l.readStackID()
+	if err != nil || id == "" {
+		t.Fatalf("the stack id after the upgrade: %q, %v", id, err)
+	}
+	if info, err := readBackupInfo(backup); err != nil || info.StackID != id {
+		t.Errorf("backup.json's stack id %q, %v; want %q", info.StackID, err, id)
+	}
+}
+
+// A backup whose backup.json holds a malformed stack id is refused before anything changes.
+func TestRestoreRefusesAMalformedStackIDInTheBackup(t *testing.T) {
+	backup, dst := restoreWithIDs(t, "aaaaaaaaaaaa", "")
+	path := filepath.Join(backup, backupInfoFile)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info map[string]any
+	if err := json.Unmarshal(b, &info); err != nil {
+		t.Fatal(err)
+	}
+	info["stack_id"] = "AAAAAAAAAAAA"
+	if b, err = json.Marshal(info); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Restore(RestoreOptions{StateDir: dst.dir, Backup: backup})
+	if err == nil || !strings.Contains(err.Error(), "not 12 lowercase hex characters") {
+		t.Fatalf("restore of a backup with a malformed stack id: %v; want a refusal", err)
+	}
+	if db, _ := os.ReadFile(dst.storeDB()); string(db) != "v2" {
+		t.Errorf("the refused restore changed the store: %q", db)
+	}
+	if _, err := os.Stat(dst.stackIDFile()); !os.IsNotExist(err) {
+		t.Errorf("the refused restore wrote a stack id: %v", err)
 	}
 }

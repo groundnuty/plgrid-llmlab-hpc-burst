@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/relaykeeper"
 )
 
@@ -160,15 +161,20 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	if o.Now != nil {
 		now = o.Now
 	}
-	if err := writeRestoreRecord(l.dir, RestoreRecord{RestoredAt: now().UTC(), Backup: src, StackIDRecorded: info.StackID != ""}); err != nil {
+	// A recovery into a state directory without a stack id keeps the backup's, written before the record says so, so
+	// the record never claims an id the state directory lacks; a failed write is recorded as none.
+	recorded := info.StackID != ""
+	var idErr error
+	if recorded && localID == "" {
+		if idErr = l.writeStackID(info.StackID); idErr != nil {
+			recorded = false
+		}
+	}
+	if err := writeRestoreRecord(l.dir, RestoreRecord{RestoredAt: now().UTC(), Backup: src, StackIDRecorded: recorded}); err != nil {
 		return rep, fmt.Errorf("the API store is restored, but the restore record was not written, so hpcburst can-submit cannot know of the restore: %w", err)
 	}
-	// A recovery into a state directory without a stack id keeps the backup's, once the store is restored, so a
-	// restore that fails midway writes none.
-	if info.StackID != "" && localID == "" {
-		if err := l.writeStackID(info.StackID); err != nil {
-			return rep, fmt.Errorf("the API store is restored, but the backup's stack id was not written: %w", err)
-		}
+	if idErr != nil {
+		return rep, fmt.Errorf("the API store is restored, but the backup's stack id was not written (the restore record says none was recorded): %w", idErr)
 	}
 	logf(o.Log, "restored the store of k3s %s from %s", info.Version, src)
 	if rep.Replaced != "" {
@@ -194,6 +200,9 @@ func readBackupInfo(dir string) (backupInfo, error) {
 	}
 	if err := json.Unmarshal(b, &info); err != nil {
 		return info, fmt.Errorf("%s: %w", filepath.Join(dir, backupInfoFile), err)
+	}
+	if info.StackID != "" && !v1alpha1.ValidStackID(info.StackID) {
+		return info, fmt.Errorf("%s: its stack_id %q is not 12 lowercase hex characters", filepath.Join(dir, backupInfoFile), info.StackID)
 	}
 	if _, err := ParseVersion(info.Version); err != nil {
 		return info, fmt.Errorf("%s: %w", filepath.Join(dir, backupInfoFile), err)
