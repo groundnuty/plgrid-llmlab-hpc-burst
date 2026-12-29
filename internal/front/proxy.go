@@ -31,7 +31,8 @@ type Proxy struct {
 	host     agentapi.Host
 	clk      clock.Clock
 	router   *Router
-	keys     *ClientKeys
+	keys     *ClientKeys   // the set ProxyOptions gave, in force while keySet is nil
+	keySet   *clientKeySet // the set Run reads and reloads on SIGHUP; nil in a Proxy a test builds
 	sink     *usage.Sink
 	metrics  *Metrics // nil: none
 	log      *slog.Logger
@@ -209,13 +210,19 @@ func workloadHeaderValue(h http.Header, name string) string {
 // only so that a test can count the comparisons a request costs.
 var sameWorkloadValue = func(a, b string) bool { return a == b }
 
-// authenticate checks the bearer key against the client keys file.
+// authenticate checks the bearer key against the client keys in force when the request arrives:
+// a reload that swaps the set later does not touch a request already past this check (HBEP-5,
+// Request path step 1).
 func (p *Proxy) authenticate(r *http.Request) (string, bool) {
 	scheme, key, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" {
 		return "", false
 	}
-	return p.keys.Match(strings.TrimSpace(key))
+	keys := p.keys
+	if p.keySet != nil {
+		keys = p.keySet.current()
+	}
+	return keys.Match(strings.TrimSpace(key))
 }
 
 // forward chooses a target, sends, and relays (HBEP-5, Request path steps 5
