@@ -3,11 +3,15 @@ package agentcli
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -108,5 +112,49 @@ func TestReopenByAnAgentNamesTheCapacityGuard(t *testing.T) {
 	}
 	if !strings.Contains(w.errs.String(), "reopening needs the host's operator identity") || !strings.Contains(w.errs.String(), "run it with the host's admin kubeconfig") {
 		t.Errorf("stderr %q", w.errs.String())
+	}
+}
+
+// reopen recognises the capacity guard's refusal by the guard's own words (capacityGuardEditRefusal), and nothing else ties
+// the two: reword the guard's message and reopen would stop giving its refusal, silently. So the message is READ from
+// config/admission/capacity-guard.yaml, the file the launcher installs (config/admission/embed.go), and found by what the
+// validation does, never by what it says: the one validation whose expression tests the annotations against
+// variables.editableAnnotations. Then the command is driven with that very message.
+func TestReopenRecognisesTheCapacityGuardsOwnMessage(t *testing.T) {
+	f, err := os.Open(filepath.Join("..", "..", "config", "admission", "capacity-guard.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	if err := utilyaml.NewYAMLOrJSONDecoder(f, 4096).Decode(policy); err != nil {
+		t.Fatalf("decode config/admission/capacity-guard.yaml: %v", err)
+	}
+	if policy.Kind != "ValidatingAdmissionPolicy" || len(policy.Spec.Validations) == 0 {
+		t.Fatalf("the first document of config/admission/capacity-guard.yaml is a %q with %d validations, want a ValidatingAdmissionPolicy with some", policy.Kind, len(policy.Spec.Validations))
+	}
+	var messages []string
+	for _, v := range policy.Spec.Validations {
+		if strings.Contains(v.Expression, "variables.editableAnnotations") {
+			messages = append(messages, v.Message)
+		}
+	}
+	if len(messages) != 1 {
+		t.Fatalf("config/admission/capacity-guard.yaml has %d validations on variables.editableAnnotations (messages %q), want exactly one: update this test to say which one answers a write of another annotation, and capacityGuardEditRefusal in reopen.go to its message", len(messages), messages)
+	}
+	guard := messages[0]
+	if !strings.Contains(guard, capacityGuardEditRefusal) {
+		t.Fatalf("the capacity guard's message for an annotation edit is %q, which no longer contains %q, the text hpcburst reopen recognises it by: update capacityGuardEditRefusal in internal/agentcli/reopen.go (and the guard's other pins, api/v1alpha1/e2e/admission_capacity_test.go) together with the message", guard, capacityGuardEditRefusal)
+	}
+	w := newWorld(t, []client.Object{reopenMD(v1alpha1.EndRecordEndTime, t0.Add(-2*time.Hour), nil)}, interceptor.Funcs{
+		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+			return errors.New("ValidatingAdmissionPolicy '" + policy.Name + "' denied request: " + guard)
+		},
+	})
+	if code := w.run("", "reopen", "m", "-n", testNS); code != exitFail {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	if !strings.Contains(w.errs.String(), "reopening needs the host's operator identity") {
+		t.Errorf("with the guard's own message %q, stderr %q: want the refusal that says reopening needs the host's operator identity", guard, w.errs.String())
 	}
 }
