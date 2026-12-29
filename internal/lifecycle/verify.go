@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -440,6 +441,11 @@ func (p *pass) becomeReady(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) er
 	}
 	// Its ID's proof and the removal of its mark, in the pass's own view at once (proven.go).
 	p.noteReady(in)
+	// A hold of its ID lifts at once (hold.go); a failed lift write fails the pass after step 6.
+	if err := p.liftOnReady(in); err != nil {
+		p.liftErr = errors.Join(p.liftErr, err)
+		return err
+	}
 	// A retry on an Allocation kept after a failure is ready: the mark is cleared (HBEP-7, Keep on failure, The mark). A
 	// failed clear here is retried later in the same pass by clearKeptMarks, which reports its own error.
 	_ = p.clearKeptMark(alloc)
