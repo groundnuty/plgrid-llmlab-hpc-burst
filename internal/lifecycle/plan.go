@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -90,37 +91,57 @@ func formatMinutes(d time.Duration) v1alpha1.Duration {
 // planningWaits is a Provider's waits as the pass plans from them: those its status records, and the own wait, its
 // job's submission to its start, of each started Allocation of the deployment on that Provider whose job the status
 // does not yet hold. A Provider records a job's wait in a status write of its own, which the pass can see after the
-// Allocation's start, so a first deployment on a fresh Provider would otherwise plan from none. A queued successor's
-// pend was behind our own cap, not the scheduler's queue, and is no wait (HBEP-7, No-overlap mode; issue #195).
+// Allocation's start, so a first deployment on a fresh Provider would otherwise plan from none. Kept to the newest
+// MaxQueueWaits by start, as the status keeps them, so an own wait older than all of a full status's (one that has
+// aged out) is trimmed again. Not counted: a queued successor's pend, which was behind our own cap, not the scheduler's
+// queue (HBEP-7, No-overlap mode; issue #195); a requeued job's, whose start is a later execution's; and a wait with no
+// submission time, or a start before it, which would read as centuries (validWait). Such a recorded wait is skipped
+// too.
 func (p *pass) planningWaits(pv *providerView) []v1alpha1.QueueWait {
 	var recorded []v1alpha1.QueueWait
 	if pv != nil && pv.prov != nil {
 		recorded = pv.prov.Status.QueueWaits
 	}
 	held := map[string]bool{}
+	var waits []v1alpha1.QueueWait
 	for _, w := range recorded {
 		held[w.JobID] = true
+		if validWait(w) {
+			waits = append(waits, w)
+		}
 	}
-	waits := recorded
-	names := make([]string, 0, len(p.allocs))
-	for name := range p.allocs {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
-		a := p.allocs[name]
+	added := false
+	for _, a := range p.allocs {
 		obs := a.Status.AtProvider
 		if pv == nil || a.Labels[v1alpha1.LabelProvider] != pv.name || obs.SubmitTime == nil || obs.StartTime == nil || obs.JobID == "" {
 			continue
 		}
-		if held[obs.JobID] || a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "" {
+		if held[obs.JobID] || a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "" || obs.Requeued || obs.RestartCount > 0 {
 			continue
 		}
-		held[obs.JobID] = true
-		if waits == nil || len(waits) == len(recorded) {
-			waits = append([]v1alpha1.QueueWait(nil), recorded...)
+		w := v1alpha1.QueueWait{JobID: obs.JobID, SubmitTime: *obs.SubmitTime, StartTime: *obs.StartTime}
+		if !validWait(w) {
+			continue
 		}
-		waits = append(waits, v1alpha1.QueueWait{JobID: obs.JobID, SubmitTime: *obs.SubmitTime, StartTime: *obs.StartTime})
+		held[obs.JobID], added = true, true
+		waits = append(waits, w)
+	}
+	if !added {
+		return waits
+	}
+	sort.SliceStable(waits, func(i, j int) bool {
+		if !waits[i].StartTime.Equal(&waits[j].StartTime) {
+			return waits[i].StartTime.Before(&waits[j].StartTime)
+		}
+		return waits[i].JobID < waits[j].JobID
+	})
+	if len(waits) > v1alpha1.MaxQueueWaits {
+		waits = waits[len(waits)-v1alpha1.MaxQueueWaits:]
 	}
 	return waits
+}
+
+// validWait reports whether a wait reads as one: a submission time set, and a start not before it.
+func validWait(w v1alpha1.QueueWait) bool {
+	return !w.SubmitTime.IsZero() && !w.StartTime.IsZero() && !w.StartTime.Before(&w.SubmitTime)
 }

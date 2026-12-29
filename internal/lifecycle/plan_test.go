@@ -154,6 +154,11 @@ func TestPlanningWait(t *testing.T) {
 	if w, observed := planningWait(planWaits(10, 20)); w != 20*time.Minute || !observed {
 		t.Errorf("two waits: %s, observed %t; want the largest, 20 min, observed", w, observed)
 	}
+	// The default clamps at the primary's start like any wait: 10:00 - (60 + 15 + 30) min = 08:15, before 09:00.
+	drain, primary := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC), time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
+	if got := replacementTime(drain, primary, nil, 15*time.Minute, 30*time.Minute); !got.Equal(primary) {
+		t.Errorf("no waits on a lease too short for the default: %s, want the primary's start 09:00", got.Format(time.TimeOnly))
+	}
 }
 
 // TestLateAt covers HBEP-7, Handover, "Lateness": the predecessor's drain start

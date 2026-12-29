@@ -207,10 +207,10 @@ func replacementStart(t *testing.T, h *hedgeRig, r1Wait time.Duration) string {
 //     hedge and P.
 //   - A's waits 2 h: R1 is planned at 17:50:20 minus (2 h + 50 s + 30 min), 15:19:30, and submitted at 15:19:40, so
 //     its expected start is 17:19:40: B's member comes then, none at 17:19:30.
-//   - no wait recorded on A (P's own 0 s wait is cleared from A's status once it is recorded): P's own wait counts all
-//     the same (HBEP-7, Handover and Hedging, amended 2026-12-29), so the row is the next one's: R1 is planned at
-//     17:19:30, and B's member comes at 17:29:40, none at 17:29:30. Before, R1 was made at P's start and its member at
-//     17:19:30.
+//   - no wait known on A (A's status cleared, and P's own wait not counted: its Allocation is marked a queued
+//     successor): R1 is planned from the 1 h default, 17:50:20 minus (1 h + 50 s + 30 min) = 16:19:30 (before
+//     2026-12-29, at P's start), and its expected start with no wait known is the deadline minus the margin, 17:19:30,
+//     since the default is never taken for an observed wait: B's member comes at 17:19:30, none at 17:19:20.
 //   - one 0 s wait on A (P's own, left in A's status): R1 is planned from it at 17:49:30 minus (0 + 50 s + 30 min) =
 //     17:19:30 and submitted at 17:19:40, so its expected start is its submission, and the minimum wait moves its hedge
 //     time to the submission plus 10 min: B's member comes at 17:29:40, none at 17:29:30. Before the minimum wait it
@@ -249,7 +249,7 @@ func TestAReplacementHedgesByItsWaits(t *testing.T) {
 	}{
 		{"A's waits 2 h", 2 * time.Hour, 20, 10 * time.Hour, hoT(17, 19, 40), time.Time{}},
 		{"A's waits 2 h, R1 starts at 17:09:40", 2 * time.Hour, 20, time.Hour*1 + 50*time.Minute, time.Time{}, time.Time{}},
-		{"no wait recorded on A: P's own 0 s counts", 0, 0, 10 * time.Hour, hoT(17, 29, 40), hoT(17, 19, 0)},
+		{"no wait on A", 0, 0, 10 * time.Hour, hoT(17, 19, 30), time.Time{}},
 		{"one 0 s wait on A", 0, 1, 10 * time.Hour, hoT(17, 29, 40), hoT(17, 19, 0)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -260,7 +260,8 @@ func TestAReplacementHedgesByItsWaits(t *testing.T) {
 			case c.wait > 0:
 				setWaits(h.rig, rigProvider, 20, c.wait)
 			case c.seen == 0:
-				setWaits(h.rig, rigProvider, 0, 0) // P's own 0 s wait, recorded when its job started, is cleared
+				setWaits(h.rig, rigProvider, 0, 0)                           // P's own 0 s wait, recorded when its job started, is cleared
+				markQueued(h.rig, h.mustInstance(p).Spec.AllocationRef.Name) // and P's own wait isn't counted: none known
 			}
 			end := c.at
 			if end.IsZero() {

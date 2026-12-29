@@ -161,6 +161,9 @@ type rig struct {
 	// returned, nil for none). It returns true when it handled the error, which then does not fail the test: it plays
 	// crossplane's managed reconciler, which turns a failed delete into Synced=False and retries it with backoff.
 	syncHook func(provider string, err error) bool
+	// afterSync, when set, runs in Step after the Providers' syncs and before the controller's pass: a seam for a row
+	// that must change what the pass reads from them (a Provider's waits, an Allocation's observed times).
+	afterSync func()
 	// noTunnels: syncAgents does not play the path-state writer
 	// (syncTunnels), so a test sets TunnelConnected itself, or leaves it
 	// absent.
@@ -460,6 +463,9 @@ func (rg *rig) Step() {
 		if err := x.prov.Sync(rg.ctx); !rg.syncHandled(x.name, err) {
 			rg.t.Fatalf("provider %s sync: %v", x.name, err)
 		}
+	}
+	if rg.afterSync != nil {
+		rg.afterSync()
 	}
 	rg.syncAgents()
 	rg.reconcileAll()
