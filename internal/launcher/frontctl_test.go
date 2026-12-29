@@ -356,6 +356,45 @@ func TestRestartFrontInterruptedWithinItsGraceKillsNothing(t *testing.T) {
 	_ = syscall.Kill(stubborn.Proc.PID, syscall.SIGKILL)
 }
 
+// TestReloadTrustsOnlyTheHeldFrontsAnswer: a /healthz answer on the front's address from another process than the
+// held front is never trusted: the reload sends no signal on it (the fake front has no SIGHUP handler, so a signal
+// would end it) and ends unknown.
+func TestReloadTrustsOnlyTheHeldFrontsAnswer(t *testing.T) {
+	f := frontFixture(t)
+	first := f.frontUp()
+	// The next front serves nothing on its address, and another process answers there with keys.
+	f.steer("no-health", "")
+	t.Cleanup(func() { f.unsteer("no-health") })
+	if err := syscall.Kill(first.Proc.PID, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	quiet := f.entryNamed(frontEntryName, "the quiet front", func(e EntryRecord) bool {
+		return e.State == entryRunning && e.Proc != nil && e.Proc.PID != first.Proc.PID
+	})
+	var ln net.Listener
+	var err error
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if ln, err = net.Listen("tcp", f.st.Ports.FrontHealthAddr()); err == nil || time.Now().After(end) {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"keys":{"generation":1,"count":1,"sha256":"aa","attempts":0}}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	res := ReloadFrontKeys(context.Background(), ReloadOptions{StateDir: f.l.dir, SHA256: "aa", Wait: 2 * time.Second})
+	if res.Outcome != ReloadUnknown || res.PID != 0 {
+		t.Fatalf("a reload on another process's answer: %+v", res)
+	}
+	if syscall.Kill(quiet.Proc.PID, 0) != nil {
+		t.Errorf("the front (pid %d) was signalled on another process's answer", quiet.Proc.PID)
+	}
+}
+
 // TestRestartFrontReportsAFrontThatCrashesAtStart: the supervisor's record shows the new front exited again
 // after the command's signal: exit 1, naming that last exit.
 func TestRestartFrontReportsAFrontThatCrashesAtStart(t *testing.T) {

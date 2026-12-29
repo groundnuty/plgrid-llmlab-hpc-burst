@@ -344,8 +344,14 @@ func (k *keysRun) reloadAfter(ctx context.Context, found launcher.FrontConfigFou
 	case found.Recorded == "":
 		res = launcher.ReloadResult{Outcome: launcher.ReloadUnknown, NotRunning: true, Detail: "no front is running from " + found.StateDir}
 	case !found.RecordedIsThis():
-		res = launcher.ReloadResult{Outcome: launcher.ReloadUnknown,
-			Detail: fmt.Sprintf("the running front reads another configuration, %s, not %s: nothing was signalled", found.Recorded, found.Path)}
+		// The host's record names another configuration. Only a front that runs is said to read it; with none
+		// running, the file takes effect for a front started with this configuration, not at the recorded one's start.
+		detail := fmt.Sprintf("the running front reads another configuration, %s, not %s: nothing was signalled", found.Recorded, found.Path)
+		if running, known, why := launcher.FrontRunning(found.StateDir); known && !running {
+			detail = fmt.Sprintf("no front is running from %s (%s), and the host's record names another configuration, %s, not %s: nothing was signalled; the change stands for a front started with %s",
+				found.StateDir, why, found.Recorded, found.Path, found.Path)
+		}
+		res = launcher.ReloadResult{Outcome: launcher.ReloadUnknown, Detail: detail, OtherConfig: true}
 	default:
 		res = launcher.ReloadFrontKeys(ctx, launcher.ReloadOptions{StateDir: found.StateDir, SHA256: sha})
 	}
@@ -364,6 +370,9 @@ func (k *keysRun) reloadAfter(ctx context.Context, found launcher.FrontConfigFou
 		return k.fail(exitFail, "the front refused the file (%s) and keeps the set in force (generation %d)", res.Detail, gen())
 	case loadErr != nil:
 		return k.fail(exitFail, "%v; the front's outcome is unknown: %s", loadErr, res.Detail)
+	case res.OtherConfig:
+		k.rep.Exit = exitStopped
+		k.say("the outcome is unknown: %s", res.Detail)
 	case res.NotRunning:
 		k.rep.Exit = exitStopped
 		k.say("the outcome is unknown: %s; the change stands and takes effect at the front's next start", res.Detail)

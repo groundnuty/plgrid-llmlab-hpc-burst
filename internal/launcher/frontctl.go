@@ -268,10 +268,13 @@ type ReloadResult struct {
 	Outcome ReloadOutcome `json:"outcome"`
 	// NotRunning is true when the outcome is unknown because no front runs at all: the edit then takes
 	// effect at the front's next start.
-	NotRunning bool       `json:"not_running,omitempty"`
-	PID        int        `json:"pid,omitempty"`
-	Before     *FrontKeys `json:"before,omitempty"`
-	After      *FrontKeys `json:"after,omitempty"`
+	NotRunning bool `json:"not_running,omitempty"`
+	// OtherConfig is true when nothing was signalled because the host's record names another front
+	// configuration than the one the command found.
+	OtherConfig bool       `json:"other_config,omitempty"`
+	PID         int        `json:"pid,omitempty"`
+	Before      *FrontKeys `json:"before,omitempty"`
+	After       *FrontKeys `json:"after,omitempty"`
 	// Detail says why the outcome is unknown, or what the front refused (its lastError, fixed words).
 	Detail string `json:"detail,omitempty"`
 }
@@ -310,18 +313,39 @@ func ReloadFrontKeys(ctx context.Context, o ReloadOptions) ReloadResult {
 		r.NotRunning = true
 		return r
 	}
-	// A front that is not running (its supervisor gone, or held in its backoff with no process, or its process gone)
-	// reads the file at its next start: the command says so at once, never after the wait (HBEP-10).
-	if f0, _, err := openSupervisedFront(l); err != nil {
-		if errors.Is(err, errNoFront) {
-			r := unknown("%v", err)
-			r.NotRunning = true
-			return r
-		}
-	} else {
-		f0.h.Close()
+	// The front is opened, and its handle held, before anything is read of it: every /healthz answer the command
+	// trusts is one its process gives while it holds the address, so a front that exits or is replaced meanwhile is
+	// never signalled on another's answer, nor judged by another's counter. A front that is not running (its
+	// supervisor gone, held in its backoff with no process, or its process gone) reads the file at its next start:
+	// the command says so at once, never after the wait (HBEP-10).
+	f, _, err := openSupervisedFront(l)
+	if err != nil {
+		r := unknown("%v: nothing was signalled", err)
+		r.NotRunning = errors.Is(err, errNoFront)
+		return r
 	}
+	defer f.h.Close()
 	addr := st.Ports.FrontHealthAddr()
+	// gone says the held front exited or was replaced: one that starts again reads the file at its start.
+	gone := func(when string) ReloadResult {
+		r := unknown("the front (pid %d) exited %s: one that starts again reads the file at its start", f.h.rec.PID, when)
+		r.NotRunning, r.PID = true, f.h.rec.PID
+		return r
+	}
+	// ownKeys reads /healthz's keys and keeps them only while the held front runs and holds the address.
+	ownKeys := func() (*FrontKeys, bool, error) {
+		k, err := readFrontKeys(addr)
+		if exited, _ := f.h.exited(); exited {
+			return nil, true, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if own, oerr := addrOwned(f.h, addr); oerr != nil || !own {
+			return nil, false, fmt.Errorf("pid %d did not hold %s when it answered", f.h.rec.PID, addr)
+		}
+		return k, false, nil
+	}
 	deadline := time.Now().Add(o.Wait)
 	sleep := func() bool {
 		if time.Now().Add(o.Poll).After(deadline) {
@@ -337,20 +361,17 @@ func ReloadFrontKeys(ctx context.Context, o ReloadOptions) ReloadResult {
 	var before *FrontKeys
 	var lastErr error
 	for {
-		if before, lastErr = readFrontKeys(addr); lastErr == nil {
+		k, exited, err := ownKeys()
+		if exited {
+			return gone("before its /healthz answered with its keys, and nothing was signalled")
+		}
+		if before, lastErr = k, err; lastErr == nil {
 			break
 		}
 		if !sleep() {
 			return unknown("the front's /healthz on %s did not answer with its keys within %s (%v): nothing was signalled", addr, o.Wait, lastErr)
 		}
 	}
-	f, _, err := openSupervisedFront(l)
-	if err != nil {
-		r := unknown("%v: nothing was signalled", err)
-		r.Before = before
-		return r
-	}
-	defer f.h.Close()
 	if err := f.signal(syscall.SIGHUP); err != nil {
 		r := unknown("SIGHUP to the front (pid %d): %v", f.h.rec.PID, err)
 		r.Before, r.PID = before, f.h.rec.PID
@@ -358,7 +379,12 @@ func ReloadFrontKeys(ctx context.Context, o ReloadOptions) ReloadResult {
 	}
 	res := ReloadResult{PID: f.h.rec.PID, Before: before}
 	for {
-		k, err := readFrontKeys(addr)
+		k, exited, err := ownKeys()
+		if exited {
+			r := gone("after the signal")
+			r.Before, r.After = before, res.After
+			return r
+		}
 		if err == nil {
 			res.After = k
 			if k.Attempts > before.Attempts && k.LastAttemptSHA256 == o.SHA256 {
@@ -529,16 +555,34 @@ func RestartFront(ctx context.Context, o RestartFrontOptions) RestartFrontReport
 				if e.Proc == nil || (e.Proc.PID == old.PID && e.Proc.StartTicks == old.StartTicks) {
 					continue
 				}
-				if v, _ := identify(*e.Proc); v != Ours {
+				nh, v, _ := openRec(*e.Proc)
+				if v != Ours || nh == nil {
+					if nh != nil {
+						nh.Close()
+					}
 					continue
 				}
 				cameBack, rep.NewPID = true, e.Proc.PID
+				// Every answer is the new front's: it holds its /healthz address when it answers, and still runs
+				// after the keyless probe, so another process on those ports is never taken for it.
 				ok, w := frontHealthy(e.Health)
+				if ok {
+					if own, oerr := addrOwned(nh, e.Health); oerr != nil || !own {
+						ok, w = false, fmt.Sprintf("pid %d did not hold %s when it answered", e.Proc.PID, e.Health)
+					}
+				}
 				if !ok {
+					nh.Close()
 					why = w
 					continue
 				}
 				code, perr := keylessProbe(o.ClientAddr, st.FrontRun.Config)
+				exited, _ := nh.exited()
+				nh.Close()
+				if exited {
+					why = fmt.Sprintf("the new front (pid %d) exited during its keyless probe", e.Proc.PID)
+					continue
+				}
 				switch {
 				case perr != nil:
 					why = perr.Error()
@@ -651,4 +695,20 @@ func KeylessProbe(clientListen string) (int, error) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, healthzBodyLimit))
 	resp.Body.Close()
 	return resp.StatusCode, nil
+}
+
+// FrontRunning says whether the state directory's supervised front runs now, checked as a reload checks it (its
+// supervisor running, its process the recorded one). known is false when that could not be told, and why says
+// what was found either way.
+func FrontRunning(stateDir string) (running, known bool, why string) {
+	l, err := newLayout(stateDir)
+	if err != nil {
+		return false, false, err.Error()
+	}
+	f, _, err := openSupervisedFront(l)
+	if err != nil {
+		return false, errors.Is(err, errNoFront), err.Error()
+	}
+	f.h.Close()
+	return true, true, ""
 }
