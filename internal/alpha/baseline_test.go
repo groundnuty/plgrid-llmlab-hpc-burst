@@ -312,8 +312,21 @@ func TestTheServedDeploymentKeepsItsRoutingBlock(t *testing.T) {
 }
 
 // The managed leg is read from the shipped files, with the run's credentials file in the Provider, and the names the row holds.
+// Until the row's re-target (#764, ruled 29 Dec 2026), llmlabObjects sets the row's own model over the example's, so this test checks the row's
+// object and, separately, that the shipped example is a managed LLMLab deployment whose model is its catalog name. When BaselineModel becomes the
+// example's model, the stronger pin returns: the example's model and catalogName equal BaselineModel.
 func TestTheManagedLegIsTheShippedExamples(t *testing.T) {
 	repo := filepath.Join("..", "..")
+	var shipped v1alpha1.ModelDeployment
+	if b, err := os.ReadFile(filepath.Join(repo, "examples", "modeldeployment-llmlab.yaml")); err != nil {
+		t.Fatal(err)
+	} else if err := yaml.UnmarshalStrict(b, &shipped); err != nil {
+		t.Fatal(err)
+	}
+	if shipped.Name != LLMLabDeploymentName || shipped.Spec.Source.Managed == nil || shipped.Spec.Source.Managed.Platform != "llmlab" ||
+		shipped.Spec.Model == "" || shipped.Spec.Source.Managed.CatalogName != shipped.Spec.Model {
+		t.Errorf("the shipped LLMLab example is %q, %+v", shipped.Name, shipped.Spec)
+	}
 	objs, md, err := llmlabObjects(repo, Config{LLMLabCredentials: "/private/llmlab.json"})
 	if err != nil {
 		t.Fatal(err)
