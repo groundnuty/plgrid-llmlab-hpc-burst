@@ -285,7 +285,8 @@ func expectedAgentMatrix() []accessRow {
 	add("apps", "controllerrevisions", "", "default", read...)
 	add("", "events", "", "default", read...)
 	add("events.k8s.io", "events", "", "default", read...)
-	add("coordination.k8s.io", "leases", "", "default", read...)
+	// No Lease: an agent reads only the front's, by name, through hpcburst-front-routing-read (front_routing_test.go).
+	add("coordination.k8s.io", "leases", "", "default")
 
 	// The role binds cluster-wide, so another namespace and all of them are covered too.
 	rows = append(rows,

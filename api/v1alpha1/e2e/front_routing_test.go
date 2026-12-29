@@ -106,6 +106,14 @@ func TestAnAgentMadeBeforeTheInstallReadsTheRoutingRecordAfterIt(t *testing.T) {
 	}
 	a := newAgents(t, "routing-a")[0]
 	requireAgentIdentity(t, a)
+	// The agent's own roles visible to the authorizer first, so a denial below is judged for what they hold, not for
+	// what the authorizer has not read yet; then the front's Lease denied before the routing Role exists: hpcburst-agent
+	// grants no Lease (#834), so the Role installed below is the only grant of it.
+	waitForAgentMatrix(t, a.cs, expectedAgentMatrix())
+	getFront := named{"coordination.k8s.io", "leases", routingNS, routingFront, "get", true}
+	if ok, err := askNamed(a.cs, getFront); err != nil || ok {
+		t.Fatalf("before the routing Role, the agent's get of the front's Lease: allowed %v, %v; want denied", ok, err)
+	}
 	getRecord := named{"", "configmaps", routingNS, routingRecord, "get", true}
 	waitUntil(t, a.cs, getRecord, false)
 
@@ -114,6 +122,11 @@ func TestAnAgentMadeBeforeTheInstallReadsTheRoutingRecordAfterIt(t *testing.T) {
 	judgeNamed(t, "an agent made before the install", func(q named) (bool, error) { return askNamed(a.cs, q) }, []named{
 		getRecord,
 		{"coordination.k8s.io", "leases", routingNS, routingFront, "get", true},
+		// The front's Lease is the only one an agent reads: hpcburst-agent grants no Lease (#834).
+		{"coordination.k8s.io", "leases", routingNS, "lifecycle", "get", false},
+		{"coordination.k8s.io", "leases", routingNS, "", "list", false},
+		{"coordination.k8s.io", "leases", routingNS, "", "watch", false},
+		{"coordination.k8s.io", "leases", routingNS, routingFront, "update", false},
 		{"", "configmaps", routingNS, "kube-root-ca.crt", "get", false},
 		{"", "configmaps", routingNS, "", "list", false},
 		{"", "configmaps", routingNS, "", "watch", false},
@@ -155,9 +168,10 @@ func TestAnAgentMadeBeforeTheInstallReadsTheRoutingRecordAfterIt(t *testing.T) {
 }
 
 // TestTheRoutingRolesAloneGrantTheirNamesAndNothingElse: each role is bound, for this test only, to a user who holds no
-// other role, and the API server's answers for that user are the role's alone. The agents already read every Lease
-// through the cluster-wide hpcburst-agent, so this is where "the Lease front, by name and nothing else" is judged. The
-// front's Role is the one config/rbac/controllers.yaml holds.
+// other role, and the API server's answers for that user are the role's alone: the roles' own grants, judged apart from
+// anything else an identity may hold. An agent identity holds no other Lease grant (hpcburst-agent grants none; #834),
+// which TestAnAgentMadeBeforeTheInstallReadsTheRoutingRecordAfterIt judges for the agent itself. The front's Role is the
+// one config/rbac/controllers.yaml holds.
 func TestTheRoutingRolesAloneGrantTheirNamesAndNothingElse(t *testing.T) {
 	adminCS, _ := clientsFromConfig(t, cfg)
 	ensureRoutingNamespace(t)
