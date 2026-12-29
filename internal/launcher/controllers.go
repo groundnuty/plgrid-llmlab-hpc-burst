@@ -174,6 +174,10 @@ func startSupervisor(ctx context.Context, l layout, st *State, argv []string, ti
 			return fmt.Errorf("the event log's files: %w", err)
 		}
 	}
+	// The supervisor's log and its children's, before the supervisor starts, when nothing writes them:
+	// each larger than the cap is rotated, copied whole (HBEP-11, Single-user host). A skipped rotation
+	// never stops the start. k3s's log was rotated before k3s started (launch).
+	startRotator(l).rotateLogs(ctx, l.logDir(), supervisedLogs(), true)
 	lf, err := os.OpenFile(l.supervisorLog(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err

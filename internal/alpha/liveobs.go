@@ -490,6 +490,9 @@ func DeploymentSpecOf(md *v1alpha1.ModelDeployment, clusterOf map[string]string)
 			return d, fmt.Errorf("retentionPolicy.idleLimit: %w", err)
 		}
 	}
+	if d.ServingWindow, err = durationOf(md.Spec.ServingWindow); err != nil {
+		return d, fmt.Errorf("servingWindow: %w", err)
+	}
 	return d, nil
 }
 

@@ -13,6 +13,8 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/logprune"
 )
 
 // rotation sends requests until the log has rotated more times than the old maxbackup=3 kept, then shows that every
@@ -35,6 +37,11 @@ func (w *world) rotation(t *testing.T, rd *reader) {
 	}
 	seen := backups() // every rotated file name seen at any moment, ever
 	before := len(seen)
+	earlier := map[string]bool{}
+	for n := range seen {
+		earlier[n] = true
+	}
+	start := time.Now()
 
 	cfg := *w.admin.cfg
 	cfg.QPS, cfg.Burst = 1000, 2000
@@ -102,6 +109,18 @@ func (w *world) rotation(t *testing.T, rd *reader) {
 	rotated := set.rotatedNames()
 	if len(rotated) < 5 {
 		t.Fatalf("%d rotated files, want at least 5 (more than the old maxbackup=3 keeps): the log did not rotate enough to show what is kept", len(rotated))
+	}
+	// Each rotated name is of the form hpcburst logs prune --audit acts on (internal/logprune; HBEP-11, amended
+	// 2026-12-29), read from the API server's own files rather than from a fixture: audit-<time>.log.gz, the time in
+	// UTC to the millisecond, so a file rotated during this subtest names a time inside it.
+	for _, n := range rotated {
+		at, ok := logprune.AuditRotatedTime(n + ".gz")
+		switch {
+		case !ok:
+			t.Errorf("the rotated file %s.gz is not of the form hpcburst logs prune --audit reads", n)
+		case !earlier[n] && (at.Before(start.Add(-time.Second)) || at.After(time.Now().Add(time.Second))):
+			t.Errorf("the rotated file %s.gz names %s, outside this subtest's %s to now: not the UTC time of its rotation", n, at.Format(time.RFC3339Nano), start.UTC().Format(time.RFC3339Nano))
+		}
 	}
 	have := map[string]bool{}
 	for _, n := range rotated {

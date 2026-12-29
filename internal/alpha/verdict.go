@@ -96,6 +96,9 @@ func deploymentChecks(row Row, d DeploymentSpec) []string {
 	if want := row.Plan(); want.ReleaseWhenIdle && (!d.ReleaseWhenIdle || d.IdleLimit <= 0 || d.IdleLimit > tm.MaxIdleLimit) {
 		f = append(f, "the no-overlap deployment lacks ReleaseWhenIdle with a short idleLimit")
 	}
+	if d.ServingWindow != row.ServingWindow {
+		f = append(f, "the deployment's servingWindow is not the row's")
+	}
 	return f
 }
 

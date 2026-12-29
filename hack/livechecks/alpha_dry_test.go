@@ -176,6 +176,14 @@ var operatorCommandsFaults = []string{"check-fails", "check-not-run", "serving-s
 	"instance-after-edit", "job-after-edit", "end-dropped", "ignored-none", "ignored-raised-twice", "ignored-no-object", "raised-unread", "controller-restarted", "raised-fell",
 	"queue-unread", "unsafe-after-edit", "untagged"}
 
+// servingWindowFaults are the serving-window row's failing faults (#834; internal/alpha, servingwindow_dry_test.go's swDryCases): a fault per wrong
+// result of the window and per forbidden verification.
+var servingWindowFaults = []string{"no-window", "end-time-set", "not-ready", "chat-at-ready-fails", "late-chat-unanswered", "late-chat-early", "late-chat-after-end",
+	"no-start", "start-not-ready", "end-not-window", "no-latest-end", "ended-by-lease", "end-moved", "end-not-kept", "not-ended", "ended-reason-endtime", "ended-early", "ended-late",
+	"progressing-ended", "second-instance", "second-allocation", "job-lingers", "kubeconfig", "after-unsafe", "after-unmatched", "reopen-not-applied", "reopen-unnamed",
+	"few-passes", "allocation-after-reopen", "instance-after-reopen", "job-after-reopen", "end-dropped", "reopened", "refused-none", "refused-twice", "refused-no-object",
+	"raised-unread", "raised-fell", "unsafe-after-reopen", "untagged"}
+
 // betaRouterFaults are the router row's failing faults (issue #521; internal/alpha, dry_betarouter_test.go's betaRouterCases). Its NOT RUNs,
 // a node whose glibc is under 2.30, are TestTheRouterRowsGlibcNotRunThroughTheScript's; the dry run at the minimum is no failure.
 var betaRouterFaults = []string{"not-ready", "no-router-launch", "several-workers", "healthy-zero-at-ready", "healthy-absent-after-restart", "router-refused", "not-serving",
@@ -261,6 +269,8 @@ var dryRows = []dryRow{
 	// The operator-commands row (#834; internal/alpha, opcmd.go): a fault per wrong command result and per forbidden verification; a login with no other
 	// stack's job still passes.
 	{"alpha-sano-operator-commands", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", operatorCommandsFaults, []string{"no-foreign"}, nil},
+	// The serving-window row (#834; internal/alpha, servingwindow.go): a fault per wrong result of the window and per forbidden verification.
+	{"alpha-sano-serving-window", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", servingWindowFaults, nil, nil},
 	// The baseline row (issue #764): its failing faults; its INVALID faults end the run with exit 3 (baseline_test.go).
 	{"beta-sano-llmlab-baseline", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", baselineFaults, []string{"long-engine-readings", "engine-waiting-twice", "engine-waiting-blip", "engine-waiting-split", "ratio-wide", "p0-counts-null-events", "engine-waiting-cached", "llmlab-spill-1ms-before-the-cap", "dial-failure-other-target", "dial-failure-wrong-level", "dial-failure-in-error-field", "dial-failure-malformed"}, nil},
 	// The baseline's Athena twin (issue #764): row A's shape and slot on plgrid-now, host-dialed alone, with the baseline's flow at the cap of 3.

@@ -53,7 +53,8 @@ func TestRenderFrpsConfigHasEverythingTheHBEPFixes(t *testing.T) {
 		`webServer.port = 29255`,
 		`webServer.user = "hpcburst"`,
 		`webServer.password = "` + testWebPassword + `"`,
-		`log.to = "/var/lib/hb-state/logs/frps.log"`,
+		`log.to = "console"`,
+		`log.disablePrintColor = true`,
 		`transport.tcpMuxKeepaliveInterval = 10`,
 		`transport.heartbeatTimeout = 25`,
 		`transport.tcpKeepalive = 30`,
@@ -147,6 +148,40 @@ func TestWriteFrpsFilesWritesTheFrontsPluginOnlyWithAFront(t *testing.T) {
 		b, _ := os.ReadFile(path)
 		if got := strings.Contains(string(b), `name = "hpcburst-front"`) && strings.Contains(string(b), `addr = "`+c.front+`"`); got != c.want {
 			t.Errorf("front %q: the front's plugin is written %v, want %v:\n%s", c.front, got, c.want, b)
+		}
+	}
+}
+
+// TestFrpsLogsToItsStandardOutput: every frps configuration the launcher writes, the first's and the
+// bulk path's, with and without the front's plugin, sets exactly log.to = "console" and
+// log.disablePrintColor = true, and no other log key (HBEP-6, amended 2026-12-29; #834). A log.to that
+// names a file fails: frp v0.71.1 renames such a file at local midnight to frps.<date>.log while the
+// launcher's descriptor still points at it, so frps's standard output went into the dated file, and frp
+// deleted that after log.maxDays with its space still held.
+func TestFrpsLogsToItsStandardOutput(t *testing.T) {
+	h := frpsTestHost()
+	renders := map[string]func() (string, error){
+		"first":            func() (string, error) { return RenderFrpsConfig(h, testWebPassword) },
+		"first with front": func() (string, error) { return RenderFrpsConfigWithFront(h, testWebPassword, "127.0.0.1:29248") },
+		"bulk":             func() (string, error) { return RenderFrpsBulkConfig(h, testWebPassword) },
+		"bulk with front":  func() (string, error) { return RenderFrpsBulkConfigWithFront(h, testWebPassword, "127.0.0.1:29248") },
+	}
+	for name, render := range renders {
+		got, err := render()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var logKeys []string
+		for _, l := range strings.Split(got, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), "log.") {
+				logKeys = append(logKeys, strings.TrimSpace(l))
+			}
+		}
+		if want := []string{`log.to = "console"`, `log.disablePrintColor = true`}; strings.Join(logKeys, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s: the log keys are\n%s\nwant exactly\n%s", name, strings.Join(logKeys, "\n"), strings.Join(want, "\n"))
+		}
+		if strings.Contains(got, "frps.log") || strings.Contains(got, "frps-bulk.log") || strings.Contains(got, h.StateDir) {
+			t.Errorf("%s: the configuration names a log file or the state directory:\n%s", name, got)
 		}
 	}
 }
