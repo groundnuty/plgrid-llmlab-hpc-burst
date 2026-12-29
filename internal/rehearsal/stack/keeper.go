@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
@@ -63,11 +64,14 @@ func (h *Host) UpgradeTo(v string) (backup, log string, err error) {
 }
 
 // UpgradeWith is UpgradeTo run by the hpcburst at path: an operator's upgrade with a new build of the
-// launcher, whose supervisor it starts (#552).
+// launcher, whose supervisor it starts (#552). It gives --manifests with the CRDs up applied, as an
+// operator does with a new build: an upgrade whose build changed since up, as one with the agent builds
+// placed after up has, needs it, and with the same build it applies them again, which is harmless
+// (HBEP-11, amended 2026-12-29).
 func (h *Host) UpgradeWith(path, v string) (backup, log string, err error) {
 	h.T.Helper()
 	stdout, stderr, over, err := runApart(Within(h.T, UpgradeTimeout), h.Env, path,
-		"upgrade", "--state-dir", h.State, "--bin-dir", h.B.K3sDir, "--to", v, "--json")
+		"upgrade", "--state-dir", h.State, "--bin-dir", h.B.K3sDir, "--to", v, "--manifests", filepath.Join(h.B.Repo, "config", "crd"), "--json")
 	if over {
 		err = errors.Join(err, pastBound(path, UpgradeTimeout))
 	}

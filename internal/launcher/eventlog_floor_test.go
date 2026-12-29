@@ -122,7 +122,7 @@ func TestUpgradeRefusesAtTheFloorAndNamesTheFourSizes(t *testing.T) {
 	cfg := EventLogConfig{Caps: eventlog.Caps{Events: 2 * gib, Usage: 2 * gib}, Floor: floor15gb}
 	d := newFakeDisk()
 	d.set(map[string]int64{l.eventLogDir(): 18 * gb}, map[string]int64{l.eventLogDir(): 4 * gib, l.eventLogCopyDir(): gib})
-	err := checkUpgradeFloor(d, l, cfg)
+	err := checkUpgradeFloor(d, l, cfg, buildCopies{})
 	if err == nil {
 		t.Fatal("an upgrade at 18 GB free, with a 1 GiB copy and a 4 GiB store, was not refused")
 	}
@@ -132,16 +132,16 @@ func TestUpgradeRefusesAtTheFloorAndNamesTheFourSizes(t *testing.T) {
 		}
 	}
 	d.set(map[string]int64{l.eventLogDir(): 19 * gb}, nil)
-	if err := checkUpgradeFloor(d, l, cfg); err != nil {
+	if err := checkUpgradeFloor(d, l, cfg, buildCopies{}); err != nil {
 		t.Errorf("an upgrade at 19 GB free was refused: %v", err)
 	}
 	// At the bound exactly: 15e9 - 1,073,741,824 + 4,294,967,296 free is 15e9 left.
 	d.set(map[string]int64{l.eventLogDir(): 15*gb - gib + 4*gib}, nil)
-	if err := checkUpgradeFloor(d, l, cfg); err != nil {
+	if err := checkUpgradeFloor(d, l, cfg, buildCopies{}); err != nil {
 		t.Errorf("an upgrade that leaves exactly the floor was refused: %v", err)
 	}
 	d.set(map[string]int64{l.eventLogDir(): 15*gb - gib + 4*gib - 1}, nil)
-	if err := checkUpgradeFloor(d, l, cfg); err == nil {
+	if err := checkUpgradeFloor(d, l, cfg, buildCopies{}); err == nil {
 		t.Errorf("an upgrade that leaves one byte under the floor was not refused")
 	}
 	// The same paths and no others.
