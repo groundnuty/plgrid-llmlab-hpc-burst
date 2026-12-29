@@ -103,18 +103,31 @@ func describeKey(k v1alpha1.ReferenceKey) string {
 	for i, n := range names {
 		flags[i] = n + "=" + string(k.CapacityFlags[n])
 	}
-	return fmt.Sprintf("deployment ID %s, capacity flags %s, %d sessions, %d context tokens, %d output tokens",
+	text := fmt.Sprintf("deployment ID %s, capacity flags %s, %d sessions, %d context tokens, %d output tokens",
 		k.DeploymentID, strings.Join(flags, " "), k.Sessions, k.ContextTokens, k.OutputTokens)
+	// A whole GPU's key reads as before; a shared key also names its share and co-tenancy (HBEP-259, phase 1).
+	if k.Share != nil {
+		text += ", share " + string(*k.Share)
+	}
+	if k.CoTenancy != nil {
+		text += fmt.Sprintf(", co-tenancy %d", *k.CoTenancy)
+	}
+	return text
 }
 
 // sameKey reports whether an entry's key is an Instance's: the same deployment
 // ID and shape, and the same set of capacity flags with each value equal by
 // sameSetting, so 0.9 is 0.90 and true is True (HBEP-4, Expected performance:
-// compared by value as verification compares settings).
+// compared by value as verification compares settings). The share and the
+// co-tenancy are part of the key (HBEP-259, phase 1): an entry with a share
+// matches only an Instance of that share, compared as quantities, and that
+// co-tenancy, and an entry without one only an Instance without one, so a
+// whole-GPU Instance is never judged against a shared measurement.
 func sameKey(entry, instance v1alpha1.ReferenceKey) bool {
 	if entry.DeploymentID != instance.DeploymentID || entry.Sessions != instance.Sessions ||
 		entry.ContextTokens != instance.ContextTokens || entry.OutputTokens != instance.OutputTokens ||
-		len(entry.CapacityFlags) != len(instance.CapacityFlags) {
+		len(entry.CapacityFlags) != len(instance.CapacityFlags) ||
+		!sameShare(entry.Share, instance.Share) || !sameCoTenancy(entry.CoTenancy, instance.CoTenancy) {
 		return false
 	}
 	for name, want := range entry.CapacityFlags {
@@ -124,6 +137,25 @@ func sameKey(entry, instance v1alpha1.ReferenceKey) bool {
 		}
 	}
 	return true
+}
+
+// sameShare reports whether two keys' shares agree: both absent, or both set to one quantity, so 24Gi is 24576Mi. A
+// share that doesn't parse agrees with nothing.
+func sameShare(a, b *v1alpha1.ShareQuantity) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	qa, errA := a.Quantity()
+	qb, errB := b.Quantity()
+	return errA == nil && errB == nil && qa.Cmp(qb) == 0
+}
+
+// sameCoTenancy reports whether two keys' co-tenancies agree: both absent, or both the same count.
+func sameCoTenancy(a, b *int32) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // reference is what matching an Instance to the profile's entries found.
