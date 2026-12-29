@@ -193,6 +193,7 @@ func (p *pass) updateMDStatus(next *v1alpha1.ModelDeployment) error {
 		return fmt.Errorf("update ModelDeployment %s status: %w", next.Name, err)
 	}
 	*p.md = *next
+	p.provenUnsaved = false // next carried the pass's view of provenIDs (proven.go)
 	return nil
 }
 

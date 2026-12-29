@@ -19,6 +19,7 @@ import (
 	"sort"
 	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -112,10 +113,11 @@ func (p *pass) sortedClasses() []v1alpha1.AcceleratorClass {
 	return out
 }
 
-// readyInstanceOf returns a ready Instance of the ID that readyOfID counts (not stale, not being deleted), or nil.
+// readyInstanceOf returns a ready Instance of the ID that readyOfID counts (not stale, not being deleted, not one
+// whose crash-loop hold decided its end, which a pass cut short may have left ready), or nil.
 func (p *pass) readyInstanceOf(id v1alpha1.FullDeploymentID) *v1alpha1.Instance {
 	for _, o := range p.insts {
-		if !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
+		if p.holdEnds[o.UID] == "" && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
 			return o
 		}
 	}
@@ -204,6 +206,61 @@ func (p *pass) noteReady(in *v1alpha1.Instance) {
 	}
 	if list, c := p.applyReady(p.md.Status.ProvenIDs, class, in); c {
 		p.md.Status.ProvenIDs = list
+		p.provenUnsaved = true
+	}
+}
+
+// persistReady makes durable what observing in ready does to the list (its ID's proof, its mark's removal) before in
+// leaves ready by a drain or an end: step 6's observation is held in the pass's own view until the next status write,
+// and an Instance that becomes ready and leaves it in one pass is never seen ready again. It reads the Instance, not
+// the pass's view, so a view another write of the pass replaced loses nothing. A failed write returns its error, and
+// the caller leaves in ready for the next pass to observe. It writes when the view holds a step-6 observation not yet
+// persisted, or when the Instance's own observation changes the view (one another write of the pass replaced).
+func (p *pass) persistReady(in *v1alpha1.Instance) error {
+	if p.md == nil || p.md.Spec.Source.Served == nil || in.Status.Phase != v1alpha1.InstanceReady || p.holdEnds[in.UID] != "" || in.Spec.DeploymentID == "" {
+		return nil
+	}
+	class, ok := p.holdClassOf(in)
+	if !ok {
+		return nil
+	}
+	next := p.md.DeepCopy()
+	list, c := p.applyReady(next.Status.ProvenIDs, class, in)
+	if !c && !p.provenUnsaved {
+		return nil // the view holds it and was persisted
+	}
+	next.Status.ProvenIDs = list
+	if err := p.updateMDStatus(next); err != nil {
+		return fmt.Errorf("write Instance %s's proof before it leaves ready: %w", in.Name, err)
+	}
+	return nil
+}
+
+// deriveRetryWaits finds, from what is stored, the failed first starts that wait on a proven ID's retry: an Instance
+// never ready and not ended whose failed check is recorded (its Qualified or WarmedUp condition False, reason Failed,
+// written before its end; a throughput-gate miss excepted), while its ID's mark names another Instance that has not
+// ended. Its re-judging needs its agent's report, which a restarted controller or an unreachable agent may not have
+// yet; the wait, and the placement it blocks, must not lapse meanwhile. Run before steps 7 and 8.
+func (p *pass) deriveRetryWaits() {
+	if p.md == nil || p.md.Spec.Source.Served == nil {
+		return
+	}
+	for _, in := range p.insts {
+		if ended(in) || p.stale[in.UID] || !in.DeletionTimestamp.IsZero() || in.Status.ReadyTime != nil {
+			continue
+		}
+		if g := in.Status.Gate; g != nil && g.Verdict == v1alpha1.GateMissed {
+			continue
+		}
+		failed := false
+		for _, t := range []string{v1alpha1.ConditionQualified, v1alpha1.ConditionWarmedUp} {
+			if c := apimeta.FindStatusCondition(in.Status.Conditions, t); c != nil && c.Status == metav1.ConditionFalse && c.Reason == v1alpha1.ReasonFailed {
+				failed = true
+			}
+		}
+		if failed {
+			p.retryWaits(in, v1alpha1.ReasonQualificationFailed)
+		}
 	}
 }
 
@@ -250,7 +307,9 @@ func (p *pass) retryWaits(in *v1alpha1.Instance, reason string) bool {
 	msg := fmt.Sprintf("the failed first start of Instance %s waits for the end of Instance %s, which holds deployment ID %s's one retry; nothing is placed on that ID until then",
 		in.Name, r.Instance, in.Spec.DeploymentID.Display())
 	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && cid.held == "" {
-		cid.held = msg
+		// Placement reads held (targetOf); retryWait tells the readers that take held for a crash-loop hold (the
+		// no-overlap decision, the serving window's start-to-ready, a missing primary's reason) that it is not one.
+		cid.held, cid.retryWait = msg, true
 	}
 	if p.retryWait == "" {
 		p.retryWait = msg // shown as Progressing False, reason RetryPending (writeStatus)

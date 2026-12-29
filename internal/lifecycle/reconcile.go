@@ -123,7 +123,10 @@ type pass struct {
 	// retryWait, when set, says that a failed first start of a proven ID waits for the end of the Instance that holds its
 	// one retry: Progressing is false with reason RetryPending and this message (proven.go).
 	retryWait string
-	classList []v1alpha1.AcceleratorClass
+	// provenUnsaved says the pass's view of status.provenIDs holds a step-6 observation no status write has persisted
+	// yet (noteReady; updateMDStatus clears it).
+	provenUnsaved bool
+	classList     []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation
 	insts  []*v1alpha1.Instance
@@ -267,6 +270,9 @@ func (p *pass) run() error {
 		if err := p.reconcileProofs(); err != nil {
 			return err
 		}
+		// Failed first starts waiting on a proven ID's retry, from what is stored, so placement stays blocked while
+		// their agents have not reported (proven.go).
+		p.deriveRetryWaits()
 	} else if err := p.loadReferencedProviders(); err != nil {
 		return err
 	}

@@ -520,19 +520,22 @@ func TestProvenIDTwoDeploymentsOfOneSpecShareNoProof(t *testing.T) {
 			return afake.DefaultQualify(i, r)
 		}}
 	}
-	for _, name := range []string{"pa", "pb"} {
+	// pa first, until its ID is proven; only then pb, whose first start fails: a proof pb could see exists when it fails.
+	mk := func(name string) {
 		md := mdSpec(name)
 		md.Spec.OverAllocation = ptrTo(int32(0))
 		rg.create(md)
 	}
-	startUntil(rg, "pa", 2*time.Hour, "pa proven and pb's first start failed", func() bool {
-		ended := 0
+	mk("pa")
+	startUntil(rg, "pa", 2*time.Hour, "pa proven", func() bool { return len(rg.md("pa").Status.ProvenIDs) == 1 })
+	mk("pb")
+	startUntil(rg, "pb", 2*time.Hour, "pb's first start failed", func() bool {
 		for _, in := range rg.instances("pb") {
 			if in.Status.Phase == v1alpha1.InstanceEnded {
-				ended++
+				return true
 			}
 		}
-		return len(rg.md("pa").Status.ProvenIDs) == 1 && ended >= 1
+		return false
 	})
 	a, b := rg.instances("pa"), rg.instances("pb")
 	if len(a) == 0 || len(b) == 0 || a[0].Spec.DeploymentID != b[0].Spec.DeploymentID {
@@ -650,5 +653,113 @@ func TestProvenIDAnOldIDsInstanceDuringARollout(t *testing.T) {
 	got := provenOf(rg)
 	if i := provenIndex(got, class, old); i < 0 || got[i].Retry != nil {
 		t.Errorf("the old ID's entry is %+v; want it kept with its mark removed: an Instance of it is ready", got)
+	}
+}
+
+// A failed proof write when an Instance that became ready leaves ready by a drain stops the drain: the Instance stays
+// ready for the next pass to observe, and the next drain writes the proof first.
+func TestProvenIDAFailedProofWriteAtADrainLeavesTheInstanceReady(t *testing.T) {
+	f := &statusFault{}
+	f.match = func(old, next *v1alpha1.ModelDeployment) bool {
+		return len(next.Status.ProvenIDs) > len(old.Status.ProvenIDs)
+	}
+	rg := newRig(t, withInterceptors(f.funcs()))
+	rg.engine = func(string) afake.Engine { return afake.Engine{StartDelay: 6 * time.Hour} }
+	md := mdSpec("md")
+	md.Spec.OverAllocation = ptrTo(int32(0))
+	rg.create(md)
+	startUntil(rg, "md", 5*time.Minute, "an Instance started", func() bool {
+		for _, a := range rg.allocations("md") {
+			if a.Status.AtProvider.StartTime != nil {
+				return len(rg.instances("md")) == 1
+			}
+		}
+		return false
+	})
+	p := rg.passOf("md")
+	i0 := p.insts[0]
+	if err := p.becomeReady(i0, passAlloc(p, i0)); err != nil {
+		t.Fatal(err)
+	}
+	f.armed.Store(true)
+	if err := p.startDrain(i0); err == nil {
+		t.Fatal("the drain went on although the proof write failed")
+	}
+	if got := rg.instance(i0.Name); got.Status.Phase != v1alpha1.InstanceReady || len(provenOf(rg)) != 0 {
+		t.Fatalf("after a failed proof write the Instance is %s with entries %+v; want it still ready, nothing written", got.Status.Phase, provenOf(rg))
+	}
+	f.armed.Store(false)
+	p = rg.passOf("md")
+	in := p.instanceByUID(i0.UID)
+	if err := p.startDrain(in); err != nil {
+		t.Fatal(err)
+	}
+	if got := provenOf(rg); len(got) != 1 || got[0].Instance != i0.Name || rg.instance(i0.Name).Status.Phase != v1alpha1.InstanceDraining {
+		t.Fatalf("the next drain: entries %+v, phase %s; want the proof written, then draining", got, rg.instance(i0.Name).Status.Phase)
+	}
+}
+
+// A failed first start waiting on a proven ID's retry is found from what is stored (its failed check's condition and
+// the mark), so placement stays blocked, and RetryPending shown, before its agent reports again.
+func TestProvenIDAWaitingFailureIsFoundFromWhatIsStored(t *testing.T) {
+	rg, p := provenTwo(t)
+	i1, i2 := p.insts[0], p.insts[1]
+	m := rg.md("md")
+	m.Status.ProvenIDs[0].Retry = &v1alpha1.ProvenRetry{Instance: i1.Name, InstanceUID: i1.UID, Reason: v1alpha1.ReasonQualificationFailed, RecordedTime: metav1.NewTime(rigStart)}
+	if err := rg.c.Status().Update(rg.ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	// i2's failed check is recorded, as failCheckWith writes it before the end it then waited on.
+	if err := p.setStatus(i2, func(s *v1alpha1.InstanceStatus) {
+		cond(&s.Conditions, v1alpha1.ConditionQualified, metav1.ConditionFalse, v1alpha1.ReasonFailed, "the health check failed", i2.Generation, metav1.NewTime(rigStart))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p = rg.passOf("md")
+	if err := p.reconcileProofs(); err != nil {
+		t.Fatal(err)
+	}
+	p.deriveRetryWaits()
+	class, _ := p.holdClassOf(p.instanceByUID(i2.UID))
+	if cid := p.ids[class]; cid == nil || cid.held == "" || !cid.retryWait || !strings.Contains(p.retryWait, "the end of Instance "+i1.Name) {
+		t.Fatalf("the waiting failure was not found from what is stored: class %+v, retryWait %q", cid, p.retryWait)
+	}
+	// A missing primary blocked by the wait raises no ProviderUnavailable: the wait is said by RetryPending.
+	unavailable := func() bool {
+		for _, d := range p.degraded {
+			if d.reason == v1alpha1.ReasonProviderUnavailable {
+				return true
+			}
+		}
+		return false
+	}
+	p.noProvider()
+	if unavailable() {
+		t.Error("ProviderUnavailable raised while a failed first start waits on a proven ID's retry")
+	}
+	p.retryWait, p.degraded = "", nil
+	p.noProvider()
+	if !unavailable() {
+		t.Fatal("without the wait noProvider raises nothing either: the row proves nothing")
+	}
+}
+
+// An Instance whose crash-loop hold decided its end, which a pass cut short left ready, is not counted as ready: it
+// proves nothing and lifts nothing.
+func TestProvenIDADecidedEndDoesNotCountAsReady(t *testing.T) {
+	rg := slowOne(t)
+	p := rg.passOf("md")
+	i0 := p.insts[0]
+	if err := p.becomeReady(i0, passAlloc(p, i0)); err != nil {
+		t.Fatal(err)
+	}
+	p = rg.passOf("md")
+	in := p.instanceByUID(i0.UID)
+	if p.readyInstanceOf(in.Spec.DeploymentID) == nil || !p.readyOfID(in.Spec.DeploymentID) {
+		t.Fatal("the ready Instance is not counted as ready: the row proves nothing")
+	}
+	p.holdEnds = map[types.UID]string{in.UID: v1alpha1.ReasonRestartLoop}
+	if p.readyInstanceOf(in.Spec.DeploymentID) != nil || p.readyOfID(in.Spec.DeploymentID) {
+		t.Error("an Instance whose end a hold decided counts as ready")
 	}
 }

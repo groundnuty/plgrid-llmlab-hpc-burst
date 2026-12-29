@@ -254,6 +254,9 @@ func (p *pass) endReleasing(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, r
 	if err := p.dropUnspentMark(in, reason); err != nil {
 		return err
 	}
+	if err := p.persistReady(in); err != nil {
+		return err
+	}
 	release := cause != ""
 	now := metav1.NewTime(p.now)
 	if err := p.setStatus(in, func(s *v1alpha1.InstanceStatus) {
@@ -374,6 +377,10 @@ func (p *pass) shutdownInstance(in *v1alpha1.Instance, alloc *v1alpha1.Allocatio
 func (p *pass) startDrain(in *v1alpha1.Instance) error {
 	if in.Status.Phase == v1alpha1.InstanceDraining {
 		return nil
+	}
+	// What observing it ready did to the proven IDs is made durable before it leaves ready (proven.go).
+	if err := p.persistReady(in); err != nil {
+		return err
 	}
 	if _, ok := drainBegan(in); !ok {
 		if err := p.setMeta(in, func(n *v1alpha1.Instance) {

@@ -131,7 +131,7 @@ func holdTrigger(in *v1alpha1.Instance, reason string) (trigger, firstStart bool
 // an earlier deployment of the same name, never counts, nor does one being deleted: it is on its way out.
 func (p *pass) readyOfID(id v1alpha1.FullDeploymentID, skip ...types.UID) bool {
 	for _, o := range p.insts {
-		if !slices.Contains(skip, o.UID) && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
+		if !slices.Contains(skip, o.UID) && p.holdEnds[o.UID] == "" && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
 			return true
 		}
 	}

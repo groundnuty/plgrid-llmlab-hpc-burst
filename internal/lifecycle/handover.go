@@ -136,6 +136,9 @@ func (p *pass) noProvider() {
 			return // already explained
 		}
 	}
+	if p.retryWait != "" {
+		return // a failed first start waits on a proven ID's retry: Progressing says so (RetryPending)
+	}
 	p.degrade(v1alpha1.ReasonProviderUnavailable, "no allowed batch Provider can take a new Allocation")
 }
 
