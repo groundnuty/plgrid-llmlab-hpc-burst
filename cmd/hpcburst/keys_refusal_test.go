@@ -141,12 +141,13 @@ func TestUpgradeRefusesAKeysFileTheFrontsLoaderRejects(t *testing.T) {
 			t.Errorf("the recorded %s (pid %d) does not run after the refusal", name, pid)
 		}
 	}
-	// A configuration the front's loader cannot read is refused too: its keys file cannot be checked.
+	// A configuration the front's loader cannot read names no keys file to check: upgrade warns, as up does,
+	// and goes on to its next check, the store's record, which this directory lacks.
 	saved, _ := os.ReadFile(e.cfg)
 	if err := os.WriteFile(e.cfg, []byte(`{"clientKeysFile":"keys.json","usageDir":"/u","bogus":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r := upgrade(); r.code != exitFail || !strings.Contains(r.err, "could not be read, so its client keys file could not be checked") {
+	if r := upgrade(); r.code != exitFail || !strings.Contains(r.err, "client keys file was not checked") || !strings.Contains(r.err, "store-version.json") {
 		t.Fatalf("upgrade with an unreadable configuration: exit %d, %q", r.code, r.err)
 	}
 	// The control: a good file and configuration get past the check, to the store's record, which this

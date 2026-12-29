@@ -109,15 +109,15 @@ func frontClientAddr(config string) (string, error) {
 }
 
 // frontKeysCheck reads the client keys file a front configuration names with the front's own loader, for
-// up and upgrade's refusal (HBEP-11). A configuration the loader refuses is up's warning, which
-// frontClientListen gives, and a refusal for upgrade (strict): the upgrade would stop a running front to
-// start one that fails on it.
-func frontKeysCheck(strict bool) func(config, stateDir string) error {
+// up and upgrade's refusal (HBEP-11). It refuses only a keys file the loader rejects. A configuration the
+// front's loader cannot read names no keys file to check: up has already warned about it
+// (frontClientListen), and upgrade warns on warn, as up does, and goes on.
+func frontKeysCheck(warn io.Writer) func(config, stateDir string) error {
 	return func(config, stateDir string) error {
 		cfg, err := front.LoadConfig(config)
 		if err != nil {
-			if strict {
-				return fmt.Errorf("the front's configuration could not be read, so its client keys file could not be checked: %w", err)
+			if warn != nil {
+				fmt.Fprintf(warn, "warning: the front's configuration could not be read, so its client keys file was not checked: %v\n", err)
 			}
 			return nil
 		}
