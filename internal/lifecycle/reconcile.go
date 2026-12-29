@@ -120,7 +120,10 @@ type pass struct {
 	// windowEndedNow: this pass recorded a serving window's end (recordEnd), so step 10 writes the window's block
 	// from this pass's values once more before it freezes it (servingwindow.go, windowStatus).
 	windowEndedNow bool
-	classList      []v1alpha1.AcceleratorClass
+	// provenUnsaved says the pass's view of status.provenIDs holds a step-6 observation no status write has persisted
+	// yet (noteReady; updateMDStatus clears it).
+	provenUnsaved bool
+	classList     []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation
 	insts  []*v1alpha1.Instance
@@ -258,6 +261,11 @@ func (p *pass) run() error {
 				return err
 			}
 			p.shutdown = p.shutsDown()
+		}
+		// The proven IDs, from what the pass observed, before any Instance is acted on (HBEP-7, The crash-loop hold,
+		// Triggers; proven.go). A failed write fails the pass.
+		if err := p.reconcileProofs(); err != nil {
+			return err
 		}
 	} else if err := p.loadReferencedProviders(); err != nil {
 		return err

@@ -183,6 +183,10 @@ const (
 	// ReasonWindowEnded: Progressing is false once the deployment's end is recorded with reason ServingWindow, which
 	// is final (HBEP-7, The one-off serving window; The recorded end).
 	ReasonWindowEnded = "WindowEnded"
+	// ReasonRetryPending: Progressing is false while a failed first start of a proven deployment ID waits for the end of
+	// the Instance that holds that ID's one retry; nothing is placed on the ID meanwhile. Its message names that
+	// Instance (beta; HBEP-7, Health and restarts, The crash-loop hold, Triggers).
+	ReasonRetryPending = "RetryPending"
 	// ReasonEndTimeIgnored: the reason of the degraded event raised on a ModelDeployment whose end is recorded, once for
 	// each later spec.endTime that would have reopened it, naming the recorded end and the reopen (HBEP-7, The recorded
 	// end).

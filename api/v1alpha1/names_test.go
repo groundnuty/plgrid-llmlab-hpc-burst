@@ -30,7 +30,9 @@ func TestNamesForTheLifecycleControllerAndTheFront(t *testing.T) {
 		ReasonWindowEnded:    "WindowEnded",
 		ReasonEndTimeIgnored: "EndTimeIgnored",
 		ReasonReopenRefused:  "ReopenRefused",
-		EventReasonReopened:  "Reopened",
+		// HBEP-7, The crash-loop hold: Progressing while a failed first start waits on a proven ID's retry.
+		ReasonRetryPending:  "RetryPending",
+		EventReasonReopened: "Reopened",
 		// HBEP-7, The one-off serving window: the window's two events (its end's event shares ReasonWindowEnded).
 		EventReasonWindowStarted: "WindowStarted",
 		ReasonWindowEnding:       "WindowEnding",
