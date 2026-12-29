@@ -1268,16 +1268,65 @@ clean_abs_path() {
   printf '%s\n' "$p" | grep -q -E -x '/[A-Za-z0-9._/-]+'
 }
 
+# release_run_allocations <state dir>: the run's Allocations, gone BEFORE its own stack is stopped (internal/alpha, allocsleft.go, which the test's own
+# close does the same way). An Allocation's files at the provider, its staging directory with its credential, go in its delete path: the Provider's
+# controller removes them once the job is final and its accounting kept, then lifts the finalizer (HBEP-4). A down while one is in that path stops the
+# controllers first, and the run's stack is thrown away, so nothing would remove them after. So it deletes every ModelDeployment of the stack (the stack
+# is the run's own), which releases their Allocations, and waits, up to ALLOCATIONS_GONE_SECONDS (internal/alpha, AllocationsGoneWait, which hack/livechecks
+# compares), until no Allocation is left in the stack's API. kubectl is the stack's own k3s from LIVE_BIN_DIR, each call bounded, with K3S_DATA_DIR and
+# KUBECONFIG set to the stack's own state directory: never the host's (a bare k3s reads /etc/rancher/k3s/config.yaml) and never another API. Its output
+# stays in the record directory. Returns 1, saying an Allocation's files may be left at the provider, with a count and never a name, when one remained at
+# the bound, the API could not be read, or the stack's k3s or kubeconfig is not there; the stack is stopped all the same.
+ALLOCATIONS_GONE_SECONDS=${LIVE_ALLOCATIONS_GONE_SECONDS:-180}
+ALLOCATIONS_POLL_SECONDS=${LIVE_ALLOCATIONS_POLL_SECONDS:-5}
+stack_kubectl() { # <state dir> <kubectl argument>...
+  local st=$1
+  shift
+  K3S_DATA_DIR="$st/data" KUBECONFIG="$st/kubeconfig" timeout --kill-after=5 30 "${S[LIVE_BIN_DIR]}/k3s-1.36.5/k3s" kubectl "$@"
+}
+release_run_allocations() {
+  local st=$1 log="$REC_DIR/stack-release.log" began out left
+  if [ -z "${S[LIVE_BIN_DIR]:-}" ] || [ ! -x "${S[LIVE_BIN_DIR]}/k3s-1.36.5/k3s" ] || [ ! -f "$st/kubeconfig" ] || [ -L "$st/kubeconfig" ]; then
+    say "cleanup: the run's Allocations could not be released before its stack was stopped (the stack's k3s or its kubeconfig is not there), so an Allocation's files may be left at the provider: check the staging directory by hand"
+    return 1
+  fi
+  if ! stack_kubectl "$st" delete modeldeployments.hpcburst.groundnuty.github.io --all --all-namespaces --wait=false >>"$log" 2>&1; then
+    say "cleanup: the run's deployments could not be deleted through its stack's API before the stack was stopped (the output is in the record directory), so an Allocation's files may be left at the provider: check the staging directory by hand"
+    return 1
+  fi
+  began=$(date +%s)
+  while :; do
+    if out=$(stack_kubectl "$st" get allocations.hpcburst.groundnuty.github.io --all-namespaces -o name 2>>"$log"); then
+      left=$(printf '%s\n' "$out" | grep -c . || true)
+      if [ "$left" -eq 0 ]; then
+        say "cleanup: the run's deployments were deleted and its Allocations are gone, their files removed at the provider, before its stack was stopped"
+        return 0
+      fi
+    else
+      left=unknown # a read that failed tells nothing
+    fi
+    [ $(($(date +%s) - began)) -lt "$ALLOCATIONS_GONE_SECONDS" ] || break
+    sleep "$ALLOCATIONS_POLL_SECONDS"
+  done
+  if [ "$left" = unknown ]; then
+    say "cleanup: the run's Allocations could not be read from its stack's API before the stack was stopped (the output is in the record directory), so an Allocation's files may be left at the provider: check the staging directory by hand"
+  else
+    say "cleanup: $left of the run's Allocations remained ${ALLOCATIONS_GONE_SECONDS}s after its deployments were deleted, so an Allocation's files may be left at the provider: its stack is stopped all the same; check the staging directory by hand"
+  fi
+  return 1
+}
+
 # stop_run_stack: the run's own stack, stopped BEFORE its jobs are cancelled (the review of PR 809, point 1). The launcher detaches its supervisor, so a test that a
 # timeout or a signal stopped never ran its Go cleanup, and the run's controller is still running: it can submit another job, and reopen relays, after the cancel by
 # tag. The test wrote the stack's state directory to its record directory before it started the stack (internal/alpha, StackStateFile: "state=<dir>/st"); it is read as
 # a regular file, held to a plain absolute path ending in /st, and `hpcburst down --state-dir` of the run's own build is run on that directory alone, with a bound, and
-# waited for. A directory that is not there is a stack the test removed itself: nothing is running. The down's own output stays in the record directory. Returns 1 when
-# the stack could not be stopped, which fails the row. Idempotent.
+# waited for. A directory that is not there is a stack the test removed itself: nothing is running. Before the down, the run's Allocations go (release_run_allocations).
+# The down's own output stays in the record directory. Returns 1 when the stack could not be stopped, or an Allocation's files may be left at the provider, which fails
+# the row. Idempotent.
 STACK_STOPPED=0
 STACK_DOWN_SECONDS=${LIVE_STACK_DOWN_SECONDS:-200}
 stop_run_stack() {
-  local f="${REC_DIR:+$REC_DIR/stack-state-dir}" st bin
+  local f="${REC_DIR:+$REC_DIR/stack-state-dir}" st bin released=0
   [ "$STACK_STOPPED" = 0 ] || return 0
   [ -n "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] || return 0
   st=$(sed -n 's/^state=//p' "$f" | head -n 1)
@@ -1291,10 +1340,11 @@ stop_run_stack() {
     say "cleanup: the run's stack could not be stopped: the run's hpcburst build is not there, so its controller may still be running: stop it by hand"
     return 1
   fi
+  release_run_allocations "$st" || released=1
   if timeout --kill-after=10 "$STACK_DOWN_SECONDS" "$bin" down --state-dir "$st" >"$REC_DIR/stack-down.log" 2>&1; then
     STACK_STOPPED=1
     say "cleanup: the run's own stack was stopped (hpcburst down) before its jobs were cancelled"
-    return 0
+    return "$released"
   fi
   say "cleanup: hpcburst down could not stop the run's stack (it failed or passed its bound of ${STACK_DOWN_SECONDS}s; its output is in the record directory), so its controller may still be running and may submit a job after the cancel: stop it by hand"
   return 1

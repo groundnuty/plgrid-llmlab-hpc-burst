@@ -179,6 +179,8 @@ case $mode in
   stack-sleep|stack-die|stack-timeout)
     st=${STUB_STACK_STATE:-state=$STUB_STATE/stack/st}
     mkdir -p "$STUB_STATE/stack/st"
+    # The stack's kubeconfig, which the cleanup's release of the run's Allocations reads (STUB_NO_KUBECONFIG: a stack that has none).
+    [ -n "${STUB_NO_KUBECONFIG:-}" ] || : > "$STUB_STATE/stack/st/kubeconfig"
     printf '%s\n' "$st" > "$HPCBURST_ALPHA_OUT/stack-state-dir"; chmod 600 "$HPCBURST_ALPHA_OUT/stack-state-dir"
     leave
     case $mode in

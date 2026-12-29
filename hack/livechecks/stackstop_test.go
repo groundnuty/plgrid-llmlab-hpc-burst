@@ -80,6 +80,154 @@ func TestTheRunsOwnStackIsStoppedBeforeItsJobsAreCancelled(t *testing.T) {
 	}
 }
 
+// stubK3s is the stack's own k3s in LIVE_BIN_DIR, as the cleanup runs it: kubectl alone. It records each call and the K3S_DATA_DIR and KUBECONFIG it
+// was given, and stands for the stack's API with one Allocation in it. The Allocation goes, its files removed and its finalizer lifted, on the
+// STUB_ALLOC_READS-th read after the deployments' delete (3 unless set), and only while the stack is up: once its down has run the controllers are
+// stopped, and it never goes. STUB_K3S_FAIL fails every read, STUB_K3S_DELETE_FAIL the delete.
+const stubK3s = `#!/bin/bash
+printf 'k3s %s\n' "$*" >> "$STUB_STATE/events"
+printf 'K3S_DATA_DIR=%s KUBECONFIG=%s\n' "${K3S_DATA_DIR:-unset}" "${KUBECONFIG:-unset}" >> "$STUB_STATE/k3s-env"
+[ "$1" = kubectl ] || exit 2
+case "$2" in
+  delete) [ -z "${STUB_K3S_DELETE_FAIL:-}" ] || exit 1
+          touch "$STUB_STATE/md-deleted"; echo 'modeldeployment.hpcburst.groundnuty.github.io "alpha-seedmd" deleted' ;;
+  get) [ -z "${STUB_K3S_FAIL:-}" ] || { echo "The connection to the server 127.0.0.1:29706 was refused" >&2; exit 1; }
+       n=0
+       if [ -f "$STUB_STATE/md-deleted" ] && ! grep -qx "hpcburst down" "$STUB_STATE/events"; then
+         n=$(( $(cat "$STUB_STATE/alloc-reads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_STATE/alloc-reads"
+       fi
+       if [ "$n" -eq 0 ] || [ "$n" -lt "${STUB_ALLOC_READS:-3}" ]; then echo "allocation.hpcburst.groundnuty.github.io/alpha-seedalloc-x7k2p"; fi ;;
+  *) exit 2 ;;
+esac
+`
+
+// useStubK3s puts stubK3s where the alpha settings' LIVE_BIN_DIR has k3s.
+func (w *world) useStubK3s() {
+	w.t.Helper()
+	write(w.t, filepath.Join(w.dir, "bindir", "k3s-1.36.5", "k3s"), stubK3s, 0o755)
+}
+
+const allocationsGone = "cleanup: the run's deployments were deleted and its Allocations are gone, their files removed at the provider, before its stack was stopped"
+
+// The run's Allocations go BEFORE its stack is stopped (internal/alpha, allocsleft.go): a down while an Allocation is in its delete path stops the
+// controllers before its files at the provider are removed, and the run's stack is thrown away. A stopped run leaves its stack up, its deployment
+// with it; the script deletes the run's deployments through the stack's own API, with the stack's own k3s, K3S_DATA_DIR and KUBECONFIG, waits until no
+// Allocation is left, and only then runs the down, then the cancel. The stub's Allocation goes only on its third read after the delete, and never once
+// the down has run, so a script that stopped the stack first would read it there for ever. Every stack row's path is the same code.
+func TestTheRunsAllocationsGoBeforeItsStackIsStopped(t *testing.T) {
+	for _, row := range stackRowsOfEveryKind {
+		t.Run(row, func(t *testing.T) {
+			w := newAlphaWorld(t)
+			if hostDialedOnly(row) {
+				hostDialed(w)
+			}
+			w.useStubK3s()
+			// Three reads at no pause; a bound of 20 s (not the 180 s default) so that a script that never sees the Allocation go fails here, not at
+			// the package's deadline.
+			res := w.run([]string{"STUB_ALPHA_MODE=stack-die", "LIVE_ALLOCATIONS_POLL_SECONDS=0", "LIVE_ALLOCATIONS_GONE_SECONDS=20"}, "--run", row, "--yes")
+			if res.code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", res.code, res.out)
+			}
+			w.noLeak(res.out)
+			w.contains(res, allocationsGone, downAnnounced, "cleanup: left behind 0 (cancelled 1)")
+			if strings.Contains(res.out, "alpha-seed") {
+				t.Errorf("the output names an Allocation or a deployment:\n%s", res.out)
+			}
+			ev := w.events()
+			del, third, down, cancel := index(ev, "k3s kubectl delete", 1), index(ev, "k3s kubectl get", 3), index(ev, "hpcburst down", 1), index(ev, "scancel", 1)
+			if del < 0 || third < 0 || down < 0 || cancel < 0 || !(del < third && third < down && down < cancel) {
+				t.Errorf("the deployments' delete is event %d, the third read of the Allocations %d, the down %d and the first cancel %d: want them in that order:\n%s",
+					del, third, down, cancel, strings.Join(ev, "\n"))
+			}
+			if want := "k3s kubectl delete modeldeployments.hpcburst.groundnuty.github.io --all --all-namespaces --wait=false"; del >= 0 && ev[del] != want {
+				t.Errorf("the delete was %q, want %q", ev[del], want)
+			}
+			if index(ev, "k3s kubectl get", 4) >= 0 {
+				t.Errorf("the Allocations were read again after they were gone:\n%s", strings.Join(ev, "\n"))
+			}
+			st := filepath.Join(w.state, "stack", "st")
+			want := "K3S_DATA_DIR=" + filepath.Join(st, "data") + " KUBECONFIG=" + filepath.Join(st, "kubeconfig")
+			for _, l := range lines(w.stateFile("k3s-env")) {
+				if l != want {
+					t.Errorf("k3s ran with %q, want %q: the stack's own data directory and kubeconfig, never the host's", l, want)
+				}
+			}
+		})
+	}
+}
+
+// What the release says when it cannot tell the Allocations went, each a failure that says an Allocation's files may be left at the provider and
+// never names one, with the stack stopped and the jobs cancelled all the same: an Allocation still there at the bound (the down comes after the
+// release's last read); an API whose every read fails, which tells nothing; a delete that fails, which waits for nothing; and a stack with no
+// kubeconfig, whose API the release cannot reach, which runs no k3s.
+func TestAnAllocationTheReleaseCannotSeeGoIsSaid(t *testing.T) {
+	const row = "alpha-athena-now-serve"
+	for _, c := range []struct {
+		name  string
+		env   []string
+		want  string
+		reads bool // the release read the Allocations
+		noK3s bool // the release ran no k3s
+	}{
+		{"one still there at the bound", []string{"STUB_ALLOC_READS=100000"},
+			"cleanup: 1 of the run's Allocations remained 2s after its deployments were deleted, so an Allocation's files may be left at the provider: its stack is stopped all the same", true, false},
+		{"an API that cannot be read", []string{"STUB_K3S_FAIL=1"},
+			"cleanup: the run's Allocations could not be read from its stack's API before the stack was stopped (the output is in the record directory), so an Allocation's files may be left at the provider", true, false},
+		{"a delete that fails", []string{"STUB_K3S_DELETE_FAIL=1"},
+			"cleanup: the run's deployments could not be deleted through its stack's API before the stack was stopped (the output is in the record directory), so an Allocation's files may be left at the provider", false, false},
+		{"a stack with no kubeconfig", []string{"STUB_NO_KUBECONFIG=1"},
+			"cleanup: the run's Allocations could not be released before its stack was stopped (the stack's k3s or its kubeconfig is not there), so an Allocation's files may be left at the provider", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newAlphaWorld(t)
+			w.useStubK3s()
+			env := append([]string{"STUB_ALPHA_MODE=stack-die", "LIVE_ALLOCATIONS_GONE_SECONDS=2", "LIVE_ALLOCATIONS_POLL_SECONDS=1"}, c.env...)
+			res := w.run(env, "--run", row, "--yes")
+			if res.code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", res.code, res.out)
+			}
+			w.noLeak(res.out)
+			w.contains(res, c.want, downAnnounced, "cleanup: left behind 0 (cancelled 1)")
+			if strings.Contains(res.out, allocationsGone) || strings.Contains(res.out, "alpha-seed") {
+				t.Errorf("the output says the Allocations went, or names one:\n%s", res.out)
+			}
+			ev := w.events()
+			last, down := -1, index(ev, "hpcburst down", 1)
+			for i, e := range ev {
+				if strings.HasPrefix(e, "k3s ") {
+					last = i
+				}
+			}
+			if down < 0 || last > down {
+				t.Errorf("the release's last k3s call is event %d and the down %d: the down comes after it:\n%s", last, down, strings.Join(ev, "\n"))
+			}
+			if got := index(ev, "k3s kubectl get", 2) >= 0; got != c.reads {
+				t.Errorf("the release read the Allocations again: %t, want %t:\n%s", got, c.reads, strings.Join(ev, "\n"))
+			}
+			if c.noK3s && last >= 0 {
+				t.Errorf("the release ran k3s with no kubeconfig to give it:\n%s", strings.Join(ev, "\n"))
+			}
+		})
+	}
+}
+
+// The release's bound is the test's own close's (internal/alpha, AllocationsGoneWait): read from the script and the package, never written beside
+// the script's number.
+func TestTheReleasesBoundIsTheClosesWait(t *testing.T) {
+	b, err := os.ReadFile(scriptPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^ALLOCATIONS_GONE_SECONDS=\$\{LIVE_ALLOCATIONS_GONE_SECONDS:-(\d+)\}$`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("the script has no ALLOCATIONS_GONE_SECONDS default")
+	}
+	seconds, _ := strconv.Atoi(string(m[1]))
+	if got := time.Duration(seconds) * time.Second; got != alpha.AllocationsGoneWait {
+		t.Errorf("the script's release waits %s for the run's Allocations, the test's close %s", got, alpha.AllocationsGoneWait)
+	}
+}
+
 // What the script will not do: a normal run leaves no stack named (nothing to stop); a stack whose directory is gone (the test removed it itself) is not stopped
 // again; a name that is not a plain absolute <directory>/st is refused and nothing is run; and a down that fails fails the row while the jobs are still cancelled.
 func TestTheStackIsStoppedOnlyAsTheRunNamedIt(t *testing.T) {
