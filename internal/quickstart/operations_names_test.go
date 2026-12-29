@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -214,6 +215,13 @@ var unexportedNames = map[string]struct{ dir, ident string }{
 	"LastReadySinceCommit":   {"internal/lifecycle", "reasonLastReadySinceCommit"},
 }
 
+// identNames are Go identifiers the guide names as they are, not by a string value: each is declared in the
+// package at dir (identDeclared reads its source).
+var identNames = map[string]string{
+	// HBEP-11, What is staged: how long a staging command can block.
+	"StagingCommandTimeout": "pkg/provider",
+}
+
 // notCodeNames are capitalised names the guide gives that no code of the framework defines, each
 // with what it is.
 var notCodeNames = map[string]string{
@@ -293,6 +301,8 @@ func TestOperationsNamesAreConstants(t *testing.T) {
 		_, exported := guideNames[n]
 		_, unexported := unexportedNames[n]
 		_, other := notCodeNames[n]
+		_, ident := identNames[n]
+		other = other || ident
 		state := slices.Contains(slurmStates, n) // Slurm's state codes, from its man pages (operations_slurm_test.go)
 		if !exported && !unexported && !other && !state {
 			t.Errorf("the guide names %s, which no list of this test holds: add it to guideNames with its constant", n)
@@ -319,6 +329,38 @@ func TestOperationsNamesAreConstants(t *testing.T) {
 			t.Errorf("notCodeNames holds %s, which the guide no longer names", n)
 		}
 	}
+	for n, dir := range identNames {
+		if !identDeclared(t, dir, n) {
+			t.Errorf("identNames: %s declares no %s", dir, n)
+		}
+		if !inGuide[n] {
+			t.Errorf("identNames holds %s, which the guide no longer names", n)
+		}
+	}
+}
+
+// identDeclared reports whether a non-test Go file of the package at dir declares ident as a constant or variable
+// ("ident =" or "ident Type =" at a line's start, in a const or var block or after the keyword).
+func identDeclared(t *testing.T, dir, ident string) bool {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(root, dir, "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decl := regexp.MustCompile(`(?m)^\s*(?:const\s+|var\s+)?` + regexp.QuoteMeta(ident) + `(?:\s+[A-Za-z.]+)?\s*=`)
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decl.Match(b) {
+			return true
+		}
+	}
+	return false
 }
 
 // stringConst returns the value of the string constant ident declared in the non-test Go files of
