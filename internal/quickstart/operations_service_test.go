@@ -81,8 +81,9 @@ func TestTheServiceStackTearsDownInOrder(t *testing.T) {
 // llms-operator's gaps in the runbook, ruled on #834: a stack started before last-up.json was kept records one before
 // its unit takes it over (the unit's up --resume needs it), by an upgrade that backs up first, or a hand up, both with
 // the build's CRDs; the fair-share cap is said to be beta and rig-tested only; and a deployment whose recorded end
-// passed is served again by deleting it, waiting for its Instances and Allocations to go, and applying its YAML with the
-// end moved, before the host is taken down.
+// passed is served again by hpcburst reopen after its end time moved (with the operator identity), or, for a serving
+// window, whose end is final, by deleting it, waiting for its Instances and Allocations to go, and applying its YAML,
+// before the host is taken down.
 func TestTheServiceStackCoversTheOperatorsGaps(t *testing.T) {
 	sec := serviceSection(t)
 	for _, must := range []string{
@@ -112,6 +113,33 @@ func TestTheServiceStackCoversTheOperatorsGaps(t *testing.T) {
 	}
 	if ok, at := inOrder(sec, []string{"**Roll it back, if an upgrade goes wrong.**", "**Serve a model again between runs.**", "**Take it down, in this order:**"}); !ok {
 		t.Errorf("the between-runs step is not between the rollback and the teardown: %q", at)
+	}
+	// The between-runs step gives both ways back: hpcburst reopen for an end time that passed, which only the host's
+	// operator identity may run (an agent identity is refused) and which refuses while the end time is still past;
+	// and the delete and re-apply path for a serving window, whose end is final, so reopen refuses it.
+	_, step, _ := strings.Cut(sec, "**Serve a model again between runs.**")
+	step, _, _ = strings.Cut(step, "**Take it down, in this order:**")
+	for _, must := range []string{
+		"- **Ended by its `spec.endTime`:** move `spec.endTime` later or remove it, keep `instances` above 0, then run `hpcburst reopen <md>`",
+		"with the host's operator identity (`--kubeconfig \"$STATE/kubeconfig\"`, the admin kubeconfig)",
+		"An agent identity made by `hpcburst identity add` is refused by the capacity guard", // the guard lets it edit only the purpose annotation
+		"`reopen` refuses while `spec.endTime` is still in the past",                         // a reopen would end it again at once
+		"- **A serving window's end is final:** `reopen` refuses it.",
+	} {
+		if !strings.Contains(step, must) {
+			t.Errorf("the between-runs step does not say %q", must)
+		}
+	}
+	if ok, at := inOrder(step, []string{
+		"**Ended by its `spec.endTime`:**",
+		"`hpcburst reopen <md>`",
+		"with the host's operator identity",
+		"is refused by the capacity guard",
+		"**A serving window's end is final:**",
+		"delete the ModelDeployment",
+		"wait until its Instances and Allocations are gone",
+	}); !ok {
+		t.Errorf("the between-runs step's two ways back are out of order, or one is missing: %q", at)
 	}
 }
 
