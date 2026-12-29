@@ -247,9 +247,13 @@ func (p *pass) retryWaits(in *v1alpha1.Instance, reason string) bool {
 	if r == nil || r.InstanceUID == in.UID || !p.markUnspent(r) {
 		return false
 	}
+	msg := fmt.Sprintf("the failed first start of Instance %s waits for the end of Instance %s, which holds deployment ID %s's one retry; nothing is placed on that ID until then",
+		in.Name, r.Instance, in.Spec.DeploymentID.Display())
 	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && cid.held == "" {
-		cid.held = fmt.Sprintf("the failed first start of Instance %s waits for the end of Instance %s, which holds deployment ID %s's one retry",
-			in.Name, r.Instance, in.Spec.DeploymentID.Display())
+		cid.held = msg
+	}
+	if p.retryWait == "" {
+		p.retryWait = msg // shown as Progressing False, reason RetryPending (writeStatus)
 	}
 	return true
 }

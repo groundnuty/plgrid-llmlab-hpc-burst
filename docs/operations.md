@@ -193,7 +193,7 @@ A SAFE verdict says that nothing can submit or is live now; it stops nothing. To
 A served ModelDeployment carries three conditions ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Events and conditions):
 
 - `Ready`: `EnoughReady` when at least as many Instances are ready as desired, else `NotEnoughReady`;
-- `Progressing`: `Provisioning` while the controller creates, starts or replaces Instances, else `Stable`;
+- `Progressing`: `Provisioning` while the controller creates, starts or replaces Instances, else `Stable`; `RetryPending` (false) while a failed first start of a proven deployment ID waits for the end of the Instance that holds the ID's one retry, naming that Instance (`CrashLoopHeld`, below);
 - `Degraded`: `AsDesired` when false, and one of the twelve reasons below when true.
 
 When several reasons apply, `Degraded` carries the first in the order below, HBEP-7's ranking (Events and conditions, The ranking), and its message lists every reason that applies, each with its own messages: `SubmitLimitReached: <message> | CapacityDropped: 0 of 1 desired Instances are ready`. Read the whole message; the top reason is often not the only one.

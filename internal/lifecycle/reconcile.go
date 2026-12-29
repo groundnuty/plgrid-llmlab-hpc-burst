@@ -120,7 +120,10 @@ type pass struct {
 	// windowEndedNow: this pass recorded a serving window's end (recordEnd), so step 10 writes the window's block
 	// from this pass's values once more before it freezes it (servingwindow.go, windowStatus).
 	windowEndedNow bool
-	classList      []v1alpha1.AcceleratorClass
+	// retryWait, when set, says that a failed first start of a proven ID waits for the end of the Instance that holds its
+	// one retry: Progressing is false with reason RetryPending and this message (proven.go).
+	retryWait string
+	classList []v1alpha1.AcceleratorClass
 
 	allocs map[string]*v1alpha1.Allocation
 	insts  []*v1alpha1.Instance

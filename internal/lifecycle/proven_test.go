@@ -11,6 +11,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -261,6 +262,14 @@ func TestProvenIDAMarkDroppedByAnotherEndAndAWaitingFailure(t *testing.T) {
 	class, _ := p.holdClassOf(i2)
 	if cid := p.ids[class]; cid == nil || cid.held == "" || !strings.Contains(cid.held, "waits for the end of Instance "+i1.Name) {
 		t.Fatalf("the class is not held while the failure waits: %+v", cid)
+	}
+	// Step 10 shows the wait: Progressing false, reason RetryPending, naming the marked Instance.
+	if err := p.writeStatus(); err != nil {
+		t.Fatal(err)
+	}
+	if c := apimeta.FindStatusCondition(rg.md("md").Status.Conditions, v1alpha1.ConditionProgressing); c == nil ||
+		c.Status != metav1.ConditionFalse || c.Reason != v1alpha1.ReasonRetryPending || !strings.Contains(c.Message, "the end of Instance "+i1.Name) {
+		t.Fatalf("Progressing while the retry waits is %+v; want False, RetryPending, naming %s", c, i1.Name)
 	}
 	// i1 ends otherwise: its mark is dropped before the end.
 	if err := p.fail(i1, passAlloc(p, i1), v1alpha1.ReasonTunnelNotConnected, "the tunnel never connected"); err != nil {
