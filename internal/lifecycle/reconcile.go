@@ -69,6 +69,12 @@ type Reconciler struct {
 
 	memOnce sync.Once
 	mem     *memory
+
+	// narrowed remembers, per ModelDeployment, the hosting Providers whose partitions stopped fitting its host
+	// share, so HostShareNarrowed is raised once each time one stops fitting (hostshare.go). It lives in memory: a
+	// restarted controller raises it at most once more.
+	narrowed narrowedSet
+
 	// slotsOnce and slotTab: the per-Provider submit-slot locks and
 	// expectations every worker shares (slots.go).
 	slotsOnce sync.Once
@@ -155,6 +161,9 @@ type pass struct {
 	// sizingRefused collects the Providers that refused the spec's size, by
 	// name, with the refusal.
 	sizingRefused map[string]string
+	// hostShareRefused names the Providers of sizingRefused that refused only the deployment's host share
+	// (hostshare.go): an unsupported spec only when no allowed Provider's partition fits it (noProvider).
+	hostShareRefused map[string]bool
 	// noSlot collects the Providers that had no free submit slot, by name,
 	// naming each one's count and limit (SubmitLimitReached).
 	noSlot map[string]string
@@ -242,6 +251,7 @@ func (p *pass) run() error {
 		return err
 	}
 	md := p.md
+	p.forgetNarrowedIfUnjudged()
 	p.shutdown = p.shutsDown()
 	if md != nil && md.Spec.EndTime != nil {
 		p.at(md.Spec.EndTime.Time)
@@ -468,6 +478,7 @@ func (p *pass) prepareServed() error {
 	if !p.shutdown {
 		p.checkTimeLimits()
 	}
+	p.judgeHostShare()
 	if !p.r.Config.FrontConfigured {
 		p.degrade(v1alpha1.ReasonFrontNotConfigured, "no front address and dial-home mode are configured, so no Allocation is submitted (HBEP-11, Single-user host); record one with hpcburst up --front-mode and --front-addr")
 	}

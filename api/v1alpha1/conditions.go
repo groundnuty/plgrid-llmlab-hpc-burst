@@ -443,6 +443,12 @@ const ReasonWindowEnding = "WindowEnding"
 // failure's reason and the bounds.
 const EventReasonKeptAfterFailure = "KeptAfterFailure"
 
+// EventReasonHostShareNarrowed is the degraded event the lifecycle controller raises on a ModelDeployment with
+// spec.resources when the partition of a Provider hosting one of its live Instances stops fitting that host share
+// while another allowed Provider's still fits (beta; HBEP-7, Provisioning; #834): it names the Provider and both
+// values, once per Provider each time it stops fitting.
+const EventReasonHostShareNarrowed = "HostShareNarrowed"
+
 // EventReasonTunnelOrphaned is the degraded event the lifecycle controller
 // raises when frps lists an online proxy whose name is no current Instance's
 // UID: an orphan (HBEP-6, The inventory; HBEP-8, Reasons in alpha). It regards

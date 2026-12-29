@@ -93,8 +93,13 @@ var specChangeFixtures = map[string]func(*v1alpha1.ModelDeployment){
 		md.Spec.RetentionPolicy = &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: ptr.To(v1alpha1.Duration("2h"))}
 	},
 	"leaseLimit": func(md *v1alpha1.ModelDeployment) { md.Spec.LeaseLimit = ptr.To(v1alpha1.Duration("4h")) },
-	"workload":   func(md *v1alpha1.ModelDeployment) { md.Spec.Workload.TargetSessions = 16 },
-	"routing":    func(md *v1alpha1.ModelDeployment) { md.Spec.Routing.InstanceCap = ptr.To[int32](64) },
+	// The host share lowers what each new Allocation asks for, and one above the profile stops new Allocations
+	// (SpecUnsupported), so an agent may not change it, as with leaseLimit (#834; HBEP-4, open question 11).
+	"resources": func(md *v1alpha1.ModelDeployment) {
+		md.Spec.Resources = &v1alpha1.HostShare{CPUsPerGPU: ptr.To[int32](2)}
+	},
+	"workload": func(md *v1alpha1.ModelDeployment) { md.Spec.Workload.TargetSessions = 16 },
+	"routing":  func(md *v1alpha1.ModelDeployment) { md.Spec.Routing.InstanceCap = ptr.To[int32](64) },
 	// A shorter one-off serving window ends the deployment earlier, a release the guard keeps from agents (HBEP-7, The
 	// one-off serving window). Its presence is fixed at creation, so the deployment is created with one
 	// (specCreateSetups) and the change is of its value.

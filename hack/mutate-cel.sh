@@ -83,6 +83,8 @@ modeldeployments:$.spec.leaseLimit#0|^TestDurationsArePositiveAndFit$
 modeldeployments:$.spec.model#0|^TestModelDeploymentModelNeverContainsAHash$
 modeldeployments:$.spec.providers#0|^TestModelDeploymentProvidersAndInstances$
 modeldeployments:$.spec.providers.names#0|^TestModelDeploymentProviderNamesAreOrderedAndUnique$
+modeldeployments:$.spec.resources#0|^TestHostShareValidation$
+modeldeployments:$.spec.resources.memPerGpu#0|^TestHostShareValidation$
 modeldeployments:$.spec.retentionPolicy#0|^TestRetentionPolicy$
 modeldeployments:$.spec.retentionPolicy#1|^TestRetentionPolicy$
 modeldeployments:$.spec.retentionPolicy#2|^TestRetentionPolicy$

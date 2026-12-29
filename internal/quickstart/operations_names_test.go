@@ -166,7 +166,8 @@ var guideNames = map[string]string{
 	"ReleaseWhenIdle": string(v1alpha1.RetentionReleaseWhenIdle),
 
 	// Keep on failure (beta; HBEP-7, Keep on failure).
-	"KeptAfterFailure": v1alpha1.EventReasonKeptAfterFailure,
+	"KeptAfterFailure":  v1alpha1.EventReasonKeptAfterFailure,
+	"HostShareNarrowed": v1alpha1.EventReasonHostShareNarrowed,
 
 	// The fair-share cap (beta; HBEP-4, The pending queue; HBEP-7, Fair yielding).
 	"ContentionUnknown":   v1alpha1.ConditionContentionUnknown,

@@ -181,10 +181,10 @@ func (p *pass) sizingUnderLock(name string) func(context.Context) (unitSizing, e
 				if err != nil {
 					return v1alpha1.BatchParameters{}, err
 				}
-				return partitionSizingFor(pv, plan.gpus, plan.workers, md.Spec.LeaseLimit)
+				return partitionSizingShare(pv, plan.gpus, plan.workers, md.Spec.LeaseLimit, md.Spec.Resources)
 			},
 			sizeRecorded: func(md *v1alpha1.ModelDeployment, in *v1alpha1.Instance) (v1alpha1.BatchParameters, error) {
-				return partitionSizingFor(pv, in.Spec.Launch.GPUs, v1alpha1.LaunchWorkers(in.Spec.Launch), md.Spec.LeaseLimit)
+				return partitionSizingShare(pv, in.Spec.Launch.GPUs, v1alpha1.LaunchWorkers(in.Spec.Launch), md.Spec.LeaseLimit, md.Spec.Resources)
 			},
 		}, nil
 	}
