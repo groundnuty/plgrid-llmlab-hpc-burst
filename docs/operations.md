@@ -16,6 +16,7 @@ alias hbk='KUBECONFIG="$STATE/kubeconfig" "$BIN/k3s-1.36.5/k3s" kubectl'
 
 - **The host:** `hpcburst status` (next section). It answers for k3s, the controllers, the front, frps and the agent builds, never for a deployment.
 - **Whether anything can still submit:** `hpcburst can-submit` ([Can anything still submit](#can-anything-still-submit-beta)). It answers for the whole stack, its jobs on each cluster included, and its exit code says safe, unsafe or unknown.
+- **What a staging directory holds, and what is safe to delete:** `hpcburst staging list|prune` ([What is staged](#what-is-staged-beta)).
 - **A deployment:** its conditions, which are the level truth (HBEP-11). Describing an object prints them with its recent events:
 
   ```
@@ -193,12 +194,36 @@ The text output has a line per deployment with its class, the live Instances and
 
 A SAFE verdict says that nothing can submit or is live now; it stops nothing. To bring a stack there, [stop its deployments](#stopping-a-deployment) and let the kept Allocations go.
 
+## What is staged (beta)
+
+A cluster Provider's staging directory keeps the images, checkpoints and builds the agents staged, and every Allocation's directory. Nothing there records which deployment uses an item; the API does. `hpcburst staging` reads it, per directory, and removes only what no given stack uses ([HBEP-11](../hbep/0011-kubernetes-control-plane/README.md), What is staged):
+
+```
+bin/hpcburst staging list  --state-dir "$STATE"
+bin/hpcburst staging prune --state-dir "$STATE"                    # a dry run: the plan and its ID
+bin/hpcburst staging prune --state-dir "$STATE" --confirm PLAN-ID  # removes exactly the plan's items
+```
+
+Give `--state-dir` once for every stack that shares the login and its staging directory: an item another stack uses is in use only if that stack is named. Two Providers on one login whose staging directory is the same are one directory. `--provider NAME` reads only the directory that Provider is on.
+
+What decides, never an age:
+
+- **In use:** a ModelDeployment whose end isn't recorded (`instances: 0` included) names its image and checkpoint; a live Instance names its deployment ID's, an old ID too; an Allocation that exists keeps its `alloc/<tag>/`; a build is in use beside any Allocation of a given stack on the directory, or when it is a current build of a given stack (its host's agent-builds directory).
+- **Prunable:** everything else the layout knows, and a leftover Allocation directory whose tag a given stack recorded with no live job; leftovers, which hold a credential, go first. Names the layout doesn't know (the agent's temporary files among them) are listed and never removed.
+- **Refused:** a directory not read (a listing, a queue, an API, or a Provider on the login that couldn't be resolved), unknown (an Allocation directory no given stack has or recorded), shared (`spec.stagingShared` on a Provider), or beside warm capacity (an Allocation whose job runs and hosts no live Instance, which `prune` names). **Prune when the Provider has no warm capacity, typically after the deployments there have ended.**
+
+How long it can block: each listing and removal command runs under its own timeout, `provider.StagingCommandTimeout`, 10 minutes. A removal holds the agent's own lock for the item, compares the copy (its staged-at time and size) under that lock, and removes no lock file. An item whose copy changed is skipped; one whose lock an agent holds is skipped and named, and the plan is kept, so `--confirm` can be given again; a file system without flock support refuses the directory.
+
+**`--confirm` deletes files on shared HPC storage. An agent operator takes its human's go before it confirms**, as for any act it can't undo. A plan holds only the items prunable at the dry run, each bound to its copy, for the state directories and Providers named; a plan that completes is consumed.
+
+Exit: `0` done, or the dry run's plan; `1` a removal failed; `3` a directory refused, not read or stopped, or an item skipped for a held lock; `2` a usage error, or a plan ID that names no kept plan. `--json` gives the same report with `schemaVersion`. No path outside the staging directory is printed.
+
 ## Why a ModelDeployment is degraded
 
 A served ModelDeployment carries three conditions ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Events and conditions):
 
 - `Ready`: `EnoughReady` when at least as many Instances are ready as desired, else `NotEnoughReady`;
-- `Progressing`: `Provisioning` while the controller creates, starts or replaces Instances, else `Stable`;
+- `Progressing`: `Provisioning` while the controller creates, starts or replaces Instances, else `Stable`; `RetryPending` (false) while a failed first start of a proven deployment ID waits for the end of the Instance that holds the ID's one retry, naming that Instance (`CrashLoopHeld`, below);
 - `Degraded`: `AsDesired` when false, and one of the twelve reasons below when true.
 
 When several reasons apply, `Degraded` carries the first in the order below, HBEP-7's ranking (Events and conditions, The ranking), and its message lists every reason that applies, each with its own messages: `SubmitLimitReached: <message> | CapacityDropped: 0 of 1 desired Instances are ready`. Read the whole message; the top reason is often not the only one.
@@ -238,7 +263,7 @@ A ModelDeployment with a managed source (an entry LLMLab serves) gets none of th
 
 ### `CrashLoopHeld`
 
-- **Means:** an Instance of the deployment ended `RestartLoop`, or ended `QualificationFailed` or `StartTimeout` without ever having been ready (a failed first start; a miss of the throughput gate excepted), while no Instance of its deployment ID was ready. The message names the trigger, the failed Instance, the held ID and the hold record, `crash-loop-hold-<failed Instance UID>`.
+- **Means:** an Instance of the deployment ended `RestartLoop`, or ended `QualificationFailed` or `StartTimeout` without ever having been ready (a failed first start; a miss of the throughput gate excepted), while no Instance of its deployment ID was ready. On a deployment ID the deployment has proven, one of its Instances having been ready, a failed first start holds only the second consecutive time: the first is its one retry, recorded in the deployment's `status.provenIDs` as that entry's `retry`, and the loop pause bounds it. An Instance of the ID becoming ready clears the retry. The message names the trigger, the failed Instance, the held ID and the hold record, `crash-loop-hold-<failed Instance UID>`.
 - **The controller** creates no Allocation and no Instance on that ID while the hold stands. It cancels, drains and blocks nothing that exists: a pending Instance goes on, and a ready one serves until its drain. It lifts the hold by itself when an Instance of the held ID becomes ready, when the serving spec changes (a new ID), or, after a failed first start, when the workload changes; each lift fires one `ready` event `CrashLoopHoldLifted` and marks the record lifted ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Health and restarts, The crash-loop hold).
 - **You:** read why the Instance failed in the hold's record, the ControllerRevision named `crash-loop-hold-<failed Instance UID>` in the message; the Instance and its job's log may already be gone. Its data holds the trigger, the failed Instance's end message (`endMessage`), and each of its conditions that was not True when it ended (`conditions`, the failed check's reason and message among them, each message cut to 4 KiB). One command prints it, with that name as `<record>`:
 

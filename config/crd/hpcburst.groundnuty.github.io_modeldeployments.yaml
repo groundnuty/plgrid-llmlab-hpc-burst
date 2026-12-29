@@ -1113,6 +1113,95 @@ spec:
                   reconciled.
                 format: int64
                 type: integer
+              provenIDs:
+                description: |-
+                  ProvenIDs lists, per accelerator class, the deployment IDs that an Instance of this ModelDeployment has proven by
+                  being ready, at most two per class (its current ID's and the previous one's), each with at most one retry mark.
+                  A failed first start of a proven ID while no Instance of it is ready holds nothing once; the second consecutive
+                  one holds. The deployment's own reconcile pass is its only writer (beta; HBEP-7, Health and restarts, The
+                  crash-loop hold, Triggers).
+                items:
+                  description: |-
+                    ProvenID is a deployment ID of an accelerator class that an Instance of this ModelDeployment has proven by being ready,
+                    with at most one retry mark (beta; HBEP-7, Health and restarts, The crash-loop hold, Triggers).
+                  properties:
+                    cpuArch:
+                      description: CPUArch is the CPU architecture, for example "aarch64"
+                        or "x86_64".
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    gpuModel:
+                      description: GPUModel is the GPU model. A partition without
+                        GPUs names "none".
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    id:
+                      description: ID is the full deployment ID.
+                      maxLength: 64
+                      pattern: ^[0-9a-f]{64}$
+                      type: string
+                    instance:
+                      description: Instance is the ready Instance of the ID that proved
+                        it.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    lastCurrentTime:
+                      description: |-
+                        LastCurrentTime is when the ID last became the class's current ID: of a class's entries, the one with the later
+                        time is kept when a third would be written (The bound).
+                      format: date-time
+                      type: string
+                    readyTime:
+                      description: ReadyTime is that Instance's status.readyTime.
+                        The proof of an entry that exists is never rewritten.
+                      format: date-time
+                      type: string
+                    retry:
+                      description: 'Retry is the mark of the ID''s one retry: a failed
+                        first start of it while no Instance of it was ready.'
+                      properties:
+                        instance:
+                          description: Instance is the failed Instance.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        instanceUID:
+                          description: InstanceUID is its UID.
+                          type: string
+                        reason:
+                          description: Reason is its trigger.
+                          enum:
+                          - QualificationFailed
+                          - StartTimeout
+                          type: string
+                        recordedTime:
+                          description: RecordedTime is when the mark was written.
+                          format: date-time
+                          type: string
+                      required:
+                      - instance
+                      - instanceUID
+                      - reason
+                      - recordedTime
+                      type: object
+                  required:
+                  - cpuArch
+                  - gpuModel
+                  - id
+                  - instance
+                  - lastCurrentTime
+                  - readyTime
+                  type: object
+                maxItems: 128
+                type: array
+                x-kubernetes-list-map-keys:
+                - gpuModel
+                - cpuArch
+                - id
+                x-kubernetes-list-type: map
               readyInstances:
                 description: ReadyInstances is the number of Instances that take traffic.
                 format: int32

@@ -131,7 +131,7 @@ func holdTrigger(in *v1alpha1.Instance, reason string) (trigger, firstStart bool
 // an earlier deployment of the same name, never counts, nor does one being deleted: it is on its way out.
 func (p *pass) readyOfID(id v1alpha1.FullDeploymentID, skip ...types.UID) bool {
 	for _, o := range p.insts {
-		if !slices.Contains(skip, o.UID) && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
+		if !slices.Contains(skip, o.UID) && p.holdEnds[o.UID] == "" && !p.stale[o.UID] && o.DeletionTimestamp.IsZero() && o.Spec.DeploymentID == id && o.Status.Phase == v1alpha1.InstanceReady {
 			return true
 		}
 	}
@@ -178,6 +178,12 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 	if first && p.md.Spec.Workload == nil {
 		return nil // a spec with no workload is refused (SpecUnsupported) and places nothing: there is nothing to hold
 	}
+	// A proven ID's first failed first start is its one retry, recorded instead of a hold (proven.go).
+	if first {
+		if took, err := p.provenRetry(in, reason); took || err != nil {
+			return err
+		}
+	}
 	// The end message and the Instance's conditions as its end leaves them: the failing check's condition is written
 	// before the end (failCheckWith), and the end's own Healthy condition, which carries msg, is applied here as the
 	// end will write it.
@@ -223,8 +229,9 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 	p.holds[k] = true
 	// The pass that ends the Instance creates nothing on the ID either: the holds were read at its start, before
 	// this record existed, and placement runs later in the same pass.
-	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && cid.held == "" {
-		cid.held = holdMessage(g)
+	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && (cid.held == "" || cid.retryWait) {
+		// A retry wait the pass found earlier gives way to the hold (proven.go).
+		cid.held, cid.retryWait = holdMessage(g), false
 		p.degrade(v1alpha1.ReasonCrashLoopHeld, "provisioning in class %s/%s is held: %s", class.GPUModel, class.CPUArch, cid.held)
 	}
 	return nil

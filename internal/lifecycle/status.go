@@ -133,6 +133,10 @@ func (p *pass) writeStatus() error {
 			cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionFalse, v1alpha1.ReasonEnded,
 				"ended at "+at+"; a later spec.endTime reopens nothing: reopen with the annotation "+v1alpha1.AnnotationReopen+"="+at, gen, now)
 		}
+	} else if wait := p.retryWaitMsg(); wait != "" {
+		// A failed first start waits on a proven ID's retry, and nothing is placed on the ID until the marked Instance's end
+		// (HBEP-7, The crash-loop hold, Triggers; proven.go).
+		cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionFalse, v1alpha1.ReasonRetryPending, wait, gen, now)
 	} else if stable {
 		cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionFalse, v1alpha1.ReasonStable, "the desired Instances serve", gen, now)
 	} else {
@@ -189,6 +193,7 @@ func (p *pass) updateMDStatus(next *v1alpha1.ModelDeployment) error {
 		return fmt.Errorf("update ModelDeployment %s status: %w", next.Name, err)
 	}
 	*p.md = *next
+	p.provenUnsaved = false // next carried the pass's view of provenIDs (proven.go)
 	return nil
 }
 

@@ -520,3 +520,23 @@ func TestRemoveStagedAFailureIsNotChanged(t *testing.T) {
 		t.Error("the image went without its lock")
 	}
 }
+
+// ListStagedAllocations lists alloc/ alone, as ListStaged lists it, with no disk use: one find, no du.
+func TestListStagedAllocations(t *testing.T) {
+	r := stagedTreeRig(t)
+	n := len(r.plat.Calls())
+	items, err := r.batch.ListStagedAllocations(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := byPath(items)
+	if len(got) != 3 || got["alloc/hb-example-1234-0123456789ab"].Kind != provider.StagedAllocation ||
+		got["alloc/stray"].Kind != provider.StagedUnrecognised || got["alloc/not-a-tag"].Kind != provider.StagedUnrecognised {
+		t.Errorf("items %v, want the Allocation's directory and two unrecognised entries", items)
+	}
+	for _, c := range r.plat.Calls()[n:] {
+		if len(c.Words) > 0 && c.Words[0] == "du" {
+			t.Errorf("ran du: %v", c.Words)
+		}
+	}
+}

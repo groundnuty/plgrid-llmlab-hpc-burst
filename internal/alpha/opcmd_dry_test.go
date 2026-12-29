@@ -68,7 +68,7 @@ func (d *drySteps) OperatorCommands(_ context.Context, p Plan) (OperatorObs, err
 	stateDir := []string{"can-submit", "--state-dir", "/dry/state", "--json"}
 	other := ForeignJob{Name: "hb-sano-a100-ab12c-0123456789ab", ProviderPrefix: "sano-a100"}
 	o := OperatorObs{Deployment: d.deployment(), Provider: "alpha-dry", ReadyAt: ready,
-		Check:   OpCommand{Args: []string{"check", "alpha-dry", "--front", "http://127.0.0.1:28633", "--key-file", "/dry/key", "--json"}, Ran: true, Verdict: "pass"},
+		Check:   OpCommand{Args: operatorCheckArgs("alpha-dry", "/dry/state/kubeconfig", "http://127.0.0.1:28633", "/dry/key", nil), Ran: true, Verdict: "pass"},
 		Serving: OpCommand{Args: stateDir, Ran: true, Exit: 1, Verdict: "unsafe", Reasons: []string{"job 1 " + tag + " of Allocation dry/alpha-dry-ab12c is live"}},
 		End:     OpCommand{Args: []string{"end", "alpha-dry", "--now", "--kubeconfig", "/dry/state/kubeconfig"}, Ran: true},
 		EndedAt: ready.Add(10 * time.Minute), JobGone: true, JobGoneAfter: 2 * time.Minute,

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -74,6 +75,11 @@ type CheckResult struct {
 }
 
 // Report is what `hpcburst check` reports. Instance and DeploymentID are left out when no single Instance was found.
+//
+// A run that judged more than one Instance (HBEP-10, Operator checks, amended 2026-12-29) leaves Instance out and holds Instances, each judged Instance with its own
+// checks and verdict; its Checks are then each check's worst over the Instances and the run, each failure and reason naming its Instance or the run, and its DeploymentID
+// is the one recomputed from the deployment's spec. LaterInstances, with one Instance judged or more, are the Instances of the deployment's own that became ready during
+// the run and answered a request: listed, not judged; always present, empty when none.
 type Report struct {
 	Deployment   DeploymentRef `json:"deployment"`
 	Instance     *InstanceRef  `json:"instance,omitempty"`
@@ -82,7 +88,27 @@ type Report struct {
 	Checks       []CheckResult `json:"checks"`
 	Verdict      Verdict       `json:"verdict"`
 	// Reasons are the failures of a fail verdict, or what makes an unknown one (a check that is unknown, a condition decided before any request).
-	Reasons []string `json:"reasons,omitempty"`
+	Reasons        []string         `json:"reasons,omitempty"`
+	Instances      []InstanceReport `json:"instances,omitempty"`
+	LaterInstances []LaterRef       `json:"laterInstances"`
+}
+
+// InstanceReport is one Instance of a run that judged more than one: its <namespace>/<name>, UID, Provider and full deployment ID, its checks (the eight, judged from the
+// replies that named it and its own objects), and its verdict with its reasons (always present, empty for a pass).
+type InstanceReport struct {
+	Name         string        `json:"name"`
+	UID          string        `json:"uid"`
+	Provider     string        `json:"provider"`
+	DeploymentID string        `json:"deploymentID"`
+	Checks       []CheckResult `json:"checks"`
+	Verdict      Verdict       `json:"verdict"`
+	Reasons      []string      `json:"reasons"`
+}
+
+// LaterRef is an Instance of the deployment's own that was not ready when the run started and answered a request: <namespace>/<name> and its UID.
+type LaterRef struct {
+	Name string `json:"name"`
+	UID  string `json:"uid"`
 }
 
 // JudgeChecks is the verdict of a list of checks and of the conditions decided before any request (pre): FAIL when a check failed, and a failure wins over every
@@ -193,18 +219,49 @@ type Inspection struct {
 	Images    bool
 	Templates TemplateReader
 	Logf      func(format string, args ...any)
+	// Timeout is the run's deadline (the command's --timeout; a rider of 29 Dec 2026), from the run's first API read: a request in flight at it is cut, and the checks it
+	// cuts are unknown, naming it. Zero is none: the run is then bounded by CheckWorstCase alone.
+	Timeout time.Duration
 }
 
 // Inspect runs the checks against the deployment and reports. It returns ErrManaged for a managed deployment, and an error that matches ErrUsage for a setting it
 // refuses before reading or sending anything. Everything else is a report: a condition decided before any request is an UNKNOWN verdict whose checks are
 // unknown, "not run", with nothing sent.
 func Inspect(ctx context.Context, in Inspection) (Report, error) {
-	rep := Report{Deployment: DeploymentRef{Namespace: in.Namespace, Name: in.Name}}
-	w, err := NewAttachFromReader(AttachConfig{Front: in.Front, Key: in.Key, Deployment: in.Namespace + "/" + in.Name, Templates: in.Templates, Logf: in.Logf}, in.Reader)
+	rep := Report{Deployment: DeploymentRef{Namespace: in.Namespace, Name: in.Name}, LaterInstances: []LaterRef{}}
+	w, err := newAttachWorld(AttachConfig{Front: in.Front, Key: in.Key, Deployment: in.Namespace + "/" + in.Name, Templates: in.Templates, Logf: in.Logf, Spread: true}, in.Reader)
 	if err != nil {
 		return rep, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
-	o, err := Observe(ctx, w, Settings{Images: in.Images, Logf: in.Logf})
+	// The run starts here, not in Observe: the command's run is attach_spread.go's, with one Instance or more. With one, and no later Instance answering, it sends the
+	// requests Observe's run sends, step for step, and judges them as it does.
+	s := Settings{Images: in.Images, Logf: in.Logf}
+	var (
+		o  Obs
+		so *SpreadObs
+	)
+	rctx, cancel := ctx, context.CancelFunc(func() {})
+	if in.Timeout > 0 {
+		rctx, cancel = context.WithTimeout(ctx, in.Timeout)
+	}
+	defer cancel()
+	// What the run's end names when its context ended it: the deadline, or a cancel of the caller's own.
+	cutBy := fmt.Sprintf("the run's deadline of %s (--timeout) passed", in.Timeout)
+	cutRun := func() bool { return rctx.Err() != nil }
+	st, err := w.Start(rctx)
+	if err == nil {
+		so = w.runSpread(rctx, st, s)
+		so.CutBy = cutBy
+		if ctx.Err() != nil {
+			so.CutBy = "the run was cancelled"
+		}
+		o = Obs{AskedMaxModelLen: st.AskedMaxModelLen, NoMaxModelLenFlag: st.NoMaxModelLenFlag, ToolNotApplicable: st.ToolNotApplicable, Engine: st.Engine}
+	}
+	// A run whose checks the deadline cut says so beside them, in the verdict's reasons.
+	var cutPre []string
+	if so != nil && len(so.Cut) > 0 {
+		cutPre = []string{so.CutBy + ", so the checks it cut are unknown"}
+	}
 	if errors.Is(err, ErrManaged) {
 		return rep, ErrManaged
 	}
@@ -224,7 +281,51 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 		u      *Undecided
 	)
 	switch {
+	case so != nil && so.lone():
+		// One Instance judged: the report it always was, with the later Instances it heard from.
+		x := so.Instances[0]
+		rep.Instance = &InstanceRef{Name: x.Name, UID: x.UID, Provider: x.Provider}
+		rep.DeploymentID = x.DeploymentID
+		rep.LaterInstances = laterRefs(so)
+		ro := x.readingsObs(o)
+		for _, c := range JudgeLone(o, so, Options{Images: in.Images, ListNotApplicable: true}) {
+			checks = append(checks, c)
+			rep.Checks = append(rep.Checks, render(c, &ro))
+		}
+		checks = append(checks, notReadChecks...)
+		for _, c := range notReadChecks {
+			rep.Checks = append(rep.Checks, render(c, nil))
+		}
+		rep.Verdict, rep.Reasons = JudgeChecks(checks, cutPre)
+		return rep, nil
+	case so != nil:
+		opt := Options{Images: in.Images, ListNotApplicable: true}
+		each, worst := JudgeSpread(o, so, opt)
+		for i, x := range so.Instances {
+			ir := InstanceReport{Name: x.Name, UID: x.UID, Provider: x.Provider, DeploymentID: x.DeploymentID}
+			ro := x.readingsObs(o)
+			for _, c := range each[i] {
+				ir.Checks = append(ir.Checks, render(c, &ro))
+			}
+			ir.Verdict, ir.Reasons = JudgeChecks(each[i], nil)
+			if ir.Reasons == nil {
+				ir.Reasons = []string{}
+			}
+			rep.Instances = append(rep.Instances, ir)
+		}
+		rep.LaterInstances = laterRefs(so)
+		rep.DeploymentID = so.DeploymentID
+		checks = append(worst, notReadChecks...)
+		for _, c := range checks {
+			rep.Checks = append(rep.Checks, render(c, nil))
+		}
+		rep.Verdict, rep.Reasons = JudgeChecks(checks, cutPre)
+		return rep, nil
 	case errors.As(err, &u):
+		if cutRun() && ctx.Err() == nil {
+			// A read the deadline cut said nothing of the deployment: the reason says what ended it.
+			u.Reasons = append(u.Reasons, cutBy+" before any request was sent")
+		}
 		pre = u.Reasons
 		checks = notRun(u, md.Spec.Source.Served != nil && !toolFlagsOn(md.Spec.Source.Served), in.Images)
 	case err != nil:
@@ -250,6 +351,15 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 	return rep, nil
 }
 
+// laterRefs are the later Instances a run heard from, as the report lists them: an empty list when none.
+func laterRefs(so *SpreadObs) []LaterRef {
+	out := []LaterRef{}
+	for _, l := range so.Later {
+		out = append(out, LaterRef{Name: l.Name, UID: l.UID})
+	}
+	return out
+}
+
 // notRun is the list of checks of a run that decided, before any request, that it cannot judge the deployment (u): every check that applies is unknown,
 // "not run", and the identity check also holds the legs the API settles when the run got as far as the Instance's identity: a leg that fails is a failure,
 // and wins over the unknown. noTool says the deployment's flags do not turn on auto tool choice, and images that --images was given.
@@ -266,6 +376,13 @@ func notRun(u *Undecided, noTool, images bool) []Check {
 	if u.Identity != nil {
 		idf = append(failing(IdentityIDChecks(*u.Identity)...), idf...)
 	}
+	var each []Finding
+	for _, n := range u.Each {
+		for _, f := range IdentityIDChecks(n.Identity) {
+			each = append(each, Finding{Text: n.Name + ": " + f})
+		}
+	}
+	idf = append(each, idf...)
 	idc := NewCheck(NameIdentity, idf, "")
 	idc.NotRead = IdentityNotRead
 	cs = append(cs, idc, NewCheck(NameText, notRunFindings(), ""))

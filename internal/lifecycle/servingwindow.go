@@ -150,7 +150,7 @@ func (p *pass) windowAllowsPrimary() bool {
 func (p *pass) windowStartToReady() time.Duration {
 	var best time.Duration
 	for c, cid := range p.ids {
-		if cid == nil || cid.id == "" || cid.problem != "" || cid.blocked != "" || cid.held != "" {
+		if cid == nil || cid.id == "" || cid.problem != "" || cid.blocked != "" || (cid.held != "" && !cid.retryWait) {
 			continue
 		}
 		if d := startToReady(p.md, c); best == 0 || d < best {
