@@ -18,6 +18,8 @@ type recordingUpgrade struct {
 	t     *testing.T
 	l     layout
 	steps []string
+	// buildsErr is what the agent builds' check returns: nil, or an *AgentBuildsError, up's exit 4.
+	buildsErr error
 }
 
 func (r *recordingUpgrade) add(s string) { r.steps = append(r.steps, s) }
@@ -79,7 +81,7 @@ func (r *recordingUpgrade) checkControllerCRDs(context.Context, layout, Ports, s
 
 func (r *recordingUpgrade) checkBuilds(context.Context, layout, Ports) (*AgentBuilds, error) {
 	r.add("builds")
-	return &AgentBuilds{Checked: true}, nil
+	return &AgentBuilds{Checked: true}, r.buildsErr
 }
 
 // upgradeRig is a buildFixture whose host runs: its record, the store's release and the store, with the steps that

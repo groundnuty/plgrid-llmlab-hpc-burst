@@ -169,25 +169,38 @@ func TestUpgradeBackupTakesTheAgentBuildsThatRan(t *testing.T) {
 	}
 }
 
+// setSize gives the file at path the apparent size n, sparse: the bytes past its content are a hole.
+func setSize(t *testing.T, path string, n int64) {
+	t.Helper()
+	if err := os.Truncate(path, n); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The upgrade's space check counts both copies of the agent builds it writes, before anything stops: the backup's
-// copy of the builds that ran and the refreshed copy of the new builds. One byte short of both refuses, naming the
-// sizes, with no step that reaches k3s past the binary's resolution and no backup; exactly both fits. With the copy
-// equal to the live builds (only the controller changed), no refreshed copy is written, so only the backup's counts.
+// copy of the builds that ran (3 MiB: a 2 MiB agent and a 1 MiB frpc) and the refreshed copy of the new builds
+// (5 MiB: a 4 MiB agent and the frpc), each by the apparent sizes of the files it writes. One byte short of both
+// refuses, naming the sizes, with no step that reaches k3s past the binary's resolution and no backup; exactly both
+// fits. With the copy equal to the live builds (only the controller changed), no refreshed copy is written, so only
+// the backup's counts. The fake disk answers the free space alone: a size read from it fails the test.
 func TestUpgradeSpaceCountsBothBuildCopies(t *testing.T) {
-	const ran, live = 100 << 20, 120 << 20
+	const ran, live = 3 << 20, 5 << 20
 	run := func(t *testing.T, newAgents bool, free int64) (*upgradeRig, error) {
 		r := newUpgradeRig(t)
+		setSize(t, r.agent, 2<<20)
+		setSize(t, r.frpc, 1<<20)
 		r.writeLastUp(t, lastUpSchema, r.recorded(t))
 		if _, err := r.l.keepRanBuilds(); err != nil {
 			t.Fatal(err)
 		}
 		if newAgents {
 			replaceByRename(t, r.agent, "agent build 2")
+			setSize(t, r.agent, 4<<20)
 		} else {
 			replaceByRename(t, r.ctl, "controller build 2")
 		}
 		d := newFakeDisk()
-		d.set(map[string]int64{r.l.dir: free}, map[string]int64{r.l.ranBuildsDir(): ran, r.l.agentBuildsDir(): live})
+		d.set(map[string]int64{r.l.dir: free}, nil)
 		_, err := Upgrade(t.Context(), UpgradeOptions{StateDir: r.l.dir, BinDir: t.TempDir(), ManifestsDir: r.manifests,
 			supervisorArgv: []string{"/bin/true"}, ops: r.ops, disk: d})
 		return r, err
@@ -211,7 +224,7 @@ func TestUpgradeSpaceCountsBothBuildCopies(t *testing.T) {
 	}
 	t.Run("new agents, one byte short of both copies", func(t *testing.T) {
 		r, err := run(t, true, ran+live-1)
-		refused(t, r, err, "100 MiB for the backup's copy", "120 MiB for the refreshed copy")
+		refused(t, r, err, "3 MiB for the backup's copy", "5 MiB for the refreshed copy")
 	})
 	t.Run("new agents, room for both copies", func(t *testing.T) {
 		if _, err := run(t, true, ran+live); err != nil {
@@ -225,8 +238,203 @@ func TestUpgradeSpaceCountsBothBuildCopies(t *testing.T) {
 	})
 	t.Run("the same agents, one byte short of the backup's copy", func(t *testing.T) {
 		r, err := run(t, false, ran-1)
-		refused(t, r, err, "100 MiB for the backup's copy", "0 B for the refreshed copy")
+		refused(t, r, err, "3 MiB for the backup's copy", "0 B for the refreshed copy")
 	})
+}
+
+// The copies' sizes are those of the files the copies write, resolved as the copy resolves them: an agent-builds
+// directory that is a symbolic link, and a build that is one, count their targets, and a sparse build counts its
+// apparent size, as the copy writes it whole. The blocks of the tree, which a du-style walk would count, are nearly
+// nothing here, so a check that read them would pass a copy that does not fit.
+func TestBuildCopySizesFollowLinksAndCountApparentSizes(t *testing.T) {
+	l := storeLayout(t)
+	elsewhere := t.TempDir()
+	builds := filepath.Join(elsewhere, "builds")
+	if err := os.Mkdir(builds, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(elsewhere, "an-agent-build")
+	writeBuildFile(t, target, "agent")
+	setSize(t, target, 3<<20)
+	if err := os.Symlink(target, filepath.Join(builds, "hb-agent-x86_64")); err != nil {
+		t.Fatal(err)
+	}
+	frpc := filepath.Join(builds, "frpc-x86_64")
+	writeBuildFile(t, frpc, "frpc")
+	setSize(t, frpc, 2<<20)
+	if err := os.Symlink(builds, l.agentBuildsDir()); err != nil {
+		t.Fatal(err)
+	}
+	const want = 5 << 20
+	blocks, err := osDisk{}.Size(l.agentBuildsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocks >= want {
+		t.Fatalf("the tree's blocks are %d here, not under the files' %d: the test can't tell the two apart", blocks, want)
+	}
+	b, err := buildCopiesFor(l, l.agentBuildsDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.backup != want || b.refresh != want {
+		t.Errorf("the copies count %d and %d bytes, want the files' %d (the tree's blocks are %d)", b.backup, b.refresh, want, blocks)
+	}
+	// And the copy writes what was counted.
+	dst := filepath.Join(t.TempDir(), "copy")
+	if _, err := backupAgentBuildsTo(l.agentBuildsDir(), dst); err != nil {
+		t.Fatal(err)
+	}
+	var written int64
+	for _, name := range []string{"hb-agent-x86_64", "frpc-x86_64"} {
+		fi, err := os.Lstat(filepath.Join(dst, name))
+		if err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("the copy's %s: %v, %v; want a regular file", name, fi, err)
+		}
+		written += fi.Size()
+	}
+	if written != want {
+		t.Errorf("the copy wrote %d bytes, the check counted %d", written, want)
+	}
+}
+
+// After a rollback, the copy of the agent builds that ran holds the restored builds, which ran with the restored
+// store: the next upgrade, on the restored host, backs up those, from the copy, and not the rolled-back build's
+// agents, which the copy held before the restore.
+func TestRestoreSetsTheCopyOfTheBuildsThatRan(t *testing.T) {
+	r := newUpgradeRig(t)
+	r.writeLastUp(t, lastUpSchema, r.recorded(t))
+	if _, err := r.l.keepRanBuilds(); err != nil {
+		t.Fatal(err)
+	}
+	replaceByRename(t, r.agent, "agent build 2")
+	replaceByRename(t, r.frpc, "frpc build 2")
+	rep, err := r.upgrade(t, "", r.manifests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRanCopy(t, r.l, map[string]string{"hb-agent-x86_64": "agent build 2", "frpc-x86_64": "frpc build 2"})
+	if err := r.l.clearRecord(); err != nil { // as down leaves it
+		t.Fatal(err)
+	}
+	rr, err := Restore(RestoreOptions{StateDir: r.l.dir, Backup: rep.Backup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRanCopy(t, r.l, map[string]string{"hb-agent-x86_64": "agent build 1", "frpc-x86_64": "frpc build 1"})
+	if !strings.Contains(rr.AgentBuilds, "now holds the restored builds") {
+		t.Errorf("the restore's report says %q", rr.AgentBuilds)
+	}
+	// The restored host runs again (its record as up writes it); last-up.json still records the rolled-back build,
+	// so the next upgrade is one of a changed build.
+	if err := r.l.saveState(r.state(t)); err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := r.upgrade(t, "", r.manifests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"hb-agent-x86_64": "agent build 1", "frpc-x86_64": "frpc build 1"} {
+		if got := fileText(t, filepath.Join(rep2.Backup, backupAgentBuildsDir, name)); got != want {
+			t.Errorf("the next upgrade's backup holds %s %q, want the restored %q", name, got, want)
+		}
+	}
+	if info := readBackupJSON(t, rep2.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "ran" {
+		t.Errorf("the next upgrade's backup.json: %+v, want the agent builds from the copy of those that ran", info.AgentBuilds)
+	}
+}
+
+// A restore of a backup that holds no agent builds removes the copy of the agent builds that ran, which would hold
+// builds that did not run with the restored store: the next upgrade's backup copies the live builds, with its warning.
+func TestRestoreWithoutAgentBuildsRemovesTheCopy(t *testing.T) {
+	r := newUpgradeRig(t)
+	r.writeLastUp(t, lastUpSchema, r.recorded(t))
+	if _, err := r.l.keepRanBuilds(); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := backupStore(r.l, "v1.35.9+k3s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As an earlier upgrade wrote it: no agent_builds, and no agent-builds directory.
+	var m map[string]any
+	if err := json.Unmarshal([]byte(fileText(t, filepath.Join(backup, backupInfoFile))), &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, "agent_builds")
+	b, _ := json.Marshal(m)
+	if err := os.WriteFile(filepath.Join(backup, backupInfoFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(backup, backupAgentBuildsDir)); err != nil {
+		t.Fatal(err)
+	}
+	replaceByRename(t, r.agent, "agent build 2")
+	if err := r.l.clearRecord(); err != nil {
+		t.Fatal(err)
+	}
+	rr, err := Restore(RestoreOptions{StateDir: r.l.dir, Backup: backup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(r.l.ranBuildsDir()); !os.IsNotExist(err) {
+		t.Errorf("the copy of the agent builds that ran is still there after the restore: %v", err)
+	}
+	if !strings.Contains(rr.AgentBuilds, "the backup holds no agent builds") || !strings.Contains(rr.AgentBuilds, "removed the copy of the agent builds that ran") {
+		t.Errorf("the restore's report says %q", rr.AgentBuilds)
+	}
+	if err := r.l.saveState(r.state(t)); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := r.upgrade(t, "", r.manifests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info := readBackupJSON(t, rep.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "live" {
+		t.Errorf("the next upgrade's backup.json: %+v, want the agent builds from the live directory", info.AgentBuilds)
+	}
+	if !slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "no copy of the agent builds that ran is kept") }) {
+		t.Errorf("the next upgrade did not warn: %q", rep.Warnings)
+	}
+}
+
+// An upgrade whose agent builds fail their check (exit 4) removes the copy of the agent builds that ran: last-up.json
+// records the new start, whose agents did not pass, and the copy holds the previous build's. Once the operator fixes
+// the builds, as exit 4 says, the next upgrade's backup copies the live builds, with its warning, not the copy two
+// builds old; and that upgrade, whose check passes, keeps a copy again. up runs the same step on its own check.
+func TestAFailedBuildsCheckRemovesTheCopy(t *testing.T) {
+	r := newUpgradeRig(t)
+	r.writeLastUp(t, lastUpSchema, r.recorded(t))
+	if _, err := r.l.keepRanBuilds(); err != nil {
+		t.Fatal(err)
+	}
+	replaceByRename(t, r.agent, "agent build 2")
+	r.ops.buildsErr = &AgentBuildsError{&AgentBuilds{Dir: r.l.agentBuildsDir(), Detail: "hb-agent-x86_64 is not an ELF file"}}
+	_, err := r.upgrade(t, "", r.manifests)
+	var be *AgentBuildsError
+	if !errors.As(err, &be) {
+		t.Fatalf("the upgrade returned %v, want the agent builds' error", err)
+	}
+	if _, err := os.Lstat(r.l.ranBuildsDir()); !os.IsNotExist(err) {
+		t.Errorf("the copy of the agent builds that ran is still there after a failed check: %v", err)
+	}
+
+	replaceByRename(t, r.agent, "agent build 3")
+	r.ops.buildsErr = nil
+	rep, err := r.upgrade(t, "", r.manifests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fileText(t, filepath.Join(rep.Backup, backupAgentBuildsDir, "hb-agent-x86_64")); got != "agent build 3" {
+		t.Errorf("the next upgrade's backup holds %q, want the live, fixed build", got)
+	}
+	if info := readBackupJSON(t, rep.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "live" {
+		t.Errorf("the next upgrade's backup.json: %+v, want the agent builds from the live directory", info.AgentBuilds)
+	}
+	if !slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "no copy of the agent builds that ran is kept") }) {
+		t.Errorf("the next upgrade did not warn: %q", rep.Warnings)
+	}
+	checkRanCopy(t, r.l, map[string]string{"hb-agent-x86_64": "agent build 3", "frpc-x86_64": "frpc build 1"})
 }
 
 // With the durable log, the floor counts the agent builds' copies with the log's: free + previous copy − store −
@@ -250,4 +458,124 @@ func TestUpgradeFloorCountsTheBuildCopies(t *testing.T) {
 			t.Errorf("the refusal %q does not name %q", err, w)
 		}
 	}
+}
+
+// Backups of the same release made back to back, within one second, each get their own complete directory: the
+// second and third get a counter, and none fails after the host has stopped.
+func TestBackupsInTheSameSecondDoNotCollide(t *testing.T) {
+	l := storeLayout(t)
+	putStore(t, l, "v1", "tok", "")
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		b, err := backupStore(l, "v1.35.9+k3s1")
+		if err != nil {
+			t.Fatalf("backup %d: %v", i+1, err)
+		}
+		if seen[b] || fileText(t, filepath.Join(b, "db", "state.db")) != "v1" {
+			t.Errorf("backup %d at %s: seen before %v", i+1, b, seen[b])
+		}
+		seen[b] = true
+	}
+}
+
+// upTail runs what up runs at its end, after the controllers have started, with the fixture's host: its record, then
+// last-up.json with the build's digests (keepLastUp), then the agent builds' check, whose outcome checkErr stands for
+// (nil passes; an *AgentBuildsError is exit 4), and the copy of the agent builds that ran following it. Up itself
+// needs a k3s; these are the very functions it calls, in its order.
+func upTail(t *testing.T, r *upgradeRig, checkErr error) {
+	t.Helper()
+	st := r.state(t)
+	if err := r.l.saveState(st); err != nil {
+		t.Fatal(err)
+	}
+	if w := r.l.keepLastUp(st, "/opt/hb/bins", false, "up", nil); w != "" {
+		t.Fatal(w)
+	}
+	_ = r.l.ranBuildsAfterCheck(checkErr, nil)
+}
+
+// putBuild puts build n in place, every part by a rename, as hack/build-agents.sh and a go build -o do: the
+// controller, the front and both agent builds get n's bytes.
+func putBuild(t *testing.T, r *upgradeRig, n string) {
+	t.Helper()
+	for p, c := range map[string]string{r.ctl: "controller build " + n, r.front: "front build " + n, r.agent: "agent build " + n, r.frpc: "frpc build " + n} {
+		replaceByRename(t, p, c)
+	}
+}
+
+// checkBackupAgents compares a backup's agent builds, where they came from, and their digests, with build n's,
+// by the test's own sha256.
+func checkBackupAgents(t *testing.T, backup, from, n string) {
+	t.Helper()
+	info := readBackupJSON(t, backup)
+	if info.AgentBuilds == nil || info.AgentBuilds.From != from {
+		t.Errorf("%s's agent builds: %+v, want them from %q", backup, info.AgentBuilds, from)
+	}
+	for name, content := range map[string]string{"hb-agent-x86_64": "agent build " + n, "frpc-x86_64": "frpc build " + n} {
+		sum := sha256.Sum256([]byte(content))
+		if got := fileDigest(t, filepath.Join(backup, backupAgentBuildsDir, name)); got != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s holds %s with digest %s, want build %s's %s", backup, name, got, n, hex.EncodeToString(sum[:]))
+		}
+	}
+}
+
+// The rollback path, whole, with fake binaries and the fake ops: up on build 1, so the copy of the agent builds that
+// ran holds build 1's agents; build 2 put in place and upgraded to, whose backup holds build 1's agents from that
+// copy; restore of that backup; and a second upgrade to build 2. Two ways back to the second upgrade:
+//
+//   - by an hpcburst that keeps no such copy (an earlier build's): it writes a schema-1 last-up.json and leaves the
+//     copy as the restore made it. The second upgrade's backup holds build 1's agents, from the copy, with build 1's
+//     digests: restore made the restored agents the copy, where before it left build 2's.
+//   - by an up whose agent builds fail their check (exit 4): the copy is removed, so the second upgrade's backup takes
+//     the live builds, with its warning, rather than the copy the restore made.
+func TestRollbackFullCycle(t *testing.T) {
+	rollback := func(t *testing.T) *upgradeRig {
+		t.Helper()
+		r := newUpgradeRig(t)
+		upTail(t, r, nil)
+		checkRanCopy(t, r.l, map[string]string{"hb-agent-x86_64": "agent build 1", "frpc-x86_64": "frpc build 1"})
+		putBuild(t, r, "2")
+		rep, err := r.upgrade(t, "", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkBackupAgents(t, rep.Backup, "ran", "1")
+		if err := r.l.clearRecord(); err != nil { // as down leaves it
+			t.Fatal(err)
+		}
+		if _, err := Restore(RestoreOptions{StateDir: r.l.dir, Backup: rep.Backup}); err != nil {
+			t.Fatal(err)
+		}
+		putBuild(t, r, "1") // the earlier binaries back where the host runs them; the agents are the restored ones
+		return r
+	}
+	t.Run("started again by an hpcburst that keeps no copy", func(t *testing.T) {
+		r := rollback(t)
+		if err := r.l.saveState(r.state(t)); err != nil {
+			t.Fatal(err)
+		}
+		r.writeLastUp(t, 1, nil)
+		putBuild(t, r, "2")
+		rep, err := r.upgrade(t, "", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkBackupAgents(t, rep.Backup, "ran", "1")
+	})
+	t.Run("started again by an up that exits 4", func(t *testing.T) {
+		r := rollback(t)
+		upTail(t, r, &AgentBuildsError{&AgentBuilds{Dir: r.l.agentBuildsDir(), Detail: "a partition's cpuArch has no build"}})
+		if _, err := os.Lstat(r.l.ranBuildsDir()); !os.IsNotExist(err) {
+			t.Errorf("the copy of the agent builds that ran is still there after a failed check: %v", err)
+		}
+		putBuild(t, r, "2")
+		rep, err := r.upgrade(t, "", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkBackupAgents(t, rep.Backup, "live", "2")
+		if !slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "no copy of the agent builds that ran is kept") }) {
+			t.Errorf("the second upgrade did not warn: %q", rep.Warnings)
+		}
+	})
 }

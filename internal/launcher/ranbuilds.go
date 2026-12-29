@@ -148,12 +148,29 @@ func exchangeIntoPlace(src, dst string) error {
 	return os.Rename(aside, src)
 }
 
-// keepRanBuildsAfterStart is keepRanBuilds for a start that succeeded: what it did goes to the log, and a failure is
-// a warning, since the host is up and only a later upgrade's backup needs the copy.
-func (l layout) keepRanBuildsAfterStart(log io.Writer) string {
+// ranBuildsAfterCheck keeps the copy of the agent builds that ran after a start's builds check: refreshed when the
+// check passed (checkErr nil), and removed when it failed, since the start has recorded a new build in last-up.json
+// whose agents did not pass: the next upgrade then copies the live builds, with its warning, until a start whose check
+// passes keeps a copy again. What it did goes to the log, and a failure is a warning, since the host is up and only a
+// later upgrade's backup needs the copy.
+func (l layout) ranBuildsAfterCheck(checkErr error, log io.Writer) string {
+	if checkErr != nil {
+		dropped, err := l.dropRanBuilds()
+		if err != nil {
+			w := fmt.Sprintf("warning: the copy of the agent builds that ran, %s, holds an earlier start's builds and could not be removed (%v): remove it by hand, or the next upgrade's backup copies those", l.ranBuildsDir(), err)
+			logf(log, "%s", w)
+			return w
+		}
+		if dropped {
+			logf(log, "removed the copy of the agent builds that ran, %s: this start's agent builds did not pass their check, so the next upgrade's backup copies the agent-builds directory, until a start whose check passes keeps a copy again", l.ranBuildsDir())
+		}
+		return ""
+	}
 	refreshed, err := l.keepRanBuilds()
 	if err != nil {
-		w := fmt.Sprintf("warning: the copy of the agent builds that ran, %s, was not refreshed (%v): the next upgrade's backup copies them from the agent-builds directory as they are then", l.ranBuildsDir(), err)
+		// The copy left would hold an earlier start's builds: removed, as after a failed check.
+		_, derr := l.dropRanBuilds()
+		w := fmt.Sprintf("warning: the copy of the agent builds that ran, %s, was not refreshed (%v), and so is removed (%v): the next upgrade's backup copies them from the agent-builds directory as they are then", l.ranBuildsDir(), err, derr)
 		logf(log, "%s", w)
 		return w
 	}
@@ -163,25 +180,56 @@ func (l layout) keepRanBuildsAfterStart(log io.Writer) string {
 	return ""
 }
 
+// dropRanBuilds removes the copy of the agent builds that ran, and says whether there was one. The copy is first
+// renamed away, so that it is gone in one step, and a removal cut short leaves nothing that reads as a copy.
+func (l layout) dropRanBuilds() (bool, error) {
+	if _, err := os.Lstat(l.ranBuildsDir()); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	gone := filepath.Join(l.dir, fmt.Sprintf(".%s.gone-%d", ranBuildsDirName, time.Now().UnixNano()))
+	if err := os.Rename(l.ranBuildsDir(), gone); err != nil {
+		return false, err
+	}
+	if err := syncDir(l.dir); err != nil {
+		return true, err
+	}
+	return true, os.RemoveAll(gone)
+}
+
 // buildCopies are the bytes of the agent builds' copies an upgrade writes on the state directory's file system: the
 // backup's copy of the builds that ran (of the live builds, when no copy of those is kept), and the refreshed copy of
 // the builds that ran, which the upgrade writes once its builds check has passed when the live builds differ from it.
 type buildCopies struct{ backup, refresh int64 }
 
 // buildCopiesFor reads the sizes of an upgrade's agent build copies: the backup copies src; the copy of the builds
-// that ran is refreshed from the agent-builds directory when refresh is set.
-func buildCopiesFor(d diskReader, l layout, src string, refresh bool) (buildCopies, error) {
+// that ran is refreshed from the agent-builds directory when refresh is set. Each is the sum of the apparent sizes of
+// the files the copy writes (agentBuildFiles): symbolic links followed, as the copy follows them, and a sparse file
+// counted whole, as the copy writes it whole; never the blocks a tree holds, which would count a link and a hole as
+// nothing.
+func buildCopiesFor(l layout, src string, refresh bool) (buildCopies, error) {
 	var b buildCopies
 	var err error
-	if b.backup, err = d.Size(src); err != nil {
+	if b.backup, err = buildFilesSize(src); err != nil {
 		return b, fmt.Errorf("the size of the agent builds the backup copies (%s): %w", src, err)
 	}
 	if refresh {
-		if b.refresh, err = d.Size(l.agentBuildsDir()); err != nil {
+		if b.refresh, err = buildFilesSize(l.agentBuildsDir()); err != nil {
 			return b, fmt.Errorf("the size of the agent builds (%s): %w", l.agentBuildsDir(), err)
 		}
 	}
 	return b, nil
+}
+
+// buildFilesSize is the sum of the apparent sizes of agentBuildFiles(dir).
+func buildFilesSize(dir string) (int64, error) {
+	files, err := agentBuildFiles(dir)
+	var n int64
+	for _, f := range files {
+		n += f.size
+	}
+	return n, err
 }
 
 // checkBuildCopiesFit is the upgrade's check of the space for the agent builds' copies, for a host without the event

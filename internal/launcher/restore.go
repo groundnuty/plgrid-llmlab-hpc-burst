@@ -178,6 +178,19 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	if rep.AgentBuilds != "" {
 		logf(o.Log, "%s", rep.AgentBuilds)
 	}
+	// The copy of the agent builds that ran (ranbuilds.go) follows: the backup's agent builds ran with the restored
+	// store, so they become the copy, refreshed from the agent-builds directory they were just put in; with none in
+	// the backup, or none put back, the copy is removed, so that the next upgrade copies the live builds, with its
+	// warning, rather than trust a copy of the rolled-back build's agents.
+	if what, err := restoreRanBuilds(l, info.AgentBuilds != nil && buildsErr == nil); err != nil {
+		buildsErr = errors.Join(buildsErr, fmt.Errorf("the API store is restored, but the copy of the agent builds that ran, %s, was not set to the restored builds (remove it by hand): %w", l.ranBuildsDir(), err))
+	} else if what != "" {
+		if rep.AgentBuilds != "" {
+			what = rep.AgentBuilds + "; " + what
+		}
+		rep.AgentBuilds = what
+		logf(o.Log, "%s", what)
+	}
 	// The log's copy goes back only with the backup it sits beside (R5), after the API store, which
 	// is restored by now: a failure here names what is left to do.
 	if rep.EventLog, err = restoreEventLog(l, src, aside); err != nil {
@@ -226,6 +239,22 @@ func readBackupInfo(dir string) (backupInfo, error) {
 		}
 	}
 	return info, nil
+}
+
+// restoreRanBuilds sets the copy of the agent builds that ran after a restore: from the agent-builds directory when
+// the backup's builds were put back there (restored), and removed otherwise. It says what it did.
+func restoreRanBuilds(l layout, restored bool) (string, error) {
+	if restored {
+		if _, err := l.keepRanBuilds(); err != nil {
+			return "", err
+		}
+		return "the copy of the agent builds that ran, " + l.ranBuildsDir() + ", now holds the restored builds", nil
+	}
+	dropped, err := l.dropRanBuilds()
+	if err != nil || !dropped {
+		return "", err
+	}
+	return "removed the copy of the agent builds that ran, " + l.ranBuildsDir() + ": the next upgrade's backup copies the agent-builds directory, with its warning", nil
 }
 
 // restoreAgentBuilds puts the backup's agent builds in place of the agent-builds directory, as the store is put

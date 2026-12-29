@@ -196,7 +196,7 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if disk == nil {
 		disk = osDisk{}
 	}
-	copies, err := buildCopiesFor(disk, l, backupSrc, refresh)
+	copies, err := buildCopiesFor(l, backupSrc, refresh)
 	if err != nil {
 		return nil, err
 	}
@@ -307,21 +307,20 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 		rep.Warnings = append(rep.Warnings, w)
 	}
 	// Last, as up checks them, with the host and its controllers up: a problem with the agent builds is not a
-	// failed upgrade, and the host keeps running.
+	// failed upgrade, and the host keeps running. With no --manifests no check runs, and the build is the one the
+	// last start ran.
+	var buildsErr error
 	if o.ManifestsDir != "" && nst.Controllers != nil {
-		var err error
-		if rep.AgentBuilds, err = ops.checkBuilds(ctx, l, nst.Ports); err != nil {
-			return rep, err
-		}
+		rep.AgentBuilds, buildsErr = ops.checkBuilds(ctx, l, nst.Ports)
 	}
-	// The builds check passed (or, with no --manifests, the build is the one the last start ran): the copy of the
-	// agent builds that ran now holds these, for the next upgrade's backup.
+	// The copy of the agent builds that ran follows the check: refreshed when it passed, removed when it failed
+	// (ranbuilds.go).
 	if nst.Controllers != nil {
-		if w := l.keepRanBuildsAfterStart(o.Log); w != "" {
+		if w := l.ranBuildsAfterCheck(buildsErr, o.Log); w != "" {
 			rep.Warnings = append(rep.Warnings, w)
 		}
 	}
-	return rep, nil
+	return rep, buildsErr
 }
 
 // upgradeBuildSteps are the steps of up that depend on the build, run by an upgrade with --manifests once the new
@@ -570,7 +569,18 @@ const (
 // streamed and synced to disk, and backup.json names the release that wrote the store. The
 // directory gets its final name only once it is complete. The store must not be in use.
 func backupStore(l layout, version string) (string, error) {
-	dst := filepath.Join(l.backupsDir(), fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102T150405Z"), version))
+	// Named by the second and the release; a second backup of the same release in the same second (two upgrades
+	// back to back, a build-only upgrade after another) gets a counter, rather than fail after the host has stopped.
+	base := filepath.Join(l.backupsDir(), fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102T150405Z"), version))
+	dst := base
+	for n := 2; ; n++ {
+		_, errDst := os.Lstat(dst)
+		_, errTmp := os.Lstat(dst + ".partial")
+		if errors.Is(errDst, os.ErrNotExist) && errors.Is(errTmp, os.ErrNotExist) {
+			break
+		}
+		dst = fmt.Sprintf("%s.%d", base, n)
+	}
 	tmp := dst + ".partial"
 	if err := os.MkdirAll(filepath.Join(tmp, "db"), 0o700); err != nil {
 		return "", err
@@ -642,34 +652,58 @@ func backupAgentBuildsTo(dir, dst string) ([]string, error) {
 	return copyAgentBuilds(dir, dst)
 }
 
-// copyAgentBuilds is backupAgentBuildsTo into the directory dst, which exists.
+// copyAgentBuilds is backupAgentBuildsTo into the directory dst, which exists: it copies agentBuildFiles(dir).
 func copyAgentBuilds(dir, dst string) ([]string, error) {
+	files, err := agentBuildFiles(dir)
+	if err != nil {
+		return nil, err
+	}
 	names := []string{}
+	for _, f := range files {
+		if err := copyBuildFile(f.path, filepath.Join(dst, f.name), f.mode); err != nil {
+			return nil, err
+		}
+		names = append(names, f.name)
+	}
+	return names, nil
+}
+
+// buildFile is one build a copy of the agent builds writes: its name, its path, and the mode and apparent size of
+// the file the path resolves to.
+type buildFile struct {
+	name, path string
+	mode       os.FileMode
+	size       int64
+}
+
+// agentBuildFiles are the files a copy of the agent-builds directory dir writes, sorted by name: each agent, frpc and
+// Envoy build (buildKind) whose path resolves to a regular file, dir itself and each entry followed when they are
+// symbolic links, as the controllers follow them when they stage a build. A missing dir has none. The copy and the
+// space check both read this list, so they count the same files, resolved the same way.
+func agentBuildFiles(dir string) ([]buildFile, error) {
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return names, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	var out []buildFile
 	for _, e := range ents {
 		if buildKind(e.Name()) == "" {
 			continue
 		}
-		src := filepath.Join(dir, e.Name())
-		fi, err := os.Stat(src)
+		p := filepath.Join(dir, e.Name())
+		fi, err := os.Stat(p)
 		if err != nil {
 			return nil, err
 		}
 		if !fi.Mode().IsRegular() {
 			continue
 		}
-		if err := copyBuildFile(src, filepath.Join(dst, e.Name()), fi.Mode().Perm()); err != nil {
-			return nil, err
-		}
-		names = append(names, e.Name())
+		out = append(out, buildFile{name: e.Name(), path: p, mode: fi.Mode().Perm(), size: fi.Size()})
 	}
-	return names, nil
+	return out, nil
 }
 
 // copyFileSync streams src to a new file dst (mode 0600) and syncs it to disk.
