@@ -149,12 +149,24 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	}
 	prev, prevErr := l.readLastUp()
 	changed := buildChange(prev, prevErr, now)
-	// The backup copies the agent builds as they are when the host has stopped. Builds put in place before the
-	// upgrade are then the new ones, and a restore of this backup puts those back, not the ones the running
-	// controllers started with: said, not left to be found after a rollback.
+	// The backup copies the agent builds that ran, the copy the last successful start kept (ranbuilds.go), so that a
+	// restore puts back the agents the running controllers started with, though new ones are in place by now. With no
+	// copy (a host started before it was kept, or one whose copy is damaged), it copies the live builds instead, which
+	// are the new ones when they changed: said, not left to be found after a rollback.
+	ran, ranErr := l.readRanBuilds()
+	backupSrc, refresh := l.ranBuildsDir(), true
 	var agentWarning string
-	if prevErr == nil && prev.Builds != nil && !maps.Equal(prev.Builds.AgentBuilds, now.AgentBuilds) {
-		agentWarning = "warning: the agent builds changed since the last successful start, and this upgrade's backup copies them as they are now: a restore of it puts these builds back, not the ones the running controllers started with; to roll the agent builds back too, put the earlier ones back after the restore (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds)"
+	if ran == nil {
+		backupSrc = l.agentBuildsDir()
+		if !(prevErr == nil && prev.Builds != nil && maps.Equal(prev.Builds.AgentBuilds, now.AgentBuilds)) {
+			why := "no copy of the agent builds that ran is kept (the host was started before it was)"
+			if ranErr != nil {
+				why = fmt.Sprintf("the copy of the agent builds that ran can't be used (%v)", ranErr)
+			}
+			agentWarning = "warning: " + why + ", and the agent builds changed since the last successful start, or can't be compared, so this upgrade's backup copies them as they are now: a restore of it puts these builds back, not the ones the running controllers started with; to roll the agent builds back too, put the earlier ones back after the restore (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds)"
+		}
+	} else {
+		refresh = !maps.Equal(ran.AgentBuilds, now.AgentBuilds)
 	}
 	if err := checkUpgradePath(from, to, len(changed) > 0); err != nil {
 		return nil, err
@@ -177,16 +189,23 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if err := checkGrace(st, o.Grace); err != nil {
 		return nil, err
 	}
-	// With the durable log, the upgrade replaces its copy of the store: refused before anything
-	// stops when the space that would leave is under the floor (HBEP-8, Retention, In the durable log).
+	// The space, refused before anything stops: the agent builds' two copies (the backup's, and the refreshed copy of
+	// the builds that ran when they changed) must fit; with the durable log, the upgrade also replaces its copy of the
+	// store, and the floor counts all of it (HBEP-8, Retention, In the durable log).
+	disk := o.disk
+	if disk == nil {
+		disk = osDisk{}
+	}
+	copies, err := buildCopiesFor(disk, l, backupSrc, refresh)
+	if err != nil {
+		return nil, err
+	}
 	if st.EventLog != nil {
-		disk := o.disk
-		if disk == nil {
-			disk = osDisk{}
-		}
-		if err := checkUpgradeFloor(disk, l, *st.EventLog); err != nil {
+		if err := checkUpgradeFloor(disk, l, *st.EventLog, copies); err != nil {
 			return nil, err
 		}
+	} else if err := checkBuildCopiesFit(disk, l, copies); err != nil {
+		return nil, err
 	}
 	// Only a healthy host is upgraded: the snapshot below needs the API, and a host that is
 	// already sick would make the comparison meaningless.
@@ -293,6 +312,13 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 		var err error
 		if rep.AgentBuilds, err = ops.checkBuilds(ctx, l, nst.Ports); err != nil {
 			return rep, err
+		}
+	}
+	// The builds check passed (or, with no --manifests, the build is the one the last start ran): the copy of the
+	// agent builds that ran now holds these, for the next upgrade's backup.
+	if nst.Controllers != nil {
+		if w := l.keepRanBuildsAfterStart(o.Log); w != "" {
+			rep.Warnings = append(rep.Warnings, w)
 		}
 	}
 	return rep, nil
@@ -525,10 +551,12 @@ type backupInfo struct {
 	AgentBuilds *backupAgentBuilds `json:"agent_builds,omitempty"`
 }
 
-// backupAgentBuilds lists the files of the agent-builds directory a backup holds, by name, under
-// backupAgentBuildsDir; an empty list is a directory that held none, or none at all.
+// backupAgentBuilds lists the agent builds a backup holds, by name, under backupAgentBuildsDir; an empty list is a
+// host that had none. From says where they were copied from: "ran", the copy of the agent builds that ran, or "live",
+// the agent-builds directory, when no such copy was kept.
 type backupAgentBuilds struct {
 	Files []string `json:"files"`
+	From  string   `json:"from,omitempty"`
 }
 
 const (
@@ -568,11 +596,17 @@ func backupStore(l layout, version string) (string, error) {
 		return "", fmt.Errorf("the server token: %w", err)
 	}
 	info.Files = append(info.Files, "token")
-	builds, err := backupAgentBuildsTo(l.agentBuildsDir(), filepath.Join(tmp, backupAgentBuildsDir))
+	// The agent builds that ran with the store, the copy the last successful start kept; the live ones when there is
+	// no usable copy (ranbuilds.go).
+	src, from := l.ranBuildsDir(), "ran"
+	if rec, err := l.readRanBuilds(); err != nil || rec == nil {
+		src, from = l.agentBuildsDir(), "live"
+	}
+	builds, err := backupAgentBuildsTo(src, filepath.Join(tmp, backupAgentBuildsDir))
 	if err != nil {
 		return "", fmt.Errorf("the agent builds: %w", err)
 	}
-	info.AgentBuilds = &backupAgentBuilds{Files: builds}
+	info.AgentBuilds = &backupAgentBuilds{Files: builds, From: from}
 	b, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return "", err
@@ -605,6 +639,11 @@ func backupAgentBuildsTo(dir, dst string) ([]string, error) {
 	if err := os.Mkdir(dst, 0o700); err != nil {
 		return nil, err
 	}
+	return copyAgentBuilds(dir, dst)
+}
+
+// copyAgentBuilds is backupAgentBuildsTo into the directory dst, which exists.
+func copyAgentBuilds(dir, dst string) ([]string, error) {
 	names := []string{}
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -625,7 +664,7 @@ func backupAgentBuildsTo(dir, dst string) ([]string, error) {
 		if !fi.Mode().IsRegular() {
 			continue
 		}
-		if err := copyFileSyncMode(src, filepath.Join(dst, e.Name()), fi.Mode().Perm()); err != nil {
+		if err := copyBuildFile(src, filepath.Join(dst, e.Name()), fi.Mode().Perm()); err != nil {
 			return nil, err
 		}
 		names = append(names, e.Name())

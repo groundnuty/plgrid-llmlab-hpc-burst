@@ -575,7 +575,15 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	if ctrlBin != "" {
 		// Last, with the host and its controllers up: a problem with the builds is not a failed
 		// start. The host keeps running, so the operator can place the builds and run status.
-		return rep, checkBuildsAtUp(ctx, l, ports, rep)
+		err := checkBuildsAtUp(ctx, l, ports, rep)
+		// Once the check passed, the copy of the agent builds that ran holds these, for the next upgrade's backup
+		// (ranbuilds.go; HBEP-11, amended 2026-12-29).
+		if err == nil {
+			if w := l.keepRanBuildsAfterStart(o.Log); w != "" {
+				rep.Warnings = append(rep.Warnings, w)
+			}
+		}
+		return rep, err
 	}
 	return rep, nil
 }

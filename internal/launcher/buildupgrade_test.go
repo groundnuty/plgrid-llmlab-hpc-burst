@@ -227,16 +227,23 @@ func TestBuildOnlyUpgradeRunsUpsStepsInOrder(t *testing.T) {
 	if rep.From != "v1.35.9+k3s1" || rep.To != "v1.35.9+k3s1" || !slices.Equal(rep.BuildChanged, []string{ControllerBinName, "hb-agent-x86_64"}) || rep.Applied != 3 || !rep.Verification.OK() {
 		t.Errorf("the report: from %s to %s, changed %q, applied %d, verification %+v", rep.From, rep.To, rep.BuildChanged, rep.Applied, rep.Verification)
 	}
-	// The backup holds the store as the old host left it at its stop, and the agent builds as they were then: the new
-	// one was put in place before the upgrade, and the upgrade says so.
+	// The backup holds the store as the old host left it at its stop, and, with no copy of the agent builds that ran,
+	// the agent builds as they were then: the new one was put in place before the upgrade.
 	if got := fileText(t, filepath.Join(rep.Backup, "db", "state.db")); got != "v1-final" {
 		t.Errorf("the backup's store holds %q, want the old host's last write", got)
 	}
 	if got := fileText(t, filepath.Join(rep.Backup, backupAgentBuildsDir, "hb-agent-x86_64")); got != "agent build 2" {
 		t.Errorf("the backup's agent build holds %q, want the one in place at the upgrade", got)
 	}
-	if !slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "this upgrade's backup copies them as they are now") }) {
+	// With no copy of the agent builds that ran (a host started before it was kept), the backup falls back to the
+	// live builds, says so in backup.json, and the upgrade warns.
+	if !slices.ContainsFunc(rep.Warnings, func(w string) bool {
+		return strings.Contains(w, "no copy of the agent builds that ran is kept") && strings.Contains(w, "this upgrade's backup copies them as they are now")
+	}) {
 		t.Errorf("the upgrade does not say that its backup holds the new agent builds: %q", rep.Warnings)
+	}
+	if info := readBackupJSON(t, rep.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "live" {
+		t.Errorf("backup.json's agent builds: %+v, want them from the live directory", info.AgentBuilds)
 	}
 	lu, err := r.l.readLastUp()
 	if err != nil {

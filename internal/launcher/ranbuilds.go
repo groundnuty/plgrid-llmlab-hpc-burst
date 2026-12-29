@@ -1,0 +1,206 @@
+package launcher
+
+// The copy of the agent builds that ran (HBEP-11, amended 2026-12-29, a build-only upgrade; the science agent's
+// ruling of 29 Dec 2026 on the agent builds' backup, option (a)). A new build of the agents is put in place before
+// the upgrade that starts it, so the agent-builds directory no longer holds the builds the running controllers
+// started with when the upgrade's backup is taken. So every successful up and upgrade, once its builds check has
+// passed, keeps a copy of the builds it started with in <state>/agent-builds.ran, and the upgrade's backup copies
+// that copy: a restore of it then puts back the agents the restored controllers ran with. The copy is refreshed only
+// when the live builds' digests differ from the ones it records, so its disk and I/O are paid once per build change.
+// A new copy is written beside the old one and takes its name by an atomic exchange, so a crash leaves the old copy
+// or the new one, never half of one.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// ranBuildsDirName is the copy of the agent builds that ran, beside the agent-builds directory.
+	ranBuildsDirName = "agent-builds.ran"
+	// ranBuildsRecordFile, inside the copy, records the digests of the builds the copy holds.
+	ranBuildsRecordFile = "ran.json"
+)
+
+func (l layout) ranBuildsDir() string { return filepath.Join(l.dir, ranBuildsDirName) }
+
+// ranBuildsRecord is ran.json: when the copy was kept, and the digest of each build it holds, by name.
+type ranBuildsRecord struct {
+	KeptAt      time.Time         `json:"kept_at"`
+	AgentBuilds map[string]string `json:"agent_builds"`
+}
+
+// readRanBuilds reads the copy's record: (nil, nil) when there is no copy, and an error for a copy whose record can't
+// be read, or names a build the copy lacks. Either way the caller has no copy it can use.
+func (l layout) readRanBuilds() (*ranBuildsRecord, error) {
+	b, err := os.ReadFile(filepath.Join(l.ranBuildsDir(), ranBuildsRecordFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var rec ranBuildsRecord
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(l.ranBuildsDir(), ranBuildsRecordFile), err)
+	}
+	if rec.AgentBuilds == nil {
+		return nil, fmt.Errorf("%s records no agent builds", filepath.Join(l.ranBuildsDir(), ranBuildsRecordFile))
+	}
+	for name := range rec.AgentBuilds {
+		fi, err := os.Stat(filepath.Join(l.ranBuildsDir(), name))
+		if buildKind(name) == "" || filepath.Base(name) != name || err != nil || !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("the copy of the agent builds that ran, %s, lacks the build %q its record names: %v", l.ranBuildsDir(), name, err)
+		}
+	}
+	return &rec, nil
+}
+
+// liveAgentBuilds is the digests of the builds in the agent-builds directory, none when it is missing.
+func (l layout) liveAgentBuilds() (map[string]string, error) {
+	if _, err := os.Stat(l.agentBuildsDir()); errors.Is(err, os.ErrNotExist) {
+		return map[string]string{}, nil
+	}
+	return agentBuildDigests(l.agentBuildsDir())
+}
+
+// copyBuildFile copies one build into a copy of the agent builds; a variable so that a test can fail a copy halfway.
+var copyBuildFile = copyFileSyncMode
+
+// keepRanBuilds keeps the copy of the agent builds that ran, after a start whose builds check passed: it refreshes
+// the copy only when the live builds' digests differ from the ones it records, or there is no usable copy, and says
+// whether it did. The new copy is made in a directory of its own beside the old one, its record holding the digests
+// of the files copied, and then takes the copy's name: by an atomic exchange with the old copy, which is then removed,
+// or by a rename when there is none. A failed copy leaves the old copy as it was.
+func (l layout) keepRanBuilds() (bool, error) {
+	live, err := l.liveAgentBuilds()
+	if err != nil {
+		return false, err
+	}
+	if rec, err := l.readRanBuilds(); err == nil && rec != nil && maps.Equal(rec.AgentBuilds, live) {
+		return false, nil
+	}
+	tmp, err := os.MkdirTemp(l.dir, "."+ranBuildsDirName+".new-")
+	if err != nil {
+		return false, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
+	if _, err := os.Stat(l.agentBuildsDir()); err == nil {
+		if _, err := copyAgentBuilds(l.agentBuildsDir(), tmp); err != nil {
+			return false, err
+		}
+	}
+	copied, err := agentBuildDigests(tmp)
+	if err != nil {
+		return false, err
+	}
+	b, err := json.MarshalIndent(ranBuildsRecord{KeptAt: time.Now().UTC(), AgentBuilds: copied}, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	if err := writeFileAtomic(filepath.Join(tmp, ranBuildsRecordFile), append(b, '\n'), 0o600); err != nil {
+		return false, err
+	}
+	if err := syncDir(tmp); err != nil {
+		return false, err
+	}
+	if err := exchangeIntoPlace(tmp, l.ranBuildsDir()); err != nil {
+		return false, err
+	}
+	// tmp is the old copy now, or nothing; the deferred removal takes it.
+	return true, syncDir(l.dir)
+}
+
+// exchangeIntoPlace puts the directory src at dst: a rename when dst does not exist, and otherwise an atomic exchange
+// of the two (renameat2 RENAME_EXCHANGE), which leaves the old dst at src. On a file system without the exchange,
+// the old dst is renamed to src first, which leaves, for an instant, no dst at all, but never half of one.
+func exchangeIntoPlace(src, dst string) error {
+	if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
+		return os.Rename(src, dst)
+	} else if err != nil {
+		return err
+	}
+	err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, unix.RENAME_EXCHANGE)
+	if err == nil || !(errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS)) {
+		return err
+	}
+	aside := src + ".old"
+	if err := os.Rename(dst, aside); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		_ = os.Rename(aside, dst)
+		return err
+	}
+	return os.Rename(aside, src)
+}
+
+// keepRanBuildsAfterStart is keepRanBuilds for a start that succeeded: what it did goes to the log, and a failure is
+// a warning, since the host is up and only a later upgrade's backup needs the copy.
+func (l layout) keepRanBuildsAfterStart(log io.Writer) string {
+	refreshed, err := l.keepRanBuilds()
+	if err != nil {
+		w := fmt.Sprintf("warning: the copy of the agent builds that ran, %s, was not refreshed (%v): the next upgrade's backup copies them from the agent-builds directory as they are then", l.ranBuildsDir(), err)
+		logf(log, "%s", w)
+		return w
+	}
+	if refreshed {
+		logf(log, "kept a copy of the agent builds this start runs in %s, for the next upgrade's backup", l.ranBuildsDir())
+	}
+	return ""
+}
+
+// buildCopies are the bytes of the agent builds' copies an upgrade writes on the state directory's file system: the
+// backup's copy of the builds that ran (of the live builds, when no copy of those is kept), and the refreshed copy of
+// the builds that ran, which the upgrade writes once its builds check has passed when the live builds differ from it.
+type buildCopies struct{ backup, refresh int64 }
+
+// buildCopiesFor reads the sizes of an upgrade's agent build copies: the backup copies src; the copy of the builds
+// that ran is refreshed from the agent-builds directory when refresh is set.
+func buildCopiesFor(d diskReader, l layout, src string, refresh bool) (buildCopies, error) {
+	var b buildCopies
+	var err error
+	if b.backup, err = d.Size(src); err != nil {
+		return b, fmt.Errorf("the size of the agent builds the backup copies (%s): %w", src, err)
+	}
+	if refresh {
+		if b.refresh, err = d.Size(l.agentBuildsDir()); err != nil {
+			return b, fmt.Errorf("the size of the agent builds (%s): %w", l.agentBuildsDir(), err)
+		}
+	}
+	return b, nil
+}
+
+// checkBuildCopiesFit is the upgrade's check of the space for the agent builds' copies, for a host without the event
+// log, whose floor check counts them itself: made before anything stops, it refuses when
+//
+//	free − backup − refresh < 0
+//
+// on the state directory's file system, naming the sizes. Nothing to copy asks nothing.
+func checkBuildCopiesFit(d diskReader, l layout, b buildCopies) error {
+	if b.backup+b.refresh == 0 {
+		return nil
+	}
+	free, err := d.Free(l.dir)
+	if err != nil {
+		return fmt.Errorf("the free space of the state directory: %w", err)
+	}
+	if left := free - b.backup - b.refresh; left < 0 {
+		return fmt.Errorf("refusing to upgrade, nothing was stopped: the agent builds' copies do not fit: %s free on the state directory's file system, less %s for the backup's copy of the agent builds that ran and %s for the refreshed copy of the builds that run after the upgrade, is %s; free space first",
+			FormatByteSize(free), FormatByteSize(b.backup), FormatByteSize(b.refresh), FormatByteSize(left))
+	}
+	return nil
+}

@@ -417,6 +417,9 @@ func buildOnlyUpgrade(t *testing.T, h *host, ctlBin, manifests, release string) 
 	if err := os.Rename(next, ctlBin); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Stat(filepath.Join(h.dir, "agent-builds.ran", "ran.json")); err != nil {
+		t.Errorf("no copy of the agent builds that ran was kept: %v", err)
+	}
 	k3sPID := readState(t, h.dir).Processes[0].PID
 	procs := recordedProcs(t, h.dir)
 	r := cli(t, h.args("upgrade", "--bin-dir", h.binDir)...)
@@ -458,11 +461,14 @@ func buildOnlyUpgrade(t *testing.T, h *host, ctlBin, manifests, release string) 
 		Version     string `json:"version"`
 		AgentBuilds *struct {
 			Files []string `json:"files"`
+			From  string   `json:"from"`
 		} `json:"agent_builds"`
 	}
 	parseJSON(t, fileOf(filepath.Join(rep.Backup, "backup.json")), &info)
-	if info.Version != release || info.AgentBuilds == nil {
-		t.Errorf("the build-only upgrade's backup.json: %+v; want %s and the agent builds", info, release)
+	// The agent builds come from the copy of those that ran, which up and the k3s upgrade kept once their builds
+	// check passed.
+	if info.Version != release || info.AgentBuilds == nil || info.AgentBuilds.From != "ran" {
+		t.Errorf("the build-only upgrade's backup.json: %+v; want %s and the agent builds that ran", info, release)
 	}
 	if fi, err := os.Stat(filepath.Join(rep.Backup, "agent-builds")); err != nil || !fi.IsDir() {
 		t.Errorf("the backup holds no agent-builds directory: %v", err)
