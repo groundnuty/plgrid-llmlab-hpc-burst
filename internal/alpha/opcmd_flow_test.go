@@ -46,8 +46,7 @@ func (r *liveRun) OperatorCommands(ctx context.Context, p Plan) (OperatorObs, er
 	}
 	ns := r.opNamespace()
 	kube := filepath.Join(r.h.State, "kubeconfig")
-	o.Check = r.opRun(ctx, append([]string{"check", r.w.md.Name, "--kubeconfig", kube, "--front", "http://" + r.h.Ports.ClientAddr,
-		"--key-file", r.opKeyFile(), "--json"}, ns...))
+	o.Check = r.opRun(ctx, operatorCheckArgs(r.w.md.Name, kube, "http://"+r.h.Ports.ClientAddr, r.opKeyFile(), ns))
 	o.Serving = r.canSubmit(ctx)
 	endCmd := time.Now()
 	o.End = r.opRun(ctx, append([]string{"end", r.w.md.Name, "--now", "--kubeconfig", kube}, ns...))

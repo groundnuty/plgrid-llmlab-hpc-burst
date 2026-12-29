@@ -12,8 +12,11 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/lifecycle"
@@ -189,10 +192,17 @@ func TestATemplateThatIsNotThereToReadIsAnErrorAndNeverTheEmptyTemplate(t *testi
 }
 
 // The whole read of the template files is bounded: a Hub that never answers ends the read at its cap, as an error (so the comparison is unknown), and does not hold the
-// run for hubfiles' five minutes a request.
+// run for hubfiles' five minutes a request. And the command's run reads the Hub ONCE, whatever the number of ready Instances whose IDs it recomputes, so the cap is
+// HubReadCap once in its worst case: with three Instances on a Hub that never answers, the Hub takes one request (a read gives up at its first listing), and every
+// Instance's recompute is unknown with that read's error.
 func TestTheHubReadIsBoundedByItsCap(t *testing.T) {
 	release := make(chan struct{})
+	var mu sync.Mutex
+	asked := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked++
+		mu.Unlock()
 		select {
 		case <-release:
 		case <-r.Context().Done():
@@ -210,7 +220,51 @@ func TestTheHubReadIsBoundedByItsCap(t *testing.T) {
 	if d := time.Since(start); d > 30*time.Second {
 		t.Errorf("the read took %s, far past its cap", d)
 	}
+	// The command's run of three ready Instances: one read.
+	mu.Lock()
+	asked = 0
+	mu.Unlock()
+	md := modelchecktest.Deployment()
+	md.Spec.Source.Served.ChatTemplate = nil
+	var ins []*v1alpha1.Instance
+	for _, n := range []string{"example-deployment-aaaaa", "example-deployment-bbbbb", "example-deployment-ccccc"} {
+		ins = append(ins, modelchecktest.Stale.Instance(n, types.UID("00000000-0000-4000-8000-0000000000"+n[len(n)-2:]), v1alpha1.InstanceReady))
+	}
+	rig := modelchecktest.NewRig(t, modelchecktest.Opts{Variant: &modelchecktest.Stale, Deployment: md, Instances: ins})
+	w, err := NewAttachFromReader(AttachConfig{Front: rig.FrontURL, Key: modelchecktest.Key, Deployment: modelchecktest.Namespace + "/" + modelchecktest.DeploymentName,
+		Templates: HubTemplates{BaseURL: srv.URL}, Logf: t.Logf, Spread: true}, rig.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	_, err = w.Start(context.Background())
+	var u *Undecided
+	if !errors.As(err, &u) || len(u.Reasons) != 3 {
+		t.Fatalf("three Instances on a Hub that never answers: %v, want an *Undecided naming each", err)
+	}
+	for _, r := range u.Reasons {
+		if !strings.Contains(r, "the chat template could not be read") {
+			t.Errorf("a reason %q is not the template read's", r)
+		}
+	}
+	mu.Lock()
+	n := asked
+	mu.Unlock()
+	if n != 1 {
+		t.Errorf("the Hub took %d requests for three Instances, want 1: one read of the template per run", n)
+	}
+	if d := time.Since(start); d > 30*time.Second {
+		t.Errorf("the run's start took %s, far past one read's cap", d)
+	}
+	if len(rig.Front.Requests()) != 0 {
+		t.Errorf("the front took a request of a run decided before any")
+	}
 	if HubReadCap != 5*time.Minute || AttachWorstCase < AttachMostRequests*AttachRequestCap+HubReadCap {
 		t.Errorf("the attach row's worst case %s does not hold the Hub read's cap %s", AttachWorstCase, HubReadCap)
+	}
+	// The command's: six attempts of each check's requests (the text, the tool call, the image pair and the stream), 30 at their cap, ONE Hub read whatever the number
+	// of Instances, and the reads at 30 s: 2 + 5 per Instance + 30 lists again. Typed by hand: 240 min + 5 min + 37 x 30 s with one Instance, 42 x 30 s with two.
+	if AttachMostAttempts != 6 || CheckMostRequests != 30 || attachReadCap != 30*time.Second || CheckWorstCase(1) != 263*time.Minute+30*time.Second || CheckWorstCase(2) != 266*time.Minute {
+		t.Errorf("the command's worst case is %s with one Instance and %s with two, want 4h23m30s and 4h26m", CheckWorstCase(1), CheckWorstCase(2))
 	}
 }

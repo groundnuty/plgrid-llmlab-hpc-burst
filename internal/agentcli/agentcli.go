@@ -37,7 +37,7 @@ const usage = `usage: hpcburst scale <md> --instances N [flags]
        hpcburst approve <operation> --plan <id> [flags]
        hpcburst operation <name> [flags]
        hpcburst inventory [-n <namespace> | -A] [--owner <user>] [flags]
-       hpcburst check <md> --front <url> --key-file <file> [--images] [--hub-token-file <file>] [flags]
+       hpcburst check <md> --front <url> --key-file <file> [--images] [--hub-token-file <file>] [--timeout <duration>] [flags]
 (every command takes --kubeconfig, -n and --json; hpcburst <command> -h lists its flags)`
 
 // Env is what the commands read of the process, handed in so that no part of the package reads the

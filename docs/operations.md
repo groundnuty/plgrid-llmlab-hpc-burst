@@ -16,6 +16,7 @@ alias hbk='KUBECONFIG="$STATE/kubeconfig" "$BIN/k3s-1.36.5/k3s" kubectl'
 
 - **The host:** `hpcburst status` (next section). It answers for k3s, the controllers, the front, frps and the agent builds, never for a deployment.
 - **Whether anything can still submit:** `hpcburst can-submit` ([Can anything still submit](#can-anything-still-submit-beta)). It answers for the whole stack, its jobs on each cluster included, and its exit code says safe, unsafe or unknown.
+- **What a staging directory holds, and what is safe to delete:** `hpcburst staging list|prune` ([What is staged](#what-is-staged-beta)).
 - **A deployment:** its conditions, which are the level truth (HBEP-11). Describing an object prints them with its recent events:
 
   ```
@@ -192,6 +193,30 @@ The verdict, and the exit code that follows it:
 The text output has a line per deployment with its class, the live Instances and Allocations, each Provider's queue (read or not, the jobs it matched, an ended one marked as not counted, and another stack's jobs, each with the start of its Provider's name), whether the accounting records were read and the Providers they name, the store's last restore when there was one, and the verdict with its reasons. `--json` prints `{"schemaVersion": 1, "canSubmit": {...}}`, the report under `canSubmit` as the other commands' JSON outputs wrap theirs, with no true or false in it: read `verdict`, which is `safe`, `unsafe` or `unknown`. The report holds `verdict`; `reasons`, each with a `kind` (`unsafe` or `unknown`) and a `text`; `readAt`; `seen`, the counts of what was read, so that a verdict over an empty or wrong API shows as such; `deployments`, each with its `class` (`shutDown`, `windowed` or `ableToSubmit`), its `reason` when shut down and its `endTime`; `instances` and `allocations`, the live ones only; `providers`, each with its `kind` (`cluster` or `managed`), its `queue` (`read`, `notRead` or `none`), an `error` when not read, the count of jobs `listed`, its `jobs` (the stack's, each with its `state` and whether it is `live`), the `unmatched` jobs, the `foreign` ones (another stack's, each with a `providerPrefix`) and the count `ignored`; `operations`; `records`: whether the accounting records were `read`, an `error` when not, and the `providers` they name; and `restore`, when the store was restored, its `restoredAt`, or an `error` when that cannot be told. Each job carries its `submitTime` when the listing gives it. The lists are arrays even when empty, and a field that is empty is left out.
 
 A SAFE verdict says that nothing can submit or is live now; it stops nothing. To bring a stack there, [stop its deployments](#stopping-a-deployment) and let the kept Allocations go.
+
+## What is staged (beta)
+
+A cluster Provider's staging directory keeps the images, checkpoints and builds the agents staged, and every Allocation's directory. Nothing there records which deployment uses an item; the API does. `hpcburst staging` reads it, per directory, and removes only what no given stack uses ([HBEP-11](../hbep/0011-kubernetes-control-plane/README.md), What is staged):
+
+```
+bin/hpcburst staging list  --state-dir "$STATE"
+bin/hpcburst staging prune --state-dir "$STATE"                    # a dry run: the plan and its ID
+bin/hpcburst staging prune --state-dir "$STATE" --confirm PLAN-ID  # removes exactly the plan's items
+```
+
+Give `--state-dir` once for every stack that shares the login and its staging directory: an item another stack uses is in use only if that stack is named. Two Providers on one login whose staging directory is the same are one directory. `--provider NAME` reads only the directory that Provider is on.
+
+What decides, never an age:
+
+- **In use:** a ModelDeployment whose end isn't recorded (`instances: 0` included) names its image and checkpoint; a live Instance names its deployment ID's, an old ID too; an Allocation that exists keeps its `alloc/<tag>/`; a build is in use beside any Allocation of a given stack on the directory, or when it is a current build of a given stack (its host's agent-builds directory).
+- **Prunable:** everything else the layout knows, and a leftover Allocation directory whose tag a given stack recorded with no live job; leftovers, which hold a credential, go first. Names the layout doesn't know (the agent's temporary files among them) are listed and never removed.
+- **Refused:** a directory not read (a listing, a queue, an API, or a Provider on the login that couldn't be resolved), unknown (an Allocation directory no given stack has or recorded), shared (`spec.stagingShared` on a Provider), or beside warm capacity (an Allocation whose job runs and hosts no live Instance, which `prune` names). **Prune when the Provider has no warm capacity, typically after the deployments there have ended.**
+
+How long it can block: each listing and removal command runs under its own timeout, `provider.StagingCommandTimeout`, 10 minutes. A removal holds the agent's own lock for the item, compares the copy (its staged-at time and size) under that lock, and removes no lock file. An item whose copy changed is skipped; one whose lock an agent holds is skipped and named, and the plan is kept, so `--confirm` can be given again; a file system without flock support refuses the directory.
+
+**`--confirm` deletes files on shared HPC storage. An agent operator takes its human's go before it confirms**, as for any act it can't undo. A plan holds only the items prunable at the dry run, each bound to its copy, for the state directories and Providers named; a plan that completes is consumed.
+
+Exit: `0` done, or the dry run's plan; `1` a removal failed; `3` a directory refused, not read or stopped, or an item skipped for a held lock; `2` a usage error, or a plan ID that names no kept plan. `--json` gives the same report with `schemaVersion`. No path outside the staging directory is printed.
 
 ## Why a ModelDeployment is degraded
 

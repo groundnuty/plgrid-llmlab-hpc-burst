@@ -150,3 +150,40 @@ func TestAnOperatorCommandThatDoesNotRunPostsNoPath(t *testing.T) {
 		t.Error("the failure names the binary's path")
 	}
 }
+
+// The row gives hpcburst check a --timeout under its own bound for the command (OperatorCommandTimeout), so a long check ends with its own UNKNOWN, exit 3, naming the
+// deadline, rather than being killed with no verdict; and the row's verdict refuses a check run without one.
+func TestTheOperatorCommandsRowGivesCheckADeadlineUnderItsBound(t *testing.T) {
+	args := operatorCheckArgs("md", "/k", "http://127.0.0.1:28633", "/key", []string{"-n", "ns"})
+	if !checkTimeoutUnder(args, OperatorCommandTimeout) || OperatorCheckTimeout != 9*time.Minute || OperatorCommandTimeout != 10*time.Minute {
+		t.Errorf("the row runs check with %q: want --timeout 9m0s, under the row's 10m0s", args)
+	}
+	for _, a := range []string{"--json", "--key-file", "--kubeconfig", "-n"} {
+		if !hasArg(args, a) {
+			t.Errorf("the row's check arguments %q lack %s", args, a)
+		}
+	}
+	for _, c := range []struct {
+		args []string
+		ok   bool
+	}{
+		{[]string{"check", "--timeout", "9m0s"}, true},
+		{[]string{"check", "--timeout", "10m0s"}, false},
+		{[]string{"check", "--timeout", "soon"}, false},
+		{[]string{"check", "--timeout"}, false},
+		{[]string{"check"}, false},
+	} {
+		if got := checkTimeoutUnder(c.args, OperatorCommandTimeout); got != c.ok {
+			t.Errorf("%q: under the bound %t, want %t", c.args, got, c.ok)
+		}
+	}
+	o := OperatorObs{Check: OpCommand{Args: []string{"check", "md", "--json"}, Ran: true, Verdict: "pass"}}
+	want := "hpcburst check was given no --timeout under the row's bound of 10m0s, so a long check would be killed with no verdict"
+	if f := VerifyOperatorCommands(SanoOperatorCommandsRow(), o, nil); !strings.Contains(strings.Join(f, "\n"), want) {
+		t.Errorf("a check run with no --timeout is not refused: %q", f)
+	}
+	o.Check.Args = args
+	if f := VerifyOperatorCommands(SanoOperatorCommandsRow(), o, nil); strings.Contains(strings.Join(f, "\n"), "--timeout") {
+		t.Errorf("the row's own check arguments are refused: %q", f)
+	}
+}

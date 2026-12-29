@@ -134,6 +134,9 @@ type Batch interface {
 	RemoveAllocationFiles(ctx context.Context, tag string) error
 	// ListStaged lists what the staging directory holds, read-only (HBEP-4, Core operations; staged.go).
 	ListStaged(ctx context.Context) ([]StagedItem, error)
+	// ListStagedAllocations is ListStaged's Allocation directories alone, with no disk use: the prune's re-read of
+	// alloc/ before each item.
+	ListStagedAllocations(ctx context.Context) ([]StagedItem, error)
 	// RemoveStaged removes one listed item, under the agent's own lock for it, when its copy is still the one listed;
 	// deciding that it is unused is the caller's. An item already gone is ErrStagedChanged.
 	RemoveStaged(ctx context.Context, item StagedItem) error

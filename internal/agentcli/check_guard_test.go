@@ -43,7 +43,8 @@ var (
 	checkSyscallNames  = []string{"O_NONBLOCK", "Stat_t"}
 	checkWriteMethods  = []string{"Create", "Update", "Patch", "Delete", "DeleteAllOf", "Apply"}
 	checkNamedImports  = []string{"os/exec", "syscall", "net", "net/http", "k8s.io/client-go", "sigs.k8s.io/controller-runtime", "plugin", "unsafe", "reflect"}
-	checkModelcheckUse = []string{"Inspect", "Inspection", "HubTemplates", "Report", "ErrManaged", "ErrUsage", "VerdictPass", "VerdictFail", "CheckFront", "CheckName"}
+	checkModelcheckUse = []string{"Inspect", "Inspection", "HubTemplates", "Report", "ErrManaged", "ErrUsage", "VerdictPass", "VerdictFail", "CheckFront", "CheckName",
+		"CheckResult", "CheckTimeout"}
 )
 
 // globNonTest is the non-test files that match pattern, and an error for a pattern that matches none.
