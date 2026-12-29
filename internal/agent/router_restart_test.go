@@ -313,18 +313,30 @@ func TestADeadWorkersRequestsGoToItsSibling(t *testing.T) {
 // restarts it at once, before any request reaches it. Its new process starts only once Envoy holds it out
 // of its routing; meanwhile and until it is verified again, its session's requests go to worker-0 and
 // none reaches worker-1; verified again, it takes them once more.
+//
+// The agent's router probe is held back from just before the kill until the new process runs: in that window
+// worker-1 is dead and Envoy may still route to it, so a probe would eject it as an outlier (one failed
+// connection does), the window this test needs closes (killInWindow re-arms), and each ejection lasts 30 s
+// times the ejections so far, past the wait for both workers healthy again (go race on #883: two ejections in
+// the re-arms, the third 90 s). It also makes Envoy's own active check, which this test's restart hook reads
+// (failing), the one that holds worker-1 out. The hold keeps the router watch's reads of Envoy, on which the
+// agent's restart waits; it is released before the requests and the verification, when worker-1 is held out
+// and no probe can reach it.
 func TestARestartedWorkersProcessWaitsForEnvoy(t *testing.T) {
 	h := newHarness(t, harnessOptions{envoy: testenv.EnvoyBinary(t), baseEnv: []string{"CUDA_VISIBLE_DEVICES=0,1"}})
 	d := workersRouterState(h, 2)
 	h.set(d)
 	h.waitReport("Envoy holding both workers healthy", time.Minute, routerHolds(map[string]bool{"worker-0": true, "worker-1": true}))
 	session := sessionOn(t, h, "worker-1")
+	release := agent.HoldRouterProbeForTest() // until the new process runs: no probe may reach the dead worker-1
+	t.Cleanup(release)                        // a failure before the release below; a second release is a no-op
 	killAt := killInWindow(t, h, &d, 1)
 	seen := hookRestart(t, h, "worker-1")
 	gen := d.Instance.Workers[1].Generation + 1
 	d.Instance.Workers[1].Generation, d.Instance.Workers[1].VerifiedGeneration = gen, nil
 	h.set(d)
 	h.waitReport("worker-1's new process running", time.Minute, leaderOf(h, "worker-1", gen))
+	release()
 	s := seen.get()
 	if s.at.IsZero() || s.err != nil {
 		t.Fatalf("the restart hook saw nothing of worker-1's restart (%v)", s.err)
