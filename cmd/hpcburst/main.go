@@ -232,7 +232,7 @@ func cmdUp(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	o.Log = stderr
 	o.Preflight = true
 	o.ClientListen = frontClientListen(o.FrontConfig, stderr)
-	o.CheckFrontKeys = frontKeysCheck(nil)
+	o.CheckFrontKeys = frontKeysCheck(false)
 	rep, err := launcher.Up(ctx, o)
 	// An AgentBuildsError comes with the report: the host is up, and the builds are the operator's
 	// to fix. The report is printed as usual, and the ERROR and the exit code come last.
@@ -627,7 +627,7 @@ func cmdUpgrade(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return fail(stderr, err)
 	}
 	o.Log = stderr
-	o.CheckFrontKeys = frontKeysCheck(stderr)
+	o.CheckFrontKeys = frontKeysCheck(true)
 	o.FrontClientAddr = frontClientAddr
 	rep, err := launcher.Upgrade(ctx, o)
 	if rep != nil {

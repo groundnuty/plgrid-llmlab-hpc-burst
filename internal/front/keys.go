@@ -51,9 +51,8 @@ type ClientKeys struct {
 // loader's full error, which can name an id, goes to the front's log.
 type KeysProblem string
 
-// The problems the loader names. KeysNotRegular is the one that list does not
-// spell out: a directory or a device at the path, which is neither unreadable
-// nor a symlink.
+// The problems the loader names, HBEP-8's list. KeysNotRegular is a directory or
+// a device at the path, which is neither unreadable nor a symlink.
 const (
 	KeysUnreadable   KeysProblem = "the file cannot be read"
 	KeysNotRegular   KeysProblem = "the file is not a regular file"

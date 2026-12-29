@@ -141,14 +141,20 @@ func TestUpgradeRefusesAKeysFileTheFrontsLoaderRejects(t *testing.T) {
 			t.Errorf("the recorded %s (pid %d) does not run after the refusal", name, pid)
 		}
 	}
-	// A configuration the front's loader cannot read names no keys file to check: upgrade warns, as up does,
-	// and goes on to its next check, the store's record, which this directory lacks.
+	// A configuration the front's loader cannot read is refused too, before anything is stopped (the science
+	// agent's ruling of 29 Dec 2026): the upgrade would stop a running front to start one that fails on it.
 	saved, _ := os.ReadFile(e.cfg)
 	if err := os.WriteFile(e.cfg, []byte(`{"clientKeysFile":"keys.json","usageDir":"/u","bogus":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r := upgrade(); r.code != exitFail || !strings.Contains(r.err, "client keys file was not checked") || !strings.Contains(r.err, "store-version.json") {
-		t.Fatalf("upgrade with an unreadable configuration: exit %d, %q", r.code, r.err)
+	if r := upgrade(); r.code != exitFail || !strings.Contains(r.err, "refusing to upgrade, nothing was stopped") ||
+		!strings.Contains(r.err, "the front's configuration fails the front's own loader") || strings.Contains(r.err, "store-version.json") {
+		t.Fatalf("upgrade with an unreadable configuration: exit %d, %q; want a refusal before the store's record", r.code, r.err)
+	}
+	for name, pid := range map[string]int{"k3s": k3s, "supervisor": sup} {
+		if !running(pid) || syscall.Kill(pid, 0) != nil {
+			t.Errorf("the recorded %s (pid %d) does not run after the configuration's refusal", name, pid)
+		}
 	}
 	// The control: a good file and configuration get past the check, to the store's record, which this
 	// directory lacks.

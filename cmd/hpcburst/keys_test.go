@@ -243,7 +243,7 @@ func TestKeysUsageErrors(t *testing.T) {
 	})
 	t.Run("a configuration that names no keys file", func(t *testing.T) {
 		cfg := filepath.Join(e.work, "nokeys.json")
-		if err := os.WriteFile(cfg, []byte(`{"usageDir": "/tmp/u"}`), 0o600); err != nil {
+		if err := os.WriteFile(cfg, []byte(fmt.Sprintf(`{"usageDir": %q}`, filepath.Join(e.work, "u"))), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if r := cli(t, "keys", "list", "--front-config", cfg, "--state-dir", e.state); r.code != exitUsage || !strings.Contains(r.err, "names no clientKeysFile") {
