@@ -230,14 +230,18 @@ func frontRecordRule(role string, rm map[string]any) error {
 	if names, _ := rm["resourceNames"].([]any); len(names) != 1 || names[0] != v1alpha1.FrontRoutingConfigMap {
 		return fmt.Errorf("the Role %s grants the ConfigMaps %v, want the one name %s", role, rm["resourceNames"], v1alpha1.FrontRoutingConfigMap)
 	}
+	// Exactly get and update, the verbs the front calls (HBEP-11, Controllers): a role without one would refuse the front's
+	// write, and any other verb is a grant it never uses.
 	verbs, _ := rm["verbs"].([]any)
-	if len(verbs) == 0 {
-		return fmt.Errorf("the Role %s's rule of its routing record has no verbs", role)
-	}
+	got := map[any]bool{}
 	for _, v := range verbs {
 		if v != "get" && v != "update" {
 			return fmt.Errorf("the Role %s grants %v on its routing record, want get and update alone (no create: the launcher makes it)", role, v)
 		}
+		got[v] = true
+	}
+	if len(verbs) != 2 || !got["get"] || !got["update"] {
+		return fmt.Errorf("the Role %s grants %v on its routing record, want exactly get and update, each once", role, verbs)
 	}
 	return nil
 }

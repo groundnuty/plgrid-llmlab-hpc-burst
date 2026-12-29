@@ -115,9 +115,9 @@ type Front struct {
 	// keys is the client keys in force and their reloads, for /healthz's keys member; nil in a
 	// Front a test builds without Run.
 	keys *clientKeySet
-	// RunID is this run's ID, 128 random bits drawn at the start (newRunID): the annotation the Lease keeper
-	// writes on the heartbeat Lease, and the ID the routing record carries (HBEP-5, Request path, The routing
-	// record).
+	// RunID is the run ID drawn at the start (newRunID): the annotation the Lease keeper writes when it first takes the
+	// Lease, and the ID the routing record carries until a retake after a loss draws another (leaseKeeper.beat; HBEP-5,
+	// Request path, The routing record).
 	RunID string
 }
 
@@ -209,10 +209,14 @@ func Run(ctx context.Context, o Options) error {
 	// carries it (HBEP-5, Request path, The routing record).
 	runID := newRunID()
 	var recorder *recordWriter
-	if o.Kube != nil && !o.noRoutingRecord {
+	var keeper *leaseKeeper
+	if o.Kube != nil {
+		keeper = newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log, runID)
+	}
+	if keeper != nil && !o.noRoutingRecord {
 		// The routing record's writer hears of each change of the view from the router's first rebuild on; it writes
-		// only once the keeper below holds the Lease.
-		recorder = newRecordWriter(o.Kube, o.Clock, o.Log, runID, router.lease.held, router.routingEntries)
+		// only while the keeper holds the Lease, checked under the keeper's lock (leaseKeeper.heldContext).
+		recorder = newRecordWriter(o.Kube, o.Clock, o.Log, keeper.heldContext, router.routingEntries)
 		router.mu.Lock() // a registration may already rebuild the view on another goroutine (Router.markDirty)
 		router.onRecord = recorder.changed
 		router.mu.Unlock()
@@ -277,19 +281,19 @@ func Run(ctx context.Context, o Options) error {
 		// The heartbeat Lease, and with it the ObservationGap of a restart, and
 		// the routing record, written while the front holds the Lease. Both stop
 		// with ctx, and Run waits for them so nothing outlives Run.
-		var keeper sync.WaitGroup
-		k := newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log, f.RunID)
+		var keeping sync.WaitGroup
+		k := keeper
 		if recorder != nil {
 			k.onTake = recorder.taken
-			keeper.Add(1)
+			keeping.Add(1)
 			go func() {
-				defer keeper.Done()
+				defer keeping.Done()
 				recorder.run(ctx)
 			}()
 		}
-		keeper.Add(1)
+		keeping.Add(1)
 		go func() {
-			defer keeper.Done()
+			defer keeping.Done()
 			k.onHeld = func() {
 				router.flushUsageEvent()
 				// The probe's heartbeat is judged here, apart from its loop.
@@ -299,7 +303,7 @@ func Run(ctx context.Context, o Options) error {
 			}
 			k.run(ctx)
 		}()
-		defer keeper.Wait()
+		defer keeping.Wait()
 	}
 	if o.Ready != nil {
 		o.Ready(f)

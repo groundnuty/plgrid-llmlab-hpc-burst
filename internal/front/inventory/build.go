@@ -94,7 +94,7 @@ func Build(s Snapshot, in Inputs) *View {
 	// managed), so it is never visited above and never routed.
 	for i := range s.Instances {
 		if inst := &s.Instances[i]; !routed[inst.UID] {
-			v.addRoute(inst, false, false, v.reasonOf(inst, nil, nil, nil, in))
+			v.addRoute(inst, false, false, v.reasonOf(inst, nil, nil, nil, in, in.HasTransport(inst.UID)))
 		}
 	}
 	sort.Slice(v.Routes, func(i, j int) bool { return v.Routes[i].Key < v.Routes[j].Key })
@@ -150,7 +150,7 @@ func (v *View) addServed(md *v1alpha1.ModelDeployment, insts []*v1alpha1.Instanc
 		// before the invalid bound. The selection is read without a second problem for the log.
 		sel, _ := selectedProviders(md, providers)
 		for _, inst := range insts {
-			v.addRoute(inst, false, false, v.reasonOf(inst, md, sel, err, in))
+			v.addRoute(inst, false, false, v.reasonOf(inst, md, sel, err, in, in.HasTransport(inst.UID)))
 		}
 		return
 	}
@@ -161,7 +161,10 @@ func (v *View) addServed(md *v1alpha1.ModelDeployment, insts []*v1alpha1.Instanc
 	}
 	attached := v.attachedProviders(md, providers)
 	for _, inst := range insts {
-		m := v.routable(md, d, inst, attached, in)
+		// The registration is read ONCE per Instance per build, and the same answer decides membership, eligibility and
+		// the reason: the prober and Tunnel.Bump change it outside the router's lock, and two reads could disagree.
+		transport := in.HasTransport(inst.UID)
+		m := v.routable(md, d, inst, attached, in, transport)
 		if m != nil {
 			// Behind a router, an Instance whose router holds no worker healthy is not eligible
 			// (HBEP-5, Inside an Instance, Worker health).
@@ -171,7 +174,7 @@ func (v *View) addServed(md *v1alpha1.ModelDeployment, insts []*v1alpha1.Instanc
 			d.Members = append(d.Members, m)
 			v.Joined[inst.UID] = true
 		}
-		v.addRoute(inst, m != nil, m != nil && m.Eligible, v.reasonOf(inst, md, attached, nil, in))
+		v.addRoute(inst, m != nil, m != nil && m.Eligible, v.reasonOf(inst, md, attached, nil, in, transport))
 	}
 	sort.Slice(d.Members, func(i, j int) bool { return d.Members[i].Key < d.Members[j].Key })
 	mm := v.model(md.Spec.Model)
@@ -219,8 +222,8 @@ func (v *View) addRoute(inst *v1alpha1.Instance, member, eligible bool, reason r
 // that decides membership tests them in another order, and several share one
 // branch there. md is the served ModelDeployment that controls the Instance, nil
 // when none does; attached is the set of Providers it selects; boundErr is its
-// load bound's error, when the bound is invalid.
-func (v *View) reasonOf(inst *v1alpha1.Instance, md *v1alpha1.ModelDeployment, attached map[string]bool, boundErr error, in Inputs) routingrecord.Reason {
+// load bound's error, when the bound is invalid; transport is the Instance's registration as this build read it, once.
+func (v *View) reasonOf(inst *v1alpha1.Instance, md *v1alpha1.ModelDeployment, attached map[string]bool, boundErr error, in Inputs, transport bool) routingrecord.Reason {
 	phase := inst.Status.Phase
 	switch {
 	case inst.DeletionTimestamp != nil:
@@ -253,7 +256,7 @@ func (v *View) reasonOf(inst *v1alpha1.Instance, md *v1alpha1.ModelDeployment, a
 		return routingrecord.InvalidLoadBound
 	case phase != v1alpha1.InstanceReady:
 		return routingrecord.NotReady
-	case !in.HasTransport(inst.UID):
+	case !transport:
 		return routingrecord.NotRegistered
 	case conditionTrue(inst.Status.Conditions, v1alpha1.ConditionAgentUnreachable):
 		return routingrecord.AgentUnreachable
@@ -269,7 +272,7 @@ func (v *View) reasonOf(inst *v1alpha1.Instance, md *v1alpha1.ModelDeployment, a
 // never joins; one that joined earlier stays a member, not eligible, like any
 // other skip, so its open requests keep their count until they end (a leave
 // would release them at once).
-func (v *View) routable(md *v1alpha1.ModelDeployment, d *Deployment, inst *v1alpha1.Instance, attached map[string]bool, in Inputs) *Instance {
+func (v *View) routable(md *v1alpha1.ModelDeployment, d *Deployment, inst *v1alpha1.Instance, attached map[string]bool, in Inputs, transport bool) *Instance {
 	key := inst.Namespace + "/" + inst.Name
 	phase := inst.Status.Phase
 	if inst.DeletionTimestamp != nil || phase == v1alpha1.InstanceDraining || phase == v1alpha1.InstanceEnded {
@@ -294,7 +297,6 @@ func (v *View) routable(md *v1alpha1.ModelDeployment, d *Deployment, inst *v1alp
 	if v.NextChange.IsZero() || drain.Before(v.NextChange) {
 		v.NextChange = drain
 	}
-	transport := in.HasTransport(inst.UID)
 	ready := phase == v1alpha1.InstanceReady
 	sel := attached[prov.Name]
 	if !in.Joined[inst.UID] && !(ready && transport && sel) {

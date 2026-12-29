@@ -63,11 +63,12 @@ func (r *Router) routingEntries() []routingrecord.Entry {
 // held but the clock, and a write reads the router's entries with no lock of its own held, so the router may call
 // changed under its own lock.
 type recordWriter struct {
-	api     kubernetes.Interface
-	clk     clock.Clock
-	log     *slog.Logger
-	runID   string
-	held    func() bool                  // whether the front holds its heartbeat Lease
+	api kubernetes.Interface
+	clk clock.Clock
+	log *slog.Logger
+	// held is the Lease keeper's heldContext: under the keeper's lock, whether the front holds its Lease now, and if
+	// so a context for one write that ends with the hold, and the run ID on the Lease.
+	held    func(context.Context) (ctx context.Context, done func(), run string, ok bool)
 	entries func() []routingrecord.Entry // the router's (Router.routingEntries)
 
 	kick chan struct{} // a write is due; capacity 1, so requests that come together make one write
@@ -86,8 +87,8 @@ type recordWriter struct {
 // errNotHeld is the outcome of a write that fell due while the front did not hold its Lease: none is made.
 var errNotHeld = errors.New("the front does not hold its Lease")
 
-func newRecordWriter(api kubernetes.Interface, clk clock.Clock, log *slog.Logger, runID string, held func() bool, entries func() []routingrecord.Entry) *recordWriter {
-	return &recordWriter{api: api, clk: clk, log: log, runID: runID, held: held, entries: entries, kick: make(chan struct{}, 1)}
+func newRecordWriter(api kubernetes.Interface, clk clock.Clock, log *slog.Logger, held func(context.Context) (context.Context, func(), string, bool), entries func() []routingrecord.Entry) *recordWriter {
+	return &recordWriter{api: api, clk: clk, log: log, held: held, entries: entries, kick: make(chan struct{}, 1)}
 }
 
 // changed is the router's word that the view changed (Router.onRecord). The first change arms one timer of
@@ -164,26 +165,32 @@ func (w *recordWriter) armRefresh() {
 }
 
 // write writes the record when the front holds its Lease, and makes none otherwise: the write that taking the Lease
-// makes follows. It reads the ConfigMap and updates it with the resourceVersion it read; a failure, the ConfigMap absent
-// included, is logged, and the next change or refresh writes again: it is never retried at once. It never creates the
-// ConfigMap: the launcher does. Whatever the outcome, the refresh is armed again from now.
+// makes follows. The hold is checked under the Lease keeper's lock, and the write runs under a context that ends when
+// the hold does, at the last take or renewal plus the Lease's duration, or when the keeper loses the Lease (heldContext),
+// so a front that lost its Lease, or let it lapse, cancels the write it has in flight as far as the client can. It reads
+// the ConfigMap and updates it with the resourceVersion it read; a failure, the ConfigMap absent included, is logged, and
+// the next change or refresh writes again: it is never retried at once. It never creates the ConfigMap: the launcher
+// does. The refresh is armed again from the attempt's start, so a write follows at most RefreshEvery after the last
+// attempt began, however long that took.
 func (w *recordWriter) write(ctx context.Context) {
+	w.armRefresh()
 	err := errNotHeld
-	if w.held() {
+	if wctx, done, run, ok := w.held(ctx); ok {
 		w.stopDebounce()
-		if err = w.put(ctx); err != nil {
+		err = w.put(wctx, run)
+		done()
+		if err != nil {
 			w.log.Error("the routing record was not written; the next change or refresh writes it", "configmap", v1alpha1.FrontRoutingConfigMap,
 				"namespace", v1alpha1.ControllerNamespace, "error", err.Error())
 		}
 	}
-	w.armRefresh()
 	if w.written != nil {
 		w.written(err)
 	}
 }
 
-func (w *recordWriter) put(ctx context.Context) error {
-	data, err := routingrecord.Encode(routingrecord.Record{Run: w.runID, Written: w.clk.Now(), Instances: w.entries()})
+func (w *recordWriter) put(ctx context.Context, run string) error {
+	data, err := routingrecord.Encode(routingrecord.Record{Run: run, Written: w.clk.Now(), Instances: w.entries()})
 	if err != nil {
 		return fmt.Errorf("encode the record: %w", err)
 	}
@@ -191,6 +198,11 @@ func (w *recordWriter) put(ctx context.Context) error {
 	cm, err := cms.Get(ctx, v1alpha1.FrontRoutingConfigMap, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("read the ConfigMap: %w", err)
+	}
+	// The hold may have ended while the read was answered: a real client's request is cut by the context, and the
+	// update is not sent.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("the front's Lease ended before the update: %w", err)
 	}
 	cm.Data = map[string]string{routingrecord.DataKey: data}
 	cm.BinaryData = nil

@@ -387,6 +387,18 @@ func TestControllerManifestIsRefusedWhenItsShapeIsWrong(t *testing.T) {
 			setRecordRule(find(o, "Role", "hpcburst-front"), "verbs", []any{"get", "list"})
 			return o
 		}, "get and update alone"},
+		{"the record rule without update", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "verbs", []any{"get"})
+			return o
+		}, "exactly get and update"},
+		{"the record rule without get", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "verbs", []any{"update", "update"})
+			return o
+		}, "exactly get and update"},
+		{"the record rule with no verb", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "verbs", []any{})
+			return o
+		}, "exactly get and update"},
 		{"the record rule on another ConfigMap", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
 			setRecordRule(find(o, "Role", "hpcburst-front"), "resourceNames", []any{"kube-root-ca.crt"})
 			return o

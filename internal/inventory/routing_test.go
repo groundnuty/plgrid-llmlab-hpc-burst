@@ -227,6 +227,16 @@ func TestTheRecordIsNotKnownWithItsReasonAndTheInventoryDoesNotFail(t *testing.T
 			"the front's heartbeat Lease could not be read (connection reset by peer)"},
 		{"a record that is not JSON", nil, []client.Object{recordMap(&notJSON), frontLease(runA, &freshLease)},
 			"the front's routing record cannot be read (the routing record is not JSON"},
+		// The front's clock 20 s ahead of this one (#899): the record is 9m41s old at the command's clock, but 10m1s older
+		// than the Lease's renewal by the front's own clock, so it is not current.
+		{"a record more than 10 minutes older than the Lease's renewal, the front's clock ahead", nil,
+			[]client.Object{recordMap(recordJSON(runA, now.Add(20*time.Second-10*time.Minute-time.Second))), frontLease(runA, ptr.To(now.Add(20*time.Second)))},
+			"the front's routing record is older than 10m0s by the front's own clock: written at 2026-11-20T09:51:49Z, its heartbeat Lease renewed at 2026-11-20T10:01:50Z"},
+		// More than 30 s ahead of this clock (HBEP-10, Inventory, amended 2026-12-29 for #899), by the Lease or by the record.
+		{"a Lease renewed 31 s after the command's clock", nil, []client.Object{recordMap(recordJSON(runA, fresh)), frontLease(runA, ptr.To(now.Add(31*time.Second)))},
+			"the front's clock is ahead of this one: its heartbeat Lease was renewed at 2026-11-20T10:02:01Z, more than 30s after the command's clock 2026-11-20T10:01:30Z"},
+		{"a record written 31 s after the command's clock", nil, []client.Object{recordMap(recordJSON(runA, now.Add(31*time.Second))), frontLease(runA, &freshLease)},
+			"the front's clock is ahead of this one: its routing record was written at 2026-11-20T10:02:01Z, more than 30s after the command's clock 2026-11-20T10:01:30Z"},
 		// Two at once: the first of the order wins (routing.go).
 		{"an old record of another run under a stale Lease", nil, []client.Object{recordMap(recordJSON(runB, old)), frontLease(runA, &staleLease)},
 			"the front's heartbeat Lease is stale"},
@@ -267,6 +277,11 @@ func TestTheBoundsOfARecordAndALease(t *testing.T) {
 		{"a record exactly 10 minutes old", now.Add(-10 * time.Minute), now.Add(-time.Second), inventory.Span(10 * time.Minute)},
 		{"a Lease renewed exactly 30 s ago", now.Add(-time.Second), now.Add(-30 * time.Second), inventory.Span(time.Second)},
 		{"a record written after the command's clock", now.Add(5 * time.Second), now.Add(-time.Second), inventory.Unknown("the record's write time is after the command's clock")},
+		// Within 30 s ahead of this clock is current (#899): the record's write time, and the Lease's renewTime.
+		{"a record written exactly 30 s after the command's clock", now.Add(30 * time.Second), now.Add(-time.Second), inventory.Unknown("the record's write time is after the command's clock")},
+		{"a Lease renewed exactly 30 s after the command's clock", now.Add(-5 * time.Second), now.Add(30 * time.Second), inventory.Span(5 * time.Second)},
+		// Exactly 10 minutes older than the Lease's renewal, the front's clock 20 s ahead: current.
+		{"a record exactly 10 minutes older than the Lease's renewal", now.Add(20*time.Second - 10*time.Minute), now.Add(20 * time.Second), inventory.Span(9*time.Minute + 40*time.Second)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			renewed := c.renewed

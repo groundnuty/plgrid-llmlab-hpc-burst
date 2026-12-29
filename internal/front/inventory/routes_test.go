@@ -3,6 +3,7 @@ package inventory
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,5 +281,66 @@ func TestEveryWatchedInstanceHasOneRoute(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("routes\n got %q\nwant %q", got, want)
+	}
+}
+
+// The registration changes outside the router's lock (the prober, Tunnel.Bump), so a build must read it ONCE per Instance and
+// decide membership, eligibility and the reason from that one answer. Here it flips at every call: whatever each Instance
+// got, its reason is empty exactly when the view holds it as an eligible member, and each Instance's registration was read
+// once in the build (#899, Carbon's major 1).
+func TestTheRegistrationIsReadOncePerInstanceSoTheReasonAgreesWithTheView(t *testing.T) {
+	s := batchSnap()
+	md := &s.Deployments[0]
+	le := now.Add(48 * time.Hour)
+	for i := range 40 {
+		s.Instances = append(s.Instances, instance(md, fmt.Sprintf("i-%02d", i), "helios-a", v1alpha1.InstanceReady, &le))
+	}
+	calls, flip := map[types.UID]int{}, false
+	in := Inputs{Now: now, HasTransport: func(uid types.UID) bool {
+		calls[uid]++
+		flip = !flip
+		return flip
+	}}
+	var joined map[types.UID]bool
+	for round := range 3 { // a second and third build carry the first's members, as the router does
+		clear(calls)
+		in.Joined = joined
+		v := Build(s, in)
+		joined = v.Joined
+		eligible := map[types.UID]bool{}
+		for _, i := range members(v) {
+			eligible[i.UID] = i.Eligible
+		}
+		for _, r := range v.Routes {
+			e, member := eligible[r.UID]
+			if r.Member != member || r.Eligible != (member && e) {
+				t.Errorf("round %d, %s: the route says member %v eligible %v, the view member %v eligible %v", round, r.Name, r.Member, r.Eligible, member, e)
+			}
+			if (r.Reason == "") != (member && e) {
+				t.Errorf("round %d, %s: reason %q while the view holds it member %v eligible %v", round, r.Name, r.Reason, member, e)
+			}
+			if r.Reason != "" && r.Reason != routingrecord.NotRegistered {
+				t.Errorf("round %d, %s: reason %q, want not_registered or none", round, r.Name, r.Reason)
+			}
+			if calls[r.UID] != 1 {
+				t.Errorf("round %d, %s: its registration was read %d times in one build, want once", round, r.Name, calls[r.UID])
+			}
+		}
+	}
+}
+
+// A provider selector the build cannot read selects no Provider, and an Instance that is otherwise eligible is not routed:
+// its reason is provider_not_selected.
+func TestAnUnreadableProviderSelectorGivesProviderNotSelected(t *testing.T) {
+	c := injected{phase: v1alpha1.InstanceReady, owner: "served", lease: "ok", provider: "ok"}
+	s, in := c.world()
+	s.Deployments[0].Spec.Providers = v1alpha1.ProviderSelection{Selector: &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "example.test/x", Operator: "NotAnOperator", Values: []string{"y"}}}}}
+	v := Build(s, in)
+	if r := v.Routes[0]; r.Member || r.Eligible || r.Reason != routingrecord.ProviderNotSelected {
+		t.Fatalf("with an unreadable selector: %+v, want not a member, reason provider_not_selected", r)
+	}
+	if len(v.Problems) == 0 || !strings.Contains(strings.Join(v.Problems, "\n"), "provider selector") {
+		t.Errorf("the unreadable selector was not logged as a problem: %q", v.Problems)
 	}
 }

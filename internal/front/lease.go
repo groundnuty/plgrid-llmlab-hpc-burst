@@ -91,16 +91,31 @@ type leaseKeeper struct {
 	// runID is the front's run ID (newRunID), written as the annotation
 	// v1alpha1.AnnotationFrontRun in the write that takes the Lease and in each
 	// renewal, so that the routing record of this run is told apart from
-	// another's (HBEP-5, Request path, The routing record).
+	// another's (HBEP-5, Request path, The routing record). The start's is
+	// the first take's; a retake after a loss draws another (beat), so a record
+	// written before the loss names another run. It is changed only under mu,
+	// by the beat, while the front does not hold the Lease.
 	runID string
+
+	// mu guards the hold the routing record's writes rely on (heldContext):
+	// until, everHeld, runID's changes and the writes in flight. It is a leaf:
+	// nothing is called while it is held but the clock and a context's cancel.
+	mu sync.Mutex
+	// until is when the hold ends: the renewTime of the last take or renewal
+	// that succeeded, plus leaseDurationSeconds, as the others judge the Lease
+	// stale (HBEP-8, Observers). Zero after a failed beat.
+	until    time.Time
+	everHeld bool                          // a take has succeeded in this run
+	inflight map[uint64]context.CancelFunc // the writes under the hold, cancelled when it is lost
+	nextID   uint64
 
 	// onHeld, when set, runs after each beat that leaves the front holding
 	// the Lease: the event that waited for a Lease to regard goes out then.
 	onHeld func()
 	// onTake, when set, runs after a beat that leaves the front holding the
-	// Lease when the beat before did not (the first take, or a take or renewal
-	// after a failure), before onHeld: the routing record is written at once
-	// then (HBEP-5, Request path, The routing record).
+	// Lease when the hold had lapsed or been lost as the beat began (the first
+	// take, or a retake after a failure or a lapse), before onHeld: the routing
+	// record is written at once then (HBEP-5, Request path, The routing record).
 	onTake func()
 
 	cur *coordinationv1.Lease // the Lease as last written
@@ -118,7 +133,50 @@ type leaseKeeper struct {
 }
 
 func newLeaseKeeper(api kubernetes.Interface, clk clock.Clock, rec Recorder, ref *leaseRef, log *slog.Logger, runID string) *leaseKeeper {
-	return &leaseKeeper{api: api, clk: clk, rec: rec, ref: ref, log: log, holder: fmt.Sprintf("%s/%d", fieldManagerFront, os.Getpid()), runID: runID}
+	return &leaseKeeper{api: api, clk: clk, rec: rec, ref: ref, log: log, holder: fmt.Sprintf("%s/%d", fieldManagerFront, os.Getpid()), runID: runID,
+		inflight: map[uint64]context.CancelFunc{}}
+}
+
+// heldLocked reports whether the hold covers now. Its caller holds mu.
+func (k *leaseKeeper) heldLocked(now time.Time) bool {
+	return !k.until.IsZero() && now.Before(k.until)
+}
+
+// heldContext is the routing record writer's check of the hold, made under the keeper's lock: when the front holds its
+// Lease now, a context for one write, which ends when the hold does (until, on the keeper's clock) or when a beat loses
+// the Lease, whichever comes first; the run ID on the Lease; and done, which the writer calls when the write ends. ok is
+// false, and there is no context, when the front does not hold its Lease (HBEP-5, Request path, The routing record: the
+// front writes the record only while it holds that Lease).
+func (k *leaseKeeper) heldContext(parent context.Context) (ctx context.Context, done func(), run string, ok bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	now := k.clk.Now()
+	if !k.heldLocked(now) {
+		return nil, nil, "", false
+	}
+	ctx, cancel := context.WithCancel(parent)
+	expiry := k.clk.AfterFunc(k.until.Sub(now), cancel)
+	id := k.nextID
+	k.nextID++
+	k.inflight[id] = cancel
+	return ctx, func() {
+		expiry.Stop()
+		cancel()
+		k.mu.Lock()
+		delete(k.inflight, id)
+		k.mu.Unlock()
+	}, k.runID, true
+}
+
+// lose ends the hold after a failed beat, and cancels the writes in flight under it.
+func (k *leaseKeeper) lose() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.until = time.Time{}
+	for id, cancel := range k.inflight {
+		cancel()
+		delete(k.inflight, id)
+	}
 }
 
 // newRunID draws the front's run ID: 128 random bits, as 32 hexadecimal
@@ -157,20 +215,34 @@ func (k *leaseKeeper) run(ctx context.Context) {
 }
 
 // beat takes the Lease when the front does not hold it, and renews it when it
-// does.
+// does. A beat that starts with the hold lapsed or lost, after an earlier take
+// succeeded, is a retake: it draws a new run ID first, which the write that
+// retakes the Lease carries (HBEP-5, Request path, The routing record, amended
+// 2026-12-29 for #899).
 func (k *leaseKeeper) beat(ctx context.Context) {
-	wasHeld := k.ref.held()
+	start := k.clk.Now()
+	k.mu.Lock()
+	wasHeld := k.heldLocked(start)
+	if !wasHeld && k.everHeld {
+		k.runID = newRunID()
+	}
+	k.mu.Unlock()
+	now := metav1.NewMicroTime(start)
 	var err error
 	if k.cur == nil {
-		err = k.take(ctx)
+		err = k.take(ctx, now)
 	} else {
-		err = k.renew(ctx)
+		err = k.renew(ctx, now)
 	}
 	if err != nil {
+		k.lose()
 		k.ref.set(false, "")
 		k.fail(err)
 		return
 	}
+	k.mu.Lock()
+	k.until, k.everHeld = start.Add(leaseDurationSeconds*time.Second), true
+	k.mu.Unlock()
 	k.lastErr = ""
 	if !wasHeld && k.onTake != nil {
 		k.onTake()
@@ -187,9 +259,8 @@ func (k *leaseKeeper) beat(ctx context.Context) {
 // front holds the Lease, the first take of this run raises one ObservationGap
 // naming that renewTime; no previous Lease, or one with no renewTime, raises
 // none.
-func (k *leaseKeeper) take(ctx context.Context) error {
+func (k *leaseKeeper) take(ctx context.Context, now metav1.MicroTime) error {
 	leases := k.api.CoordinationV1().Leases(v1alpha1.ControllerNamespace)
-	now := metav1.NewMicroTime(k.clk.Now())
 	prev, err := leases.Get(ctx, leaseName, metav1.GetOptions{})
 	var held *coordinationv1.Lease
 	switch {
@@ -245,9 +316,8 @@ func (k *leaseKeeper) spec(now metav1.MicroTime) coordinationv1.LeaseSpec {
 
 // renew moves renewTime on. The Lease gone, or changed under the front,
 // makes the next beat take it again; that is no restart, so it raises no gap.
-func (k *leaseKeeper) renew(ctx context.Context) error {
+func (k *leaseKeeper) renew(ctx context.Context, now metav1.MicroTime) error {
 	next := k.cur.DeepCopy()
-	now := metav1.NewMicroTime(k.clk.Now())
 	next.Spec.HolderIdentity = ptr.To(k.holder)
 	next.Spec.LeaseDurationSeconds = ptr.To(int32(leaseDurationSeconds))
 	next.Spec.RenewTime = &now

@@ -21,11 +21,13 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/balancer"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/clock"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/routingrecord"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/inventory"
 )
 
 // HBEP-5, Request path, The routing record (amended 2026-12-29, #834): "The front publishes its view in the ConfigMap
@@ -43,18 +45,23 @@ const (
 	recordName = "hpcburst-front-routing"
 )
 
-// recFix is a router on the harness's fake clock with the record's writer over a fake clientset. The front does not
-// hold its Lease until hold is called.
+// recFix is a router on the harness's fake clock with the record's writer over a fake clientset. Unless a test gives the
+// writer a Lease keeper's check of the hold (newRecFixWith), the hold is the test's: the front does not hold its Lease
+// until hold is called.
 type recFix struct {
 	t        *testing.T
 	h        *harness
 	cs       *kubefake.Clientset
 	w        *recordWriter
 	run      string
+	held     atomic.Bool // the test's hold, when no keeper's is given
 	outcomes chan error
 	pokes    atomic.Int64 // the writes that fell due, counted as they fall due, on the clock's goroutine
 	logs     *syncBuffer
 }
+
+// heldFunc is the writer's check of the hold (leaseKeeper.heldContext).
+type heldFunc = func(context.Context) (context.Context, func(), string, bool)
 
 // emptyRecordConfigMap is the ConfigMap as the launcher creates it: no data.
 func emptyRecordConfigMap() *corev1.ConfigMap {
@@ -62,6 +69,13 @@ func emptyRecordConfigMap() *corev1.ConfigMap {
 }
 
 func newRecFix(t *testing.T, withConfigMap bool) *recFix {
+	t.Helper()
+	return newRecFixWith(t, withConfigMap, nil)
+}
+
+// newRecFixWith is newRecFix whose writer checks the hold with what held makes of the fixture (a keeper's heldContext);
+// nil is the test's own hold (recFix.hold).
+func newRecFixWith(t *testing.T, withConfigMap bool, held func(f *recFix) heldFunc) *recFix {
 	t.Helper()
 	h := newHarness(t, nil)
 	cs := kubefake.NewSimpleClientset()
@@ -71,7 +85,11 @@ func newRecFix(t *testing.T, withConfigMap bool) *recFix {
 		}
 	}
 	f := &recFix{t: t, h: h, cs: cs, run: newRunID(), outcomes: make(chan error, 64), logs: &syncBuffer{}}
-	f.w = newRecordWriter(cs, h.clk, slog.New(slog.NewTextHandler(f.logs, nil)), f.run, h.router.lease.held, h.router.routingEntries)
+	check := f.testHold
+	if held != nil {
+		check = held(f)
+	}
+	f.w = newRecordWriter(cs, h.clk, slog.New(slog.NewTextHandler(f.logs, nil)), check, h.router.routingEntries)
 	f.w.written = func(err error) { f.outcomes <- err }
 	f.w.onPoke = func() { f.pokes.Add(1) }
 	h.router.mu.Lock()
@@ -84,9 +102,18 @@ func newRecFix(t *testing.T, withConfigMap bool) *recFix {
 	return f
 }
 
-// hold makes the front hold its Lease, as the keeper does when it takes it: the Lease reference, then its word.
+// testHold is the test's own hold: held, with a context that only the write's end cancels, and the fixture's run ID.
+func (f *recFix) testHold(parent context.Context) (context.Context, func(), string, bool) {
+	if !f.held.Load() {
+		return nil, nil, "", false
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return ctx, cancel, f.run, true
+}
+
+// hold makes the front hold its Lease, as the keeper does when it takes it: the hold, then its word.
 func (f *recFix) hold() {
-	f.h.router.lease.set(true, "lease-uid")
+	f.held.Store(true)
 	f.w.taken()
 }
 
@@ -317,7 +344,12 @@ func TestTheRecordHoldsTheFirstReasonOfHBEP5sListForEachInstance(t *testing.T) {
 // run ID the keeper wrote on the Lease. While a renewal fails the front does not hold the Lease, and a change of the
 // view is not written; the renewal that holds it again writes at once, with the view of that moment.
 func TestTheRecordIsWrittenAtOnceWhenTheLeaseIsTakenAndOnlyWhileItIsHeld(t *testing.T) {
-	f := newRecFix(t, true)
+	kclk := clock.NewFake(t0) // the keeper's own clock, so its beats are told apart from the writer's timers
+	var kept *leaseKeeper
+	f := newRecFixWith(t, true, func(f *recFix) heldFunc {
+		kept = newLeaseKeeper(f.cs, kclk, &MemoryRecorder{}, f.h.router.lease, discardLog(), f.run)
+		return kept.heldContext
+	})
 	h := f.h
 	recWorld(h)
 	uid := recInstance(h, "md", "a", "p", instanceOpts{}, false, nil)
@@ -333,8 +365,7 @@ func TestTheRecordIsWrittenAtOnceWhenTheLeaseIsTakenAndOnlyWhileItIsHeld(t *test
 		}
 		return false, nil, nil
 	})
-	kclk := clock.NewFake(t0) // the keeper's own clock, so its beats are told apart from the writer's timers
-	k := newLeaseKeeper(f.cs, kclk, &MemoryRecorder{}, h.router.lease, discardLog(), f.run)
+	k := kept
 	k.onTake = f.w.taken
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -592,5 +623,279 @@ func TestRunWritesTheRecordWithTheRunIDOfItsLease(t *testing.T) {
 	}
 	if rec1 == rec2 {
 		t.Errorf("both starts drew the run ID %q", rec1)
+	}
+}
+
+// keeperFix is a recFix whose writer checks the hold of a real Lease keeper on the harness's own clock, driven beat by beat
+// by the test (beat), never by its loop. leases is the keeper's clientset: the writer's, or one of its own.
+func keeperFix(t *testing.T, ownLeases bool) (*recFix, *leaseKeeper, *kubefake.Clientset) {
+	t.Helper()
+	var k *leaseKeeper
+	var leases *kubefake.Clientset
+	f := newRecFixWith(t, true, func(f *recFix) heldFunc {
+		leases = f.cs
+		if ownLeases {
+			leases = kubefake.NewSimpleClientset()
+		}
+		k = newLeaseKeeper(leases, f.h.clk, &MemoryRecorder{}, f.h.router.lease, discardLog(), f.run)
+		return k.heldContext
+	})
+	k.onTake = f.w.taken
+	return f, k, leases
+}
+
+// switchable is a reactor that answers err while it is on, and passes the request on otherwise.
+type switchable struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (s *switchable) set(err error) { s.mu.Lock(); s.err = err; s.mu.Unlock() }
+
+func (s *switchable) react(clienttesting.Action) (bool, runtime.Object, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return true, nil, s.err
+	}
+	return false, nil, nil
+}
+
+func (f *recFix) leaseRun(leases *kubefake.Clientset) string {
+	f.t.Helper()
+	l, err := leases.CoordinationV1().Leases(recordNS).Get(context.Background(), "front", metav1.GetOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return l.Annotations[runAnnotation]
+}
+
+// inventoryRouting is what hpcburst inventory makes of the ConfigMap and the Lease the front left, at now: the lister of
+// internal/inventory over a client that holds those two objects as they are.
+func (f *recFix) inventoryRouting(leases *kubefake.Clientset, now time.Time) inventory.Fact {
+	f.t.Helper()
+	cm, err := f.cs.CoreV1().ConfigMaps(recordNS).Get(context.Background(), recordName, metav1.GetOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	l, err := leases.CoordinationV1().Leases(recordNS).Get(context.Background(), "front", metav1.GetOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	s := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{v1alpha1.AddToScheme, corev1.AddToScheme, coordinationv1.AddToScheme} {
+		if err := add(s); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	cm.ResourceVersion, l.ResourceVersion = "", ""
+	r := ctrlfake.NewClientBuilder().WithScheme(s).WithObjects(cm, l).Build()
+	inv, err := inventory.List(context.Background(), r, inventory.Options{Namespace: "ns"}, now)
+	if err != nil {
+		f.t.Fatalf("the inventory: %v", err)
+	}
+	return inv.RoutingRecord
+}
+
+// HBEP-5, Request path, The routing record, amended 2026-12-29 (#899): the run ID is drawn "at each start and at each
+// retake of its Lease after losing it". After a loss and a retake, the Lease carries a new ID from the write that retakes
+// it; while the record written before the loss is still there (here the next write fails), the inventory reads it as
+// another run's, "not known"; the next write carries the new ID, and the record is current again.
+func TestARetakeAfterALossDrawsANewRunIDAndTheRecordBeforeTheLossIsAnotherRuns(t *testing.T) {
+	f, k, leases := keeperFix(t, false)
+	h := f.h
+	recWorld(h)
+	uid := recInstance(h, "md", "a", "p", instanceOpts{}, false, nil)
+	h.apply()
+	leaseFail, mapFail := &switchable{}, &switchable{}
+	f.cs.PrependReactor("update", "leases", leaseFail.react)
+	f.cs.PrependReactor("update", "configmaps", mapFail.react)
+	ctx := context.Background()
+
+	k.beat(ctx) // the first take, at t0: the start's run ID
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.record(); r.Run != f.run || f.leaseRun(leases) != f.run {
+		t.Fatalf("after the first take the record's run ID is %q and the Lease's %q, want the start's %q", r.Run, f.leaseRun(leases), f.run)
+	}
+	if rr := f.inventoryRouting(leases, h.clk.Now()); rr.IsUnknown() {
+		t.Fatalf("the inventory says %v after the first write, want the record current", rr)
+	}
+
+	leaseFail.set(errors.New("the API server is away"))
+	h.clk.Advance(10 * time.Second)
+	k.beat(ctx) // the renewal fails: the Lease is lost
+	leaseFail.set(nil)
+	mapFail.set(errors.New("the API server is away"))
+	h.clk.Advance(10 * time.Second)
+	k.beat(ctx) // the retake, and its write at once, which fails
+	if err := f.outcome(); err == nil {
+		t.Fatal("the write after the retake succeeded, want it to fail here")
+	}
+	retaken := f.leaseRun(leases)
+	if retaken == f.run || len(retaken) != 32 {
+		t.Fatalf("after the retake the Lease carries the run ID %q, want a new one (the start's was %q)", retaken, f.run)
+	}
+	if r := f.record(); r.Run != f.run {
+		t.Fatalf("the record holds %q, want the one written before the loss, %q", r.Run, f.run)
+	}
+	rr := f.inventoryRouting(leases, h.clk.Now())
+	if !rr.IsUnknown() || !strings.Contains(rr.String(), "another run") {
+		t.Errorf("the inventory reads the record before the loss as %v, want not known: another run", rr)
+	}
+
+	mapFail.set(nil)
+	h.inst(uid).Status.Phase = v1alpha1.InstanceStarting
+	h.apply()
+	h.clk.Advance(routingrecord.Debounce)
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.record(); r.Run != retaken {
+		t.Errorf("the next record carries %q, want the retake's %q", r.Run, retaken)
+	}
+	if rr := f.inventoryRouting(leases, h.clk.Now()); rr.IsUnknown() {
+		t.Errorf("the inventory says %v after the retake's record, want it current", rr)
+	}
+}
+
+// The hold ends at the last take or renewal plus the Lease's 30 s, on the front's clock: while a renewal stalls, the
+// front writes until then and not after (#899, Carbon's major 3).
+func TestAStalledRenewalStopsTheWriterAtTheHoldsEnd(t *testing.T) {
+	f, k, leases := keeperFix(t, true) // the Lease's own clientset: the fake holds its lock while a reactor stalls
+	h := f.h
+	recWorld(h)
+	uid := recInstance(h, "md", "a", "p", instanceOpts{}, false, nil)
+	h.apply()
+	ctx := context.Background()
+	k.beat(ctx) // the take, at t0: held until t0 + 30 s
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	stalled := make(chan struct{})
+	leases.PrependReactor("update", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+		close(stalled)
+		<-release
+		return false, nil, nil
+	})
+	h.clk.Advance(10 * time.Second)
+	renewed := make(chan struct{})
+	go func() { defer close(renewed); k.beat(ctx) }() // the renewal at t0 + 10 s, which stalls
+	<-stalled
+
+	h.inst(uid).Status.Phase = v1alpha1.InstanceStarting
+	h.apply()
+	h.clk.Advance(routingrecord.Debounce) // t0 + 12 s: still held
+	if err := f.outcome(); err != nil {
+		t.Fatalf("the write inside the hold: %v", err)
+	}
+	updates := f.configMapWrites("update")
+	h.clk.Advance(30*time.Second - 12*time.Second) // t0 + 30 s: the hold has ended
+	h.inst(uid).Status.Phase = v1alpha1.InstanceReady
+	h.apply()
+	h.clk.Advance(routingrecord.Debounce)
+	if err := f.outcome(); !errors.Is(err, errNotHeld) {
+		t.Errorf("the write at %s, after the hold ended under a stalled renewal: %v, want none made", h.clk.Now().Sub(t0), err)
+	}
+	if n := f.configMapWrites("update"); n != updates {
+		t.Errorf("%d updates after the hold ended, want none", n-updates)
+	}
+	close(release)
+	<-renewed
+}
+
+// A Lease lost while a write is in flight cancels that write: the beat that loses it cancels the write's context, and the
+// update is not sent (with a real client the request is cut; the fake answers a cancelled context too, so the writer's own
+// check before the update is what shows it here).
+func TestALeaseLostDuringAWriteCancelsIt(t *testing.T) {
+	f, k, leases := keeperFix(t, true)
+	h := f.h
+	recWorld(h)
+	uid := recInstance(h, "md", "a", "p", instanceOpts{}, false, nil)
+	h.apply()
+	ctx := context.Background()
+	k.beat(ctx)
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	updates := f.configMapWrites("update")
+	var once sync.Once
+	leases.PrependReactor("update", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewConflict(coordinationv1.Resource("leases"), "front", errors.New("changed under the front"))
+	})
+	f.cs.PrependReactor("get", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() { k.beat(ctx) }) // the write has read the ConfigMap; meanwhile the renewal loses the Lease
+		return false, nil, nil
+	})
+	h.inst(uid).Status.Phase = v1alpha1.InstanceStarting
+	h.apply()
+	h.clk.Advance(routingrecord.Debounce)
+	if err := f.outcome(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the write during which the Lease was lost: %v, want it cancelled", err)
+	}
+	if n := f.configMapWrites("update"); n != updates {
+		t.Errorf("%d updates sent after the Lease was lost, want none", n-updates)
+	}
+}
+
+// The write's context ends when the hold does, on the front's clock: a write still in flight when the hold's end passes
+// sends no update.
+func TestAWriteInFlightWhenTheHoldEndsSendsNoUpdate(t *testing.T) {
+	f, k, _ := keeperFix(t, true)
+	h := f.h
+	recWorld(h)
+	uid := recInstance(h, "md", "a", "p", instanceOpts{}, false, nil)
+	h.apply()
+	k.beat(context.Background()) // held until t0 + 30 s
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	updates := f.configMapWrites("update")
+	var once sync.Once
+	f.cs.PrependReactor("get", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() { h.clk.Advance(time.Minute) }) // the read is answered after the hold has ended
+		return false, nil, nil
+	})
+	h.inst(uid).Status.Phase = v1alpha1.InstanceStarting
+	h.apply()
+	h.clk.Advance(routingrecord.Debounce) // t0 + 2 s: held when the write starts
+	if err := f.outcome(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the write in flight when the hold ended: %v, want it cancelled", err)
+	}
+	if n := f.configMapWrites("update"); n != updates {
+		t.Errorf("%d updates sent after the hold ended, want none", n-updates)
+	}
+}
+
+// "At least every 5 minutes", strictly: the refresh counts from the start of the last attempt, so a write that takes a
+// minute does not push the next one to six (#899).
+func TestTheRefreshCountsFromTheStartOfTheLastAttempt(t *testing.T) {
+	f := newRecFix(t, true)
+	h := f.h
+	recWorld(h)
+	recInstance(h, "md", "a", "p", instanceOpts{}, false, nil)
+	h.apply()
+	var once sync.Once
+	f.cs.PrependReactor("get", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() { h.clk.Advance(time.Minute) }) // the first write's read takes a minute
+		return false, nil, nil
+	})
+	f.hold() // the attempt starts at t0
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	pokes := f.pokes.Load()
+	h.clk.Advance(5*time.Minute - time.Minute - time.Nanosecond)
+	if n := f.pokes.Load(); n != pokes {
+		t.Fatalf("a write fell due before 5 minutes from the last attempt's start")
+	}
+	h.clk.Advance(time.Nanosecond) // t0 + 5 min
+	if n := f.pokes.Load(); n != pokes+1 {
+		t.Fatalf("no write fell due 5 minutes after the last attempt began (it ended a minute later)")
+	}
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
 	}
 }
