@@ -123,7 +123,7 @@ func (p *pass) targetOf(pv *providerView, o placeOpts, record bool) *placeTarget
 		p.at(until)
 		return nil
 	}
-	params, err := partitionSizingFor(pv, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit)
+	params, err := partitionSizingShare(pv, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit, p.md.Spec.Resources)
 	if err != nil {
 		if o.quiet || !record {
 			return nil
@@ -134,6 +134,12 @@ func (p *pass) targetOf(pv *providerView, o placeOpts, record bool) *placeTarget
 				p.sizingRefused = map[string]string{}
 			}
 			p.sizingRefused[pv.name] = u.msg
+			if u.hostShare {
+				if p.hostShareRefused == nil {
+					p.hostShareRefused = map[string]bool{}
+				}
+				p.hostShareRefused[pv.name] = true
+			}
 		} else {
 			p.degrade(v1alpha1.ReasonProviderUnavailable, "Provider %s: %v", pv.name, err)
 		}

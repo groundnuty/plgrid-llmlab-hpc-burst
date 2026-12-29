@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -382,6 +383,17 @@ type ModelDeploymentSpec struct {
 	//
 	// +optional
 	RetentionPolicy *RetentionPolicy `json:"retentionPolicy,omitempty"`
+
+	// Resources lowers the CPUs and memory per GPU the deployment's Allocations
+	// request, below its Provider's partition (beta; HBEP-4, open question 11;
+	// HBEP-7, Provisioning; #834). Each value set must be at most the
+	// partition's: a Provider whose partition gives less is refused for the
+	// deployment's new Allocations, and with no allowed Provider that fits the
+	// deployment is Degraded with SpecUnsupported. A value left out takes the
+	// partition's.
+	//
+	// +optional
+	Resources *HostShare `json:"resources,omitempty"`
 
 	// LeaseLimit is the longest time limit of the deployment's Allocations,
 	// when it is shorter than the partition's maxTime (HBEP-7, What the
@@ -778,6 +790,25 @@ type ProvenRetry struct {
 
 	// RecordedTime is when the mark was written.
 	RecordedTime metav1.Time `json:"recordedTime"`
+}
+
+// HostShare is a deployment's CPUs and memory per GPU, each at most its
+// Provider's partition's (HBEP-4, open question 11; HBEP-259's host share).
+//
+// +kubebuilder:validation:XValidation:rule="has(self.cpusPerGpu) || has(self.memPerGpu)",message="resources sets cpusPerGpu, memPerGpu or both: an empty resources lowers nothing"
+type HostShare struct {
+	// CPUsPerGPU is the CPUs per GPU, at most the partition's cpusPerGpu.
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4096
+	CPUsPerGPU *int32 `json:"cpusPerGpu,omitempty"`
+
+	// MemPerGPU is the memory per GPU, at most the partition's memPerGpu.
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).isGreaterThan(quantity('0'))",message="resources.memPerGpu must be positive"
+	MemPerGPU *resource.Quantity `json:"memPerGpu,omitempty"`
 }
 
 // ModelDeploymentStatus is the observed state of a ModelDeployment.

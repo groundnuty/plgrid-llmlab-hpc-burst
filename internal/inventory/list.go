@@ -117,6 +117,7 @@ func List(ctx context.Context, c client.Reader, o Options, now time.Time) (*Inve
 		}
 		row := deploymentRow(md, uses[key(md.Namespace, md.Name)])
 		row.EligibleInstances = rt.eligible(md)
+		row.HostShare = hostShareFact(md, provs.Items, profs.Items)
 		inv.ModelDeployments = append(inv.ModelDeployments, row)
 	}
 	for i := range insts.Items {
@@ -337,4 +338,56 @@ func operationRow(op *v1alpha1.Operation) OperationRow {
 		row.PlanID = Text(op.Status.Plan.ID)
 	}
 	return row
+}
+
+// hostShareFact judges a deployment's spec.resources against each of its allowed Providers' partitions, by the
+// controller's own rule (v1alpha1.HostShareFits), so the inventory and the controller can't disagree. Nil without
+// spec.resources.
+func hostShareFact(md *v1alpha1.ModelDeployment, provs []v1alpha1.Provider, profs []v1alpha1.PlatformProfile) *HostShareFact {
+	share := md.Spec.Resources
+	if share == nil || md.Spec.Source.Served == nil {
+		return nil // a managed deployment's spec.resources sizes nothing: the controller ignores it
+	}
+	f := &HostShareFact{CPUsPerGPU: share.CPUsPerGPU, Fits: []string{}, FitsNot: []string{}}
+	if share.MemPerGPU != nil {
+		f.MemPerGPU = share.MemPerGPU.String()
+	}
+	names, err := v1alpha1.SelectedProviderNames(md.Spec.Providers, provs)
+	if err != nil {
+		return f
+	}
+	for _, n := range names {
+		i := slices.IndexFunc(provs, func(p v1alpha1.Provider) bool { return p.Name == n })
+		if i < 0 {
+			f.NotKnown = append(f.NotKnown, n)
+			continue
+		}
+		j := slices.IndexFunc(profs, func(p v1alpha1.PlatformProfile) bool { return p.Name == provs[i].Spec.PlatformProfileRef.Name })
+		if j < 0 {
+			f.NotKnown = append(f.NotKnown, n)
+			continue
+		}
+		switch profs[j].Spec.ProviderKind {
+		case v1alpha1.PlatformManaged:
+			continue // a served deployment ignores managed Providers (HBEP-7, step 1), as the controller does
+		case v1alpha1.PlatformBatch:
+		default:
+			f.NotKnown = append(f.NotKnown, n) // not a batch profile: the controller's ProviderUnavailable
+			continue
+		}
+		part, err := v1alpha1.AllowedPartition(&provs[i], &profs[j])
+		if err != nil {
+			f.NotKnown = append(f.NotKnown, n)
+			continue
+		}
+		if ok, _ := v1alpha1.HostShareFits(part, share); ok {
+			f.Fits = append(f.Fits, n)
+		} else {
+			f.FitsNot = append(f.FitsNot, n)
+		}
+	}
+	slices.Sort(f.Fits)
+	slices.Sort(f.FitsNot)
+	slices.Sort(f.NotKnown)
+	return f
 }
