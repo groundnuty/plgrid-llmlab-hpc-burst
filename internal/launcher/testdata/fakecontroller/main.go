@@ -27,7 +27,8 @@
 //	              statuses (200, 500, and 404 for an unknown check) and bodies are its.
 //	no-health     the process serves nothing
 //	listen-tcp    one host:port per line: the process also listens there (TCP), and serves
-//	              /healthz there too
+//	              /healthz there too; a GET /v1/models with no key there is answered with the code
+//	              in models-code (default 401), as a front's client port answers it
 //	listen-udp    one host:port per line: the process also binds a UDP socket there; after
 //	              binding every extra socket it writes extra-bound-<pid>, holding their addresses
 //
@@ -395,13 +396,25 @@ func bindExtra(dir string, pid int, ctl func(string) (string, bool)) {
 	if !okT && !okU {
 		return
 	}
+	models := http.StatusUnauthorized
+	if c, ok := ctl("models-code"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(c)); err == nil {
+			models = n
+		}
+	}
 	for _, a := range strings.Fields(tcp) {
 		l, err := net.Listen("tcp", a)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "fakecontroller:", err)
 			os.Exit(1)
 		}
-		go http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+		go http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" && r.Header.Get("Authorization") == "" {
+				w.WriteHeader(models)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
 		bound = append(bound, "tcp "+l.Addr().String())
 	}
 	for _, a := range strings.Fields(udp) {

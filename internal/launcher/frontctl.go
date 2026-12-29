@@ -333,7 +333,21 @@ func ReloadFrontKeys(ctx context.Context, o ReloadOptions) ReloadResult {
 		return r
 	}
 	// ownKeys reads /healthz's keys and keeps them only while the held front runs and holds the address.
+	// The address is checked before the read and after it, as status checks its reads: a listener that answered
+	// and let go of the address before the held front took it is never taken for the front.
 	ownKeys := func() (*FrontKeys, bool, error) {
+		owned := func() error {
+			if own, oerr := addrOwned(f.h, addr); oerr != nil || !own {
+				return fmt.Errorf("pid %d did not hold %s", f.h.rec.PID, addr)
+			}
+			return nil
+		}
+		if exited, _ := f.h.exited(); exited {
+			return nil, true, nil
+		}
+		if err := owned(); err != nil {
+			return nil, false, err
+		}
 		k, err := readFrontKeys(addr)
 		if exited, _ := f.h.exited(); exited {
 			return nil, true, nil
@@ -341,8 +355,8 @@ func ReloadFrontKeys(ctx context.Context, o ReloadOptions) ReloadResult {
 		if err != nil {
 			return nil, false, err
 		}
-		if own, oerr := addrOwned(f.h, addr); oerr != nil || !own {
-			return nil, false, fmt.Errorf("pid %d did not hold %s when it answered", f.h.rec.PID, addr)
+		if err := owned(); err != nil {
+			return nil, false, err
 		}
 		return k, false, nil
 	}
@@ -563,26 +577,16 @@ func RestartFront(ctx context.Context, o RestartFrontOptions) RestartFrontReport
 					continue
 				}
 				cameBack, rep.NewPID = true, e.Proc.PID
-				// Every answer is the new front's: it holds its /healthz address when it answers, and still runs
-				// after the keyless probe, so another process on those ports is never taken for it.
-				ok, w := frontHealthy(e.Health)
-				if ok {
-					if own, oerr := addrOwned(nh, e.Health); oerr != nil || !own {
-						ok, w = false, fmt.Sprintf("pid %d did not hold %s when it answered", e.Proc.PID, e.Health)
-					}
-				}
-				if !ok {
-					nh.Close()
-					why = w
-					continue
-				}
-				code, perr := keylessProbe(o.ClientAddr, st.FrontRun.Config)
-				exited, _ := nh.exited()
+				// Every answer is the new front's: it holds its /healthz address before and after that answer, and
+				// its client port before and after the keyless probe, and still runs after both, so another process
+				// on those ports, or one that let go of them, is never taken for it.
+				w := newFrontAnswers(nh, e.Proc.PID, e.Health, o.ClientAddr, st.FrontRun.Config)
 				nh.Close()
-				if exited {
-					why = fmt.Sprintf("the new front (pid %d) exited during its keyless probe", e.Proc.PID)
+				if w.why != "" {
+					why = w.why
 					continue
 				}
+				code, perr := w.code, w.err
 				switch {
 				case perr != nil:
 					why = perr.Error()
@@ -711,4 +715,63 @@ func FrontRunning(stateDir string) (running, known bool, why string) {
 	}
 	f.h.Close()
 	return true, true, ""
+}
+
+// frontAnswers is what restart front read of the new front: the keyless probe's answer, or why the new front's
+// answers could not yet be taken as its own.
+type frontAnswers struct {
+	code int
+	err  error
+	why  string
+}
+
+// newFrontAnswers reads the new front's /healthz and makes the keyless probe, each only while the held process runs
+// and holds the address it is read on, checked before and after the read.
+func newFrontAnswers(nh *procHandle, pid int, health string, clientAddr func(string) (string, error), config string) frontAnswers {
+	holds := func() string {
+		if exited, _ := nh.exited(); exited {
+			return fmt.Sprintf("the new front (pid %d) exited", pid)
+		}
+		if own, err := addrOwned(nh, health); err != nil || !own {
+			return fmt.Sprintf("pid %d did not hold %s", pid, health)
+		}
+		return ""
+	}
+	if w := holds(); w != "" {
+		return frontAnswers{why: w}
+	}
+	if ok, w := frontHealthy(health); !ok {
+		return frontAnswers{why: w}
+	}
+	if w := holds(); w != "" {
+		return frontAnswers{why: w}
+	}
+	if clientAddr == nil {
+		return frontAnswers{err: errors.New("no reader of the front's configuration was given, so its client address is unknown")}
+	}
+	addr, err := clientAddr(config)
+	if err != nil {
+		return frontAnswers{err: fmt.Errorf("the front's client address, from %s: %w", config, err)}
+	}
+	port := 0
+	if _, p, perr := net.SplitHostPort(addr); perr == nil {
+		port, _ = strconv.Atoi(p)
+	}
+	clientHeld := func() string {
+		if own, oerr := portOwned(nh, port); oerr != nil || !own {
+			return fmt.Sprintf("pid %d did not hold the client port %d", pid, port)
+		}
+		return ""
+	}
+	if w := clientHeld(); w != "" {
+		return frontAnswers{why: w}
+	}
+	code, perr := KeylessProbe(addr)
+	if w := holds(); w != "" {
+		return frontAnswers{why: w}
+	}
+	if w := clientHeld(); w != "" {
+		return frontAnswers{why: w}
+	}
+	return frontAnswers{code: code, err: perr}
 }

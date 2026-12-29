@@ -268,6 +268,10 @@ func (k *keysRun) revoke(ctx context.Context, found launcher.FrontConfigFound, k
 	return k.reloadAfter(ctx, found, read.SHA256, nil)
 }
 
+// minImportedKeyLen is the fewest characters an imported key may have (HBEP-10, Client keys and the front's
+// restart): an issued key has 64.
+const minImportedKeyLen = 32
+
 func (k *keysRun) issue(ctx context.Context, found launcher.FrontConfigFound, keysFile, id, out, keyFile string) int {
 	var f front.ClientKeysFile
 	keys, _, err := front.LoadClientKeys(keysFile)
@@ -288,6 +292,12 @@ func (k *keysRun) issue(ctx context.Context, found launcher.FrontConfigFound, ke
 	if keyFile != "" {
 		if key, err = front.ReadClientKeyFile(keyFile); err != nil {
 			return k.fail(exitFail, "%v", err)
+		}
+		// /healthz publishes the keys file's sha256 on loopback, which every local user can reach while the file is
+		// mode 600: a short key could be guessed from that digest (the science agent's ruling of 29 Dec 2026).
+		if len(key) < minImportedKeyLen {
+			return k.fail(exitFail, "the key in %s has %d characters, fewer than %d: a short key can be guessed from the sha256 of the keys file that /healthz publishes on loopback, which every local user can reach; nothing was changed",
+				keyFile, len(key), minImportedKeyLen)
 		}
 	} else {
 		b := make([]byte, 32)

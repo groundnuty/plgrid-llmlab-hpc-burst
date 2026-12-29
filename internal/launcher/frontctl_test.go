@@ -7,6 +7,7 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -99,6 +101,43 @@ func TestResolveKeysFileAndProbeAddr(t *testing.T) {
 }
 
 // clientStub answers GET /v1/models with code, standing in for the front's client port.
+// newFrontClient steers the next front the supervisor starts to listen, as its client port, on a loopback port the
+// kernel chooses (so no other process can hold it), and to answer a keyless GET /v1/models there with code. It
+// returns restart front's ClientAddr: the address the newest front recorded binding, so the probe reaches the new
+// front's own client port, which restart front checks the new front holds.
+func (f *ctlFixture) newFrontClient(code int) func(string) (string, error) {
+	f.t.Helper()
+	f.steer("models-code", strconv.Itoa(code))
+	f.steer("listen-tcp", "127.0.0.1:0")
+	f.t.Cleanup(func() { f.unsteer("listen-tcp"); f.unsteer("models-code") })
+	return func(string) (string, error) {
+		files, _ := filepath.Glob(filepath.Join(f.ctl, "extra-bound-*"))
+		var newest string
+		var at time.Time
+		for _, p := range files {
+			if strings.HasSuffix(p, ".tmp") {
+				continue
+			}
+			if st, err := os.Stat(p); err == nil && st.ModTime().After(at) {
+				newest, at = p, st.ModTime()
+			}
+		}
+		if newest == "" {
+			return "", errors.New("no front has recorded its client port yet")
+		}
+		var bound []string
+		if b, err := os.ReadFile(newest); err != nil || json.Unmarshal(b, &bound) != nil {
+			return "", errors.New("the front's record of its bound ports cannot be read: " + newest)
+		}
+		for _, l := range bound {
+			if a, ok := strings.CutPrefix(l, "tcp "); ok {
+				return a, nil
+			}
+		}
+		return "", errors.New(newest + " names no TCP address")
+	}
+}
+
 func clientStub(t *testing.T, code int) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -286,11 +325,13 @@ func TestRestartFrontRestartsTheSupervisedFront(t *testing.T) {
 	f := frontFixture(t)
 	old := f.frontUp()
 	var checked FrontStart
+	client := f.newFrontClient(http.StatusUnauthorized)
 	rep := RestartFront(context.Background(), RestartFrontOptions{StateDir: f.l.dir, Grace: 5 * time.Second, Wait: 30 * time.Second,
 		Check:      func(s FrontStart) error { checked = s; return nil },
-		ClientAddr: func(string) (string, error) { return clientStub(t, http.StatusUnauthorized), nil }})
+		ClientAddr: client})
 	if rep.Outcome != RestartDone || rep.OldPID != old.Proc.PID || rep.NewPID == 0 || rep.NewPID == old.Proc.PID || rep.Killed || rep.Probe != 401 {
-		t.Fatalf("restart: %+v", rep)
+		b, _ := os.ReadFile(f.l.childLog(frontEntryName))
+		t.Fatalf("restart: %+v\nthe front's log:\n%s", rep, b)
 	}
 	if checked.Config != f.st.FrontRun.Config || checked.StateDir != f.l.dir || checked.PortBase != f.st.Ports.Base() {
 		t.Errorf("the checks were run on %+v", checked)
@@ -318,8 +359,9 @@ func TestRestartFrontKillsAFrontThatOutlivesItsGrace(t *testing.T) {
 	})
 	awaitHealthy(t, f.st.Ports.FrontHealthAddr())
 	f.unsteer("ignore-term")
+	client := f.newFrontClient(http.StatusUnauthorized)
 	rep := RestartFront(context.Background(), RestartFrontOptions{StateDir: f.l.dir, Grace: time.Second, Wait: 30 * time.Second, Check: okCheck,
-		ClientAddr: func(string) (string, error) { return clientStub(t, http.StatusUnauthorized), nil }})
+		ClientAddr: client})
 	if rep.Outcome != RestartDone || !rep.Killed || rep.OldPID != stubborn.Proc.PID {
 		t.Fatalf("restart: %+v", rep)
 	}
@@ -345,8 +387,9 @@ func TestRestartFrontInterruptedWithinItsGraceKillsNothing(t *testing.T) {
 	awaitHealthy(t, f.st.Ports.FrontHealthAddr())
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	client := f.newFrontClient(http.StatusUnauthorized)
 	rep := RestartFront(ctx, RestartFrontOptions{StateDir: f.l.dir, Grace: time.Minute, Wait: 30 * time.Second, Check: okCheck,
-		ClientAddr: func(string) (string, error) { return clientStub(t, http.StatusUnauthorized), nil }})
+		ClientAddr: client})
 	if rep.Outcome != RestartUnknown || rep.Killed || !strings.Contains(rep.Detail, "it was not killed") {
 		t.Fatalf("an interrupted restart: %+v", rep)
 	}
@@ -395,6 +438,20 @@ func TestReloadTrustsOnlyTheHeldFrontsAnswer(t *testing.T) {
 	}
 }
 
+// TestRestartFrontTakesNoProbeAnswerFromAnotherProcess: a keyless probe answered on the client address by another
+// process than the new front (here the test's own stub, which holds the port while the new front does not) is never
+// taken for the front's: the restart does not report the front back.
+func TestRestartFrontTakesNoProbeAnswerFromAnotherProcess(t *testing.T) {
+	f := frontFixture(t)
+	f.frontUp()
+	stub := clientStub(t, http.StatusUnauthorized)
+	rep := RestartFront(context.Background(), RestartFrontOptions{StateDir: f.l.dir, Grace: 5 * time.Second, Wait: 5 * time.Second, Check: okCheck,
+		ClientAddr: func(string) (string, error) { return stub, nil }})
+	if rep.Outcome == RestartDone || !strings.Contains(rep.Detail, "did not hold the client port") {
+		t.Fatalf("a restart judged on another process's answer: %+v", rep)
+	}
+}
+
 // TestRestartFrontReportsAFrontThatCrashesAtStart: the supervisor's record shows the new front exited again
 // after the command's signal: exit 1, naming that last exit.
 func TestRestartFrontReportsAFrontThatCrashesAtStart(t *testing.T) {
@@ -402,8 +459,9 @@ func TestRestartFrontReportsAFrontThatCrashesAtStart(t *testing.T) {
 	f.frontUp()
 	f.steer("always-exit", "7")
 	t.Cleanup(func() { f.unsteer("always-exit") })
+	client := f.newFrontClient(http.StatusUnauthorized)
 	rep := RestartFront(context.Background(), RestartFrontOptions{StateDir: f.l.dir, Grace: 5 * time.Second, Wait: 30 * time.Second, Check: okCheck,
-		ClientAddr: func(string) (string, error) { return clientStub(t, http.StatusUnauthorized), nil }})
+		ClientAddr: client})
 	if rep.Outcome != RestartFailed || rep.LastExit == nil || rep.LastExit.Code != 7 || !strings.Contains(rep.Detail, "crashes at start") || !strings.Contains(rep.Detail, "exit status 7") {
 		t.Fatalf("restart: %+v", rep)
 	}
@@ -414,8 +472,9 @@ func TestRestartFrontReportsAFrontThatCrashesAtStart(t *testing.T) {
 func TestRestartFrontReportsAFrontWhoseKeysAreNotEnforced(t *testing.T) {
 	f := frontFixture(t)
 	f.frontUp()
+	client := f.newFrontClient(http.StatusOK)
 	rep := RestartFront(context.Background(), RestartFrontOptions{StateDir: f.l.dir, Grace: 5 * time.Second, Wait: 30 * time.Second, Check: okCheck,
-		ClientAddr: func(string) (string, error) { return clientStub(t, http.StatusOK), nil }})
+		ClientAddr: client})
 	if rep.Outcome != RestartFailed || rep.Probe != 200 || !strings.Contains(rep.Detail, "not enforced") {
 		t.Fatalf("restart: %+v", rep)
 	}

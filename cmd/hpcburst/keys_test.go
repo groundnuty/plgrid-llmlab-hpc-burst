@@ -147,7 +147,7 @@ func TestKeysEditTheFileWithoutAFront(t *testing.T) {
 	}
 	// The operator's own key.
 	own := filepath.Join(e.work, "own.key")
-	bobKey := "Operator-Own_Key.0f3e~bob"
+	bobKey := "Operator-Own_Key.0f3e~bob-7c1a9d2e4b6f"
 	writeKeyFile(t, own, bobKey+"\n", 0o600)
 	if r := e.run("issue", "bob-3d9", "--key-file", own); r.code != exitStopped {
 		t.Fatalf("issue --key-file: exit %d, %q %q", r.code, r.out, r.err)
@@ -267,7 +267,7 @@ func TestKeysUsageErrors(t *testing.T) {
 // printable ASCII with no space; each refusal names the problem, never the key, and changes nothing.
 func TestKeysImportChecksTheKeyFile(t *testing.T) {
 	e := newKeysEnv(t, "")
-	const secret = "imported-secret-5b7d"
+	const secret = "imported-secret-5b7d-91c3e0a8f6d2b4"
 	link := filepath.Join(e.work, "link.key")
 	good := filepath.Join(e.work, "good.key")
 	writeKeyFile(t, good, secret+"\n", 0o600)
@@ -282,7 +282,8 @@ func TestKeysImportChecksTheKeyFile(t *testing.T) {
 	}{
 		"mode 644":       {secret + "\n", 0o644, "", "want 0600"},
 		"two lines":      {secret + "\n" + secret + "x\n", 0o600, "", "more than one line"},
-		"a space":        {"imported secret 5b7d\n", 0o600, "", "space"},
+		"a space":        {"imported secret 5b7d-91c3e0a8f6d2b4\n", 0o600, "", "space"},
+		"31 characters":  {strings.Repeat("k", 31) + "\n", 0o600, "", "fewer than 32: a short key can be guessed"},
 		"a control byte": {"imported\tsecret\n", 0o600, "", "control"},
 		"not ASCII":      {"imported-sécret\n", 0o600, "", "not ASCII"},
 		"empty":          {"\n", 0o600, "", "holds no key"},
