@@ -21,6 +21,9 @@ const RestoreRecordName = "restored.json"
 type RestoreRecord struct {
 	RestoredAt time.Time `json:"restoredAt"`
 	Backup     string    `json:"backup"`
+	// StackIDRecorded says the backup recorded a stack id (stackid.go). A record written before the marker reads
+	// false: hpcburst can-submit then keeps a job marked with another id, submitted before the restore, UNKNOWN.
+	StackIDRecorded bool `json:"stackIDRecorded,omitempty"`
 }
 
 // writeRestoreRecord writes the record into the state directory, mode 600, in one rename. A later restore replaces

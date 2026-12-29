@@ -93,6 +93,12 @@ func TestSubmitLineWordsAndOrder(t *testing.T) {
 			"--parsable", "--job-name=hb-example-0123456789ab", "--no-requeue", "--hold", "--partition=example-gpu",
 			"--account=example-account", "--time=2880", "--nodes=1", "--gres=gpu:2", "--cpus-per-task=16", "--mem=98304M",
 			"--output="+dir+"/job.out", "--error="+dir+"/job.err")},
+		// The stack's marker comes right after the job name (stable; HBEP-4, The Slurm dialect); with no stack id the line
+		// is the one above, word for word.
+		{"the stack's marker", func(s *submission) { s.stackID = "0123456789ab" }, words(
+			"--parsable", "--job-name=hb-example-0123456789ab", "--comment=hpcburst:0123456789ab", "--no-requeue", "--hold",
+			"--partition=example-gpu", "--account=example-account", "--time=2880", "--nodes=1", "--gres=gpu:2",
+			"--cpus-per-task=16", "--mem=98304M", "--output="+dir+"/job.out", "--error="+dir+"/job.err")},
 		{"not held", func(s *submission) { s.hold = false }, words(
 			"--parsable", "--job-name=hb-example-0123456789ab", "--no-requeue", "--partition=example-gpu",
 			"--account=example-account", "--time=2880", "--nodes=1", "--gres=gpu:2", "--cpus-per-task=16", "--mem=98304M",

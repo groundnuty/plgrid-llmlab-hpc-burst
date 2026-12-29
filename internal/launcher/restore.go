@@ -93,6 +93,16 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The stack id, checked before anything changes (stackid.go): an unreadable or malformed one refuses, and so does
+	// a backup that recorded another stack's id. A backup that recorded none (taken before the marker) changes nothing.
+	localID, err := l.readStackID()
+	if err != nil {
+		return nil, fmt.Errorf("nothing was restored: %w", err)
+	}
+	if info.StackID != "" && localID != "" && info.StackID != localID {
+		return nil, fmt.Errorf("nothing was restored: the backup %s is of the stack %s, and %s is the stack %s; restore into an empty state directory instead",
+			src, info.StackID, l.dir, localID)
+	}
 
 	// Move the current store aside rather than copy over it: a write-ahead log the later release
 	// left next to state.db would otherwise be replayed onto the restored file.
@@ -150,8 +160,15 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	if o.Now != nil {
 		now = o.Now
 	}
-	if err := writeRestoreRecord(l.dir, RestoreRecord{RestoredAt: now().UTC(), Backup: src}); err != nil {
+	if err := writeRestoreRecord(l.dir, RestoreRecord{RestoredAt: now().UTC(), Backup: src, StackIDRecorded: info.StackID != ""}); err != nil {
 		return rep, fmt.Errorf("the API store is restored, but the restore record was not written, so hpcburst can-submit cannot know of the restore: %w", err)
+	}
+	// A recovery into a state directory without a stack id keeps the backup's, once the store is restored, so a
+	// restore that fails midway writes none.
+	if info.StackID != "" && localID == "" {
+		if err := l.writeStackID(info.StackID); err != nil {
+			return rep, fmt.Errorf("the API store is restored, but the backup's stack id was not written: %w", err)
+		}
 	}
 	logf(o.Log, "restored the store of k3s %s from %s", info.Version, src)
 	if rep.Replaced != "" {

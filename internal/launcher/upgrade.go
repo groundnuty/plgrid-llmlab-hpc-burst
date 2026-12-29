@@ -91,6 +91,11 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: %w", err)
 		}
 	}
+	// An existing stack id that cannot be read, or is malformed, is a refusal; a new one is written only before the
+	// host is replaced, after every refusal (stackid.go).
+	if _, err := l.readStackID(); err != nil {
+		return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: %w", err)
+	}
 	sv, err := l.loadStoreVersion()
 	if err != nil {
 		return nil, err
@@ -155,6 +160,11 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 		return nil, fmt.Errorf("snapshot of the objects before the upgrade: %w", err)
 	}
 	logf(o.Log, "upgrading %s to %s: %d objects recorded", st.Version, bin.Version, len(before))
+	// The stack id, before the backup, which records it: a state directory whose first up came before the marker gets
+	// its id here (stackid.go).
+	if _, err := l.ensureStackID(); err != nil {
+		return nil, err
+	}
 
 	nst, backup, stopDur, readyAt, err := replaceHost(ctx, l, st, bin, realHost{}, o.Grace, o.ReadyTimeout, o.Log)
 	if err != nil {
@@ -315,6 +325,9 @@ type backupInfo struct {
 	Version string    `json:"version"` // the k3s release that wrote the store
 	TakenAt time.Time `json:"taken_at"`
 	Files   []string  `json:"files"`
+	// StackID is the state directory's stack id when the backup was taken, "" in a backup taken before the marker
+	// (stackid.go); restore writes or checks it.
+	StackID string `json:"stack_id,omitempty"`
 }
 
 const backupInfoFile = "backup.json"
@@ -335,6 +348,11 @@ func backupStore(l layout, version string) (string, error) {
 		return "", err
 	}
 	info := backupInfo{Version: version, TakenAt: time.Now().UTC()}
+	id, err := l.readStackID()
+	if err != nil {
+		return "", err
+	}
+	info.StackID = id
 	for _, e := range ents {
 		if !e.Type().IsRegular() {
 			continue
