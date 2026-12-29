@@ -11,6 +11,7 @@
 //	hpcburst accounting [flags] total the billed units of the accounting records and the live Allocations per grant
 //	hpcburst can-submit [flags] say whether anything of the stack can still submit a job or still holds one (exit 0 safe, 1 unsafe, 3 unknown)
 //	hpcburst staging list|prune [flags] what each cluster Provider's staging directory holds; prune what no given stack uses (a plan, then --confirm)
+//	hpcburst logs prune --older-than D [--audit]   remove rotated process logs older than D; with --audit, rotated audit files past the grant's end, after the count is typed at a terminal
 //	hpcburst scale|end|release   create an Operation that lowers capacity, show its plan, and ask to confirm it
 //	hpcburst confirm|approve OPERATION --plan ID   confirm a plan as its owner, or approve it as an approver
 //	hpcburst approvals|operation   list what the caller may approve, or show an Operation's plan and report
@@ -102,6 +103,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdCanSubmit(ctx, args[1:], stdout, stderr)
 	case "staging":
 		return cmdStaging(ctx, args[1:], stdout, stderr)
+	case "logs":
+		return cmdLogs(ctx, args[1:], stdout, stderr)
 	case "scale":
 		return cmdAgent(ctx, args, stdout, stderr)
 	case "end":
