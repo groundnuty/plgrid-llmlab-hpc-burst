@@ -26,11 +26,13 @@ type shell struct {
 	// outlives the lock, is bound by them (srun.go).
 	ctx     context.Context
 	timeout time.Duration
-	now     time.Time
-	umask   fs.FileMode
-	stdin   []byte
-	stdout  bytes.Buffer
-	stderr  bytes.Buffer
+	// exited is set by "exit N" in a line sh -c runs, which then ends.
+	exited bool
+	now    time.Time
+	umask  fs.FileMode
+	stdin  []byte
+	stdout bytes.Buffer
+	stderr bytes.Buffer
 	// runErr is a runner error that a command decided on after it had done
 	// its work (a lost sbatch reply); the line then returns it with no result.
 	runErr error
@@ -62,6 +64,16 @@ var commands = map[string]command{
 	"mv":        (*shell).mv,
 	"rm":        (*shell).rm,
 	"test":      (*shell).test,
+	"find":      (*shell).find,
+	"du":        (*shell).du,
+}
+
+// The two commands that run other commands, flock and sh -c, are added at init: in the table's literal they would
+// refer to it through shell.run, an initialization cycle.
+func init() {
+	commands["flock"] = (*shell).flock
+	commands["sh"] = (*shell).shC
+	commands["exit"] = (*shell).exit
 }
 
 // execLine runs the commands of one line with mu held (srun lets go of it
@@ -88,8 +100,9 @@ func (p *Platform) execLine(ctx context.Context, s *Session, cmds []simpleCmd, c
 	return slurm.Result{Stdout: sh.stdout.Bytes(), Stderr: sh.stderr.Bytes(), ExitCode: code}, nil
 }
 
-// run dispatches one simple command.
+// run dispatches one simple command, its command substitutions run first (expandWords).
 func (sh *shell) run(c simpleCmd) int {
+	c.words = sh.expandWords(c.words)
 	if c.redirected {
 		return sh.cat(c)
 	}

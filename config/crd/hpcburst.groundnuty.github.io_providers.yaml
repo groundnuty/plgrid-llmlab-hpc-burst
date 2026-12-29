@@ -226,6 +226,13 @@ spec:
                 - message: 'stagingDir must not contain a ''..'' segment: agent.json
                     refuses one (agentapi.AgentConfig)'
                   rule: '!self.split(''/'').exists(s, s == ''..'')'
+              stagingShared:
+                description: |-
+                  StagingShared says that another framework stack is known to share this Provider's staging directory (HBEP-4,
+                  Provider settings; HBEP-11, What is staged; #834). `hpcburst staging prune` then refuses the Provider outright,
+                  and `list` still lists it: this stack can't read the other stack's API, so items it uses with no live Allocation
+                  would look unused. Sharing stacks coordinate by hand. Default false. It changes nothing the controllers do.
+                type: boolean
             required:
             - platformProfileRef
             type: object

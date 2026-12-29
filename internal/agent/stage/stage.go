@@ -99,6 +99,7 @@ import (
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/agent"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
 // DefaultHubEndpoint is the Hugging Face Hub.
@@ -203,8 +204,8 @@ var (
 	// imageForm is a repository without a tag or digest, the characters a
 	// registry reference uses.
 	imageForm = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]*[a-z0-9]$`)
-	repoForm  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	revForm   = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	repoForm  = agentapi.CheckpointRepositoryForm
+	revForm   = agentapi.CheckpointRevisionForm
 	sumForm   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 

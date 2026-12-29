@@ -77,6 +77,14 @@ type ProviderSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!self.split('/').exists(s, s == '..')",message="stagingDir must not contain a '..' segment: agent.json refuses one (agentapi.AgentConfig)"
 	StagingDir string `json:"stagingDir,omitempty"`
 
+	// StagingShared says that another framework stack is known to share this Provider's staging directory (HBEP-4,
+	// Provider settings; HBEP-11, What is staged; #834). `hpcburst staging prune` then refuses the Provider outright,
+	// and `list` still lists it: this stack can't read the other stack's API, so items it uses with no live Allocation
+	// would look unused. Sharing stacks coordinate by hand. Default false. It changes nothing the controllers do.
+	//
+	// +optional
+	StagingShared bool `json:"stagingShared,omitempty"`
+
 	// CredentialsRef refers to the provider's credentials: a mode-600 file on
 	// the control-plane host, or a Secret. The API never holds credentials.
 	//
