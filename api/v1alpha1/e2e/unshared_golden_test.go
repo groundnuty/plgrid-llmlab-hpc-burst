@@ -199,8 +199,9 @@ func setField(t *testing.T, u *unstructured.Unstructured, value any, path ...str
 // TestUnsharedDeploymentsAreAdmittedAsOnMain: a deployment without a share is admitted with each value that phase 1
 // refuses only for a deployment with one (HBEP-259, Phase 1, The declaration, Validation at admission): a cap in its
 // flags, more than one GPU per Instance, several workers, several Instances, hedging and over-allocation by their
-// defaults or written, a serving window, releaseWhenUnusable, no resources or resources with one value. Main admits
-// every one, and so must every build after it.
+// defaults or written, a serving window, releaseWhenUnusable, no resources or resources with one value, a managed
+// catalog entry; and an update of a deployment without a share. Main admits every one, and so must every build after
+// it.
 func TestUnsharedDeploymentsAreAdmittedAsOnMain(t *testing.T) {
 	ns := newNamespace(t)
 	for _, tc := range []struct {
@@ -242,6 +243,10 @@ func TestUnsharedDeploymentsAreAdmittedAsOnMain(t *testing.T) {
 			setField(t, u, map[string]any{"mode": "Keep", "releaseWhenUnusable": true}, "spec", "retentionPolicy")
 			setField(t, u, map[string]any{"cpusPerGpu": int64(4)}, "spec", "resources")
 		}},
+		{"a managed catalog entry", func(u *unstructured.Unstructured) {
+			setField(t, u, map[string]any{"managed": map[string]any{"platform": "example-managed", "catalogName": "example-27b"}}, "spec", "source")
+			unstructured.RemoveNestedField(u.Object, "spec", "workload")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u := fromYAML(t, unsharedMDYAML, ns, uniq("unshared"))
@@ -249,4 +254,15 @@ func TestUnsharedDeploymentsAreAdmittedAsOnMain(t *testing.T) {
 			must(t, c.Create(bg(), u), "create an unshared deployment with "+tc.name)
 		})
 	}
+	t.Run("an update of a deployment without a share: more Instances and workers, a cap flag", func(t *testing.T) {
+		u := fromYAML(t, unsharedMDYAML, ns, uniq("unshared"))
+		must(t, c.Create(bg(), u), "create an unshared deployment")
+		got := &unstructured.Unstructured{}
+		got.SetGroupVersionKind(u.GroupVersionKind())
+		must(t, c.Get(bg(), objKey(u), got), "read it back")
+		setField(t, got, int64(3), "spec", "instances")
+		setField(t, got, int64(2), "spec", "workersPerInstance")
+		addFlag(t, got, "gpu-memory-utilization", "0.9")
+		must(t, c.Update(bg(), got), "update the unshared deployment")
+	})
 }

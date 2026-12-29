@@ -5,10 +5,11 @@ package e2e
 // kv-cache-memory-bytes in its flags; one GPU per Instance; workersPerInstance 1 and instances at most 1;
 // overAllocation 0 and hedgeWidth 1 written explicitly ("their schema defaults, 1 and the hedge width's, are applied
 // before CEL, so a spec that omits them is refused, never silently hedged"); no servingWindow and no
-// releaseWhenUnusable. Every fixture is a user's YAML sent as written (unstructured), so the API server applies the
-// schema defaults exactly as for kubectl: a case that omits overAllocation or hedgeWidth really omits it. Each refusal
-// breaks one rule of a valid shared deployment and names that rule's message, written out here; each acceptance is a
-// value the rule must let through. That a deployment without a share is untouched by every rule is
+// releaseWhenUnusable; a share is for a served source only, and its presence is fixed at creation (the science
+// agent's ruling of 29 Dec 2026). Every fixture is a user's YAML sent as written (unstructured), so the API server
+// applies the schema defaults exactly as for kubectl: a case that omits overAllocation or hedgeWidth really omits it.
+// Each refusal breaks one rule of a valid shared deployment and names that rule's message, written out here; each
+// acceptance is a value the rule must let through. That a deployment without a share is untouched by every rule is
 // unshared_golden_test.go's.
 
 import (
@@ -71,6 +72,7 @@ const (
 	msgShareUnusable     = "a deployment with spec.share sets no retentionPolicy.releaseWhenUnusable"
 	msgShareGPUMemory    = "share.gpuMemory must be positive"
 	msgRefShareQuantity  = "share is a positive quantity of GPU memory"
+	msgSharePresence     = "spec.share can't be added to or removed from an existing deployment: create a new ModelDeployment"
 	msgUniqueWithSharing = "and share and coTenancy where set"
 )
 
@@ -212,16 +214,59 @@ func TestShareWritesOverAllocationZero(t *testing.T) {
 		{"overAllocation 1, written", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, int64(1), "spec", "overAllocation") }, msgShareOverAlloc},
 		asWritten,
 	})
-	t.Run("refuse a share added to a deployment created without one, with overAllocation by its default", func(t *testing.T) {
-		u := fromYAML(t, unsharedMDYAML, newNamespace(t), uniq("unshared"))
-		must(t, c.Create(bg(), u), "create an unshared deployment")
-		got := &unstructured.Unstructured{}
-		got.SetGroupVersionKind(u.GroupVersionKind())
-		must(t, c.Get(bg(), objKey(u), got), "read it back")
-		setField(t, got, map[string]any{"gpuMemory": "24Gi"}, "spec", "share")
-		setField(t, got, map[string]any{"cpusPerGpu": int64(4), "memPerGpu": "60Gi"}, "spec", "resources")
-		setField(t, got, int64(1), "spec", "hedgeWidth")
+	t.Run("refuse an existing shared deployment's overAllocation raised to 1", func(t *testing.T) {
+		got := createAndRead(t, newNamespace(t), sharedMDYAML, nil)
+		setField(t, got, int64(1), "spec", "overAllocation")
 		requireRefused(t, c.Update(bg(), got), msgShareOverAlloc)
+	})
+}
+
+// createAndRead creates a user's manifest, edited by edit when it isn't nil, and returns it as the API server holds it,
+// with the resourceVersion an update needs.
+func createAndRead(t *testing.T, ns, doc string, edit func(*unstructured.Unstructured)) *unstructured.Unstructured {
+	t.Helper()
+	u := fromYAML(t, doc, ns, uniq("md"))
+	if edit != nil {
+		edit(u)
+	}
+	must(t, c.Create(bg(), u), "create "+u.GetName())
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(u.GroupVersionKind())
+	must(t, c.Get(bg(), objKey(u), got), "read back "+u.GetName())
+	return got
+}
+
+// Rule modeldeployments:$.spec#14: a share's presence is fixed at creation, as servingWindow's is (the science agent's
+// ruling of 29 Dec 2026: "an edit must not be able to cause an outage at the next drain"). Adding one by update and
+// removing one are refused; its values may change. The deployment created without a share keeps every other rule of a
+// share, so only this one can refuse the share's addition.
+func TestSharePresenceIsFixedAtCreation(t *testing.T) {
+	ns := newNamespace(t)
+	withoutShare := func(u *unstructured.Unstructured) { unset(u, "spec", "share") }
+	t.Run("refuse a share added to a deployment created without one", func(t *testing.T) {
+		got := createAndRead(t, ns, sharedMDYAML, withoutShare)
+		setField(t, got, map[string]any{"gpuMemory": "24Gi", "with": []any{"example-other"}}, "spec", "share")
+		requireRefused(t, c.Update(bg(), got), msgSharePresence)
+	})
+	t.Run("refuse the share removed from a deployment created with one", func(t *testing.T) {
+		got := createAndRead(t, ns, sharedMDYAML, nil)
+		unset(got, "spec", "share")
+		requireRefused(t, c.Update(bg(), got), msgSharePresence)
+	})
+	t.Run("accept a share's gpuMemory changed", func(t *testing.T) {
+		got := createAndRead(t, ns, sharedMDYAML, nil)
+		setField(t, got, "32Gi", "spec", "share", "gpuMemory")
+		must(t, c.Update(bg(), got), "change the share's gpuMemory")
+	})
+	t.Run("accept a share's with changed", func(t *testing.T) {
+		got := createAndRead(t, ns, sharedMDYAML, nil)
+		setField(t, got, []any{"example-other", "example-third"}, "spec", "share", "with")
+		must(t, c.Update(bg(), got), "change the share's with")
+	})
+	t.Run("accept a deployment without a share updated without one", func(t *testing.T) {
+		got := createAndRead(t, ns, sharedMDYAML, withoutShare)
+		setField(t, got, int64(0), "spec", "instances")
+		must(t, c.Update(bg(), got), "update a deployment without a share")
 	})
 }
 

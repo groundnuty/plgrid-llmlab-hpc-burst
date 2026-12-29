@@ -301,7 +301,7 @@ type ProviderSelection struct {
 // A deployment with spec.share keeps to phase 1 of HBEP-259 (Phase 1, The declaration, Validation at admission;
 // amended 2026-12-29). Each rule below is a no-op without a share. The schema defaults of overAllocation (1) and
 // hedgeWidth (2) are applied before CEL, so a spec with a share that leaves either out is refused, never silently
-// hedged or over-allocated.
+// hedged or over-allocated. A share's presence is fixed at creation, as servingWindow's is; its values may change.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || has(self.source.served)",message="spec.share is for a served source only: a managed catalog entry runs no engine of ours to cap (HBEP-259, phase 1)"
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || (has(self.resources) && has(self.resources.cpusPerGpu) && has(self.resources.memPerGpu))",message="a deployment with spec.share sets spec.resources with both cpusPerGpu and memPerGpu: what its Instance needs inside the shared job (HBEP-259, phase 1)"
@@ -313,6 +313,7 @@ type ProviderSelection struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || (has(self.hedgeWidth) && self.hedgeWidth == 1)",message="a deployment with spec.share writes hedgeWidth: 1; its schema default, 2, applies before this check, so leaving it out is refused (HBEP-259, phase 1)"
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || !has(self.servingWindow)",message="a deployment with spec.share sets no servingWindow (HBEP-259, phase 1)"
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || !has(self.retentionPolicy) || !has(self.retentionPolicy.releaseWhenUnusable) || !self.retentionPolicy.releaseWhenUnusable",message="a deployment with spec.share sets no retentionPolicy.releaseWhenUnusable (HBEP-259, phase 1)"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.share) == has(self.share)",message="spec.share can't be added to or removed from an existing deployment: create a new ModelDeployment, since an edit must not be able to cause an outage at the next drain (HBEP-259, phase 1)"
 type ModelDeploymentSpec struct {
 	// Model is the model name clients send. Names follow LLMLab's.
 	//
@@ -415,8 +416,9 @@ type ModelDeploymentSpec struct {
 	// it needs per GPU, and the ModelDeployments it shares an Allocation with. Absent, the deployment runs on whole
 	// GPUs, exactly as before. A deployment with a share sets resources with both values, no cap flag
 	// (gpu-memory-utilization or kv-cache-memory-bytes), one GPU per Instance, workersPerInstance 1, instances 0 or 1,
-	// overAllocation 0 and hedgeWidth 1 written, no servingWindow and no releaseWhenUnusable, on a served source.
-	// Sharing is not enabled in this build: the lifecycle controller refuses a deployment with a share, with Degraded
+	// overAllocation 0 and hedgeWidth 1 written, no servingWindow and no releaseWhenUnusable, on a served source. Its
+	// presence is fixed at creation: an update can't add or remove it, only change its values. Sharing is not enabled
+	// in this build: the lifecycle controller refuses a deployment with a share, with Degraded
 	// reason SpecUnsupported, and provisions nothing for it. It is not a deployment-ID input.
 	//
 	// +optional
