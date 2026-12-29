@@ -170,27 +170,19 @@ func routingFake(objs ...runtime.Object) (*fake.FakeDynamicClient, *[]string) {
 	return f, &verbs
 }
 
-// applyByReplace stands in for the server-side apply on the fake: create, or replace what is there.
+// applyByReplace stands in for the server-side apply on the fake: it creates what is absent and writes nothing to what
+// exists, so an object that exists holds what the install's reset made of it, and a test sees the reset alone.
 func applyByReplace(f *fake.FakeDynamicClient) func(o *unstructured.Unstructured) error {
 	return func(o *unstructured.Unstructured) error {
 		gvr := roleGVR
 		if o.GetKind() == "RoleBinding" {
 			gvr = roleBindingGVR
 		}
-		res := f.Resource(gvr).Namespace(o.GetNamespace())
-		if _, err := res.Create(context.Background(), o.DeepCopy(), metav1.CreateOptions{}); apierrors.IsAlreadyExists(err) {
-			cur, gerr := res.Get(context.Background(), o.GetName(), metav1.GetOptions{})
-			if gerr != nil {
-				return gerr
-			}
-			next := o.DeepCopy()
-			next.SetResourceVersion(cur.GetResourceVersion())
-			_, err = res.Update(context.Background(), next, metav1.UpdateOptions{})
-			return err
-		} else if err != nil {
-			return err
+		_, err := f.Resource(gvr).Namespace(o.GetNamespace()).Create(context.Background(), o.DeepCopy(), metav1.CreateOptions{})
+		if apierrors.IsAlreadyExists(err) {
+			return nil
 		}
-		return nil
+		return err
 	}
 }
 
