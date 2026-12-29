@@ -120,9 +120,6 @@ type pass struct {
 	// windowEndedNow: this pass recorded a serving window's end (recordEnd), so step 10 writes the window's block
 	// from this pass's values once more before it freezes it (servingwindow.go, windowStatus).
 	windowEndedNow bool
-	// retryWait, when set, says that a failed first start of a proven ID waits for the end of the Instance that holds its
-	// one retry: Progressing is false with reason RetryPending and this message (proven.go).
-	retryWait string
 	// provenUnsaved says the pass's view of status.provenIDs holds a step-6 observation no status write has persisted
 	// yet (noteReady; updateMDStatus clears it).
 	provenUnsaved bool
@@ -270,9 +267,6 @@ func (p *pass) run() error {
 		if err := p.reconcileProofs(); err != nil {
 			return err
 		}
-		// Failed first starts waiting on a proven ID's retry, from what is stored, so placement stays blocked while
-		// their agents have not reported (proven.go).
-		p.deriveRetryWaits()
 	} else if err := p.loadReferencedProviders(); err != nil {
 		return err
 	}

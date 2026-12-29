@@ -136,8 +136,12 @@ func (p *pass) noProvider() {
 			return // already explained
 		}
 	}
-	if p.retryWait != "" {
-		return // a failed first start waits on a proven ID's retry: Progressing says so (RetryPending)
+	// A usable Provider whose class waits on a proven ID's retry is not unavailable: Progressing says why nothing is
+	// placed (RetryPending). A wait in a class no usable Provider offers explains nothing here.
+	for _, pv := range p.providers {
+		if cid := p.ids[pv.class]; cid != nil && cid.retryWait && pv.usable() && pv.tooShort == "" {
+			return
+		}
 	}
 	p.degrade(v1alpha1.ReasonProviderUnavailable, "no allowed batch Provider can take a new Allocation")
 }

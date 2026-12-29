@@ -229,8 +229,9 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 	p.holds[k] = true
 	// The pass that ends the Instance creates nothing on the ID either: the holds were read at its start, before
 	// this record existed, and placement runs later in the same pass.
-	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && cid.held == "" {
-		cid.held = holdMessage(g)
+	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && (cid.held == "" || cid.retryWait) {
+		// A retry wait the pass found earlier gives way to the hold (proven.go).
+		cid.held, cid.retryWait = holdMessage(g), false
 		p.degrade(v1alpha1.ReasonCrashLoopHeld, "provisioning in class %s/%s is held: %s", class.GPUModel, class.CPUArch, cid.held)
 	}
 	return nil

@@ -239,6 +239,26 @@ func (p *pass) failGate(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, f *ga
 	return p.failCheckWith(in, alloc, v1alpha1.ConditionQualified, f.msg, f.record)
 }
 
+// resumeCheckFailure carries out a failed check that was recorded and whose end no pass wrote: failCheckWith records
+// the check's condition (Qualified or WarmedUp False, reason Failed) before the end, and the end may wait (a failed
+// first start waiting on a proven ID's retry, proven.go) or be cut short. It is judged from what is stored, before any
+// restart signal and without the agent's next report, so the wait it decides, and the placement that wait blocks, do
+// not lapse while the agent has not reported, and a part that exits meanwhile does not start a restart. A
+// throughput-gate miss is resumeGateFailure's; an Instance once ready is judged by its reports again. It reports
+// whether it acted.
+func (p *pass) resumeCheckFailure(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) (bool, error) {
+	if in.Status.ReadyTime != nil {
+		return false, nil
+	}
+	for _, typ := range []string{v1alpha1.ConditionQualified, v1alpha1.ConditionWarmedUp} {
+		if c := apimeta.FindStatusCondition(in.Status.Conditions, typ); c != nil && c.Status == metav1.ConditionFalse && c.Reason == v1alpha1.ReasonFailed {
+			return true, p.failNoted(in, alloc, v1alpha1.ReasonQualificationFailed, c.Message,
+				fmt.Sprintf("the Instance's %s check failed; its %s condition has the detail", typ, typ))
+		}
+	}
+	return false, nil
+}
+
 // resumeGateFailure carries out a failure the gate decided and a pass did not finish: an Instance recorded as
 // Missed whose end was interrupted would otherwise pass its checks again, warm up (nothing judges it now) and
 // become ready. It reports whether it acted.

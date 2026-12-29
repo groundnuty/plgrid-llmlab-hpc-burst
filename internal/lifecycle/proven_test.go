@@ -699,9 +699,10 @@ func TestProvenIDAFailedProofWriteAtADrainLeavesTheInstanceReady(t *testing.T) {
 	}
 }
 
-// A failed first start waiting on a proven ID's retry is found from what is stored (its failed check's condition and
-// the mark), so placement stays blocked, and RetryPending shown, before its agent reports again.
-func TestProvenIDAWaitingFailureIsFoundFromWhatIsStored(t *testing.T) {
+// A failed first start waiting on a proven ID's retry is judged again from what is stored (its failed check's
+// condition), without its agent's report: the wait holds placement and shows RetryPending, and once the marked Instance
+// has ended otherwise it is the retry.
+func TestProvenIDAWaitingFailureIsJudgedFromWhatIsStored(t *testing.T) {
 	rg, p := provenTwo(t)
 	i1, i2 := p.insts[0], p.insts[1]
 	m := rg.md("md")
@@ -716,13 +717,13 @@ func TestProvenIDAWaitingFailureIsFoundFromWhatIsStored(t *testing.T) {
 		t.Fatal(err)
 	}
 	p = rg.passOf("md")
-	if err := p.reconcileProofs(); err != nil {
-		t.Fatal(err)
+	in2 := p.instanceByUID(i2.UID)
+	if acted, err := p.resumeCheckFailure(in2, passAlloc(p, in2)); !acted || err != nil {
+		t.Fatalf("the recorded failure was not judged: acted %v, %v", acted, err)
 	}
-	p.deriveRetryWaits()
-	class, _ := p.holdClassOf(p.instanceByUID(i2.UID))
-	if cid := p.ids[class]; cid == nil || cid.held == "" || !cid.retryWait || !strings.Contains(p.retryWait, "the end of Instance "+i1.Name) {
-		t.Fatalf("the waiting failure was not found from what is stored: class %+v, retryWait %q", cid, p.retryWait)
+	class, _ := p.holdClassOf(in2)
+	if cid := p.ids[class]; ended(rg.instance(i2.Name)) || cid == nil || cid.held == "" || !cid.retryWait || !strings.Contains(p.retryWaitMsg(), "the end of Instance "+i1.Name) {
+		t.Fatalf("the waiting failure: ended %v, class %+v, wait %q; want it waiting, the class held by the wait", ended(rg.instance(i2.Name)), cid, p.retryWaitMsg())
 	}
 	// A missing primary blocked by the wait raises no ProviderUnavailable: the wait is said by RetryPending.
 	unavailable := func() bool {
@@ -737,10 +738,78 @@ func TestProvenIDAWaitingFailureIsFoundFromWhatIsStored(t *testing.T) {
 	if unavailable() {
 		t.Error("ProviderUnavailable raised while a failed first start waits on a proven ID's retry")
 	}
-	p.retryWait, p.degraded = "", nil
+	p.ids[class].held, p.ids[class].retryWait, p.degraded = "", false, nil
 	p.noProvider()
 	if !unavailable() {
 		t.Fatal("without the wait noProvider raises nothing either: the row proves nothing")
+	}
+	// i1 ends otherwise (its mark dropped); the next pass judges i2 from what is stored: it is the retry.
+	p = rg.passOf("md")
+	in1 := p.instanceByUID(i1.UID)
+	if err := p.fail(in1, passAlloc(p, in1), v1alpha1.ReasonTunnelNotConnected, "the tunnel never connected"); err != nil {
+		t.Fatal(err)
+	}
+	p = rg.passOf("md")
+	in2 = p.instanceByUID(i2.UID)
+	if acted, err := p.resumeCheckFailure(in2, passAlloc(p, in2)); !acted || err != nil {
+		t.Fatalf("the recorded failure was not judged: acted %v, %v", acted, err)
+	}
+	if r := provenOf(rg)[0].Retry; r == nil || r.InstanceUID != i2.UID || !ended(rg.instance(i2.Name)) || len(holdRecords(rg)) != 0 {
+		t.Fatalf("mark %+v, ended %v, holds %d; want i2's retry, ended, no hold", r, ended(rg.instance(i2.Name)), len(holdRecords(rg)))
+	}
+}
+
+// A hold written in a pass whose class a retry wait already blocks replaces the wait: Degraded is CrashLoopHeld, and
+// RetryPending names nothing.
+func TestProvenIDAHoldReplacesAWait(t *testing.T) {
+	rg, p := provenTwo(t)
+	i1 := p.insts[0]
+	m := rg.md("md")
+	m.Status.ProvenIDs[0].Retry = &v1alpha1.ProvenRetry{Instance: "md-gone", InstanceUID: types.UID("gone"), Reason: v1alpha1.ReasonQualificationFailed, RecordedTime: metav1.NewTime(rigStart)}
+	if err := rg.c.Status().Update(rg.ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	p = rg.passOf("md")
+	in := p.instanceByUID(i1.UID)
+	class, _ := p.holdClassOf(in)
+	p.ids[class].held, p.ids[class].retryWait = "a wait found earlier in the pass", true
+	if err := p.failNoted(in, passAlloc(p, in), v1alpha1.ReasonQualificationFailed, "the health check failed", "the Instance's health check failed"); err != nil {
+		t.Fatal(err)
+	}
+	held := false
+	for _, d := range p.degraded {
+		if d.reason == v1alpha1.ReasonCrashLoopHeld {
+			held = true
+		}
+	}
+	if len(holdRecords(rg)) != 1 || p.ids[class].retryWait || !held || p.retryWaitMsg() != "" {
+		t.Fatalf("records %d, retryWait %v, CrashLoopHeld %v, wait %q; want the hold to replace the wait", len(holdRecords(rg)), p.ids[class].retryWait, held, p.retryWaitMsg())
+	}
+}
+
+// A stale Instance (a re-created deployment's old one) or one being deleted proves nothing when it leaves ready.
+func TestProvenIDAStaleInstanceProvesNothingWhenItLeavesReady(t *testing.T) {
+	rg := slowOne(t)
+	p := rg.passOf("md")
+	i0 := p.insts[0]
+	if err := p.becomeReady(i0, passAlloc(p, i0)); err != nil {
+		t.Fatal(err)
+	}
+	p = rg.passOf("md") // the step-6 view of the pass above was never written
+	in := p.instanceByUID(i0.UID)
+	p.stale = map[types.UID]bool{in.UID: true}
+	if err := p.persistReady(in); err != nil {
+		t.Fatal(err)
+	}
+	if got := provenOf(rg); len(got) != 0 {
+		t.Fatalf("a stale Instance wrote %+v", got)
+	}
+	p.stale = nil
+	if err := p.persistReady(in); err != nil {
+		t.Fatal(err)
+	}
+	if got := provenOf(rg); len(got) != 1 {
+		t.Fatalf("the same Instance, not stale, wrote %+v; want its proof: the row proves nothing", got)
 	}
 }
 

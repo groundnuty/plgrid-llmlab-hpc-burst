@@ -32,6 +32,9 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 	if acted, err := p.resumeGateFailure(in, alloc); acted || err != nil {
 		return err
 	}
+	if acted, err := p.resumeCheckFailure(in, alloc); acted || err != nil {
+		return err
+	}
 	if several(in) {
 		return p.startingWorkers(in, alloc, av, st)
 	}

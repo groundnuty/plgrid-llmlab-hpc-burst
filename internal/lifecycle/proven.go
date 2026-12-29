@@ -11,7 +11,8 @@ package lifecycle
 // recomputes the list. The mark is its own status write before the end (provenRetry); a failed write ends nothing.
 // It is unspent while its Instance exists and has not ended, and spent once that Instance has ended, since any other
 // end drops it first (dropUnspentMark, before the end is written). A failed first start while the mark names an
-// Instance that has not ended waits for that end, and nothing is placed on the ID meanwhile (retryWaits).
+// Instance that has not ended waits for that end, and nothing is placed on the ID meanwhile (retryWaits); its recorded
+// failed check is judged again each pass from what is stored (resumeCheckFailure), not from the agent's next report.
 
 import (
 	"fmt"
@@ -19,7 +20,6 @@ import (
 	"sort"
 	"time"
 
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -217,7 +217,10 @@ func (p *pass) noteReady(in *v1alpha1.Instance) {
 // the caller leaves in ready for the next pass to observe. It writes when the view holds a step-6 observation not yet
 // persisted, or when the Instance's own observation changes the view (one another write of the pass replaced).
 func (p *pass) persistReady(in *v1alpha1.Instance) error {
-	if p.md == nil || p.md.Spec.Source.Served == nil || in.Status.Phase != v1alpha1.InstanceReady || p.holdEnds[in.UID] != "" || in.Spec.DeploymentID == "" {
+	// The same Instances readyInstanceOf counts: not stale (a re-created deployment's old Instance), not being deleted,
+	// not one whose crash-loop hold decided its end.
+	if p.md == nil || !p.md.DeletionTimestamp.IsZero() || p.md.Spec.Source.Served == nil || in.Status.Phase != v1alpha1.InstanceReady ||
+		p.stale[in.UID] || !in.DeletionTimestamp.IsZero() || p.holdEnds[in.UID] != "" || in.Spec.DeploymentID == "" {
 		return nil
 	}
 	class, ok := p.holdClassOf(in)
@@ -236,32 +239,16 @@ func (p *pass) persistReady(in *v1alpha1.Instance) error {
 	return nil
 }
 
-// deriveRetryWaits finds, from what is stored, the failed first starts that wait on a proven ID's retry: an Instance
-// never ready and not ended whose failed check is recorded (its Qualified or WarmedUp condition False, reason Failed,
-// written before its end; a throughput-gate miss excepted), while its ID's mark names another Instance that has not
-// ended. Its re-judging needs its agent's report, which a restarted controller or an unreachable agent may not have
-// yet; the wait, and the placement it blocks, must not lapse meanwhile. Run before steps 7 and 8.
-func (p *pass) deriveRetryWaits() {
-	if p.md == nil || p.md.Spec.Source.Served == nil {
-		return
-	}
-	for _, in := range p.insts {
-		if ended(in) || p.stale[in.UID] || !in.DeletionTimestamp.IsZero() || in.Status.ReadyTime != nil {
-			continue
-		}
-		if g := in.Status.Gate; g != nil && g.Verdict == v1alpha1.GateMissed {
-			continue
-		}
-		failed := false
-		for _, t := range []string{v1alpha1.ConditionQualified, v1alpha1.ConditionWarmedUp} {
-			if c := apimeta.FindStatusCondition(in.Status.Conditions, t); c != nil && c.Status == metav1.ConditionFalse && c.Reason == v1alpha1.ReasonFailed {
-				failed = true
-			}
-		}
-		if failed {
-			p.retryWaits(in, v1alpha1.ReasonQualificationFailed)
+// retryWaitMsg is the held message of the first class, in a fixed order, whose placement a retry wait blocks, or "":
+// Progressing shows it as RetryPending (writeStatus). It reads the classes, so a hold that replaced a wait, or a wait
+// on an ID that is not its class's current one (which blocks nothing), shows none.
+func (p *pass) retryWaitMsg() string {
+	for _, c := range p.sortedClasses() {
+		if cid := p.ids[c]; cid != nil && cid.retryWait {
+			return cid.held
 		}
 	}
+	return ""
 }
 
 // provenFirstStart reports whether a failed first start of in, ending with reason, is one the proven-ID rules judge: it
@@ -310,9 +297,6 @@ func (p *pass) retryWaits(in *v1alpha1.Instance, reason string) bool {
 		// Placement reads held (targetOf); retryWait tells the readers that take held for a crash-loop hold (the
 		// no-overlap decision, the serving window's start-to-ready, a missing primary's reason) that it is not one.
 		cid.held, cid.retryWait = msg, true
-	}
-	if p.retryWait == "" {
-		p.retryWait = msg // shown as Progressing False, reason RetryPending (writeStatus)
 	}
 	return true
 }
