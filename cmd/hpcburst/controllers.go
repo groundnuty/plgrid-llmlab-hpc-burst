@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 )
@@ -95,5 +96,32 @@ func printSupervision(w io.Writer, r *launcher.StatusReport) {
 			line += fmt.Sprintf(", last exit %q (code %d) at %s", c.LastExit.Detail, c.LastExit.Code, c.LastExit.At.Format("15:04:05"))
 		}
 		fmt.Fprintln(w, line)
+		printFrontClient(w, c)
+	}
+}
+
+// printFrontClient prints the front's client keys and its keyless probe (HBEP-11; #834): one line each, for
+// the front only, and none when no front is configured.
+func printFrontClient(w io.Writer, c launcher.EntryHealth) {
+	if k := c.Keys; k != nil {
+		line := fmt.Sprintf("front client keys: generation %d, %d in force (sha256 %.12s), %d reloads tried", k.Generation, k.Count, k.SHA256, k.Attempts)
+		if k.LastError != "" {
+			line += fmt.Sprintf(", the last refused: %s", k.LastError)
+		}
+		fmt.Fprintln(w, line)
+	}
+	p := c.ClientProbe
+	switch {
+	case p == nil:
+	case p.Skipped != "":
+		fmt.Fprintf(w, "front client: keyless probe not made (%s)\n", p.Skipped)
+	case p.Status == http.StatusUnauthorized:
+		fmt.Fprintf(w, "front client %s: keyless %d\n", p.Addr, p.Status)
+	case p.Status == http.StatusOK:
+		fmt.Fprintf(w, "front client %s: keyless %d: CLIENT KEYS ARE NOT ENFORCED\n", p.Addr, p.Status)
+	case p.Status != 0:
+		fmt.Fprintf(w, "front client %s: keyless %d, want 401\n", p.Addr, p.Status)
+	default:
+		fmt.Fprintf(w, "front client %s: keyless probe failed: %s\n", p.Addr, p.Error)
 	}
 }

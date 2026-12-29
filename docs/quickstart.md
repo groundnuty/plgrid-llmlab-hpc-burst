@@ -15,7 +15,7 @@ Commands run from the repository root, or, on the release archive's path (step 2
 - **An Athena grant** for GPU jobs: its account name, and a login on the Athena login node.
 - **An ssh key** for that login node that works without a passphrase prompt. The transport runs ssh in batch mode ([HBEP-4](../hbep/0004-provider-interface/README.md), Transport). Log in by hand once, so that the login node's host key is in your `known_hosts`. The transport always checks it.
 - **A host** for the control plane: a Linux machine that you use as a plain user, with no root and no system change ([HBEP-11](../hbep/0011-kubernetes-control-plane/README.md), Single-user host). It runs a user-level k3s (about 400 MiB of memory), the controllers, the front and frps (a tunnel server). They listen on loopback only, on a block of 13 ports starting at 29220 (`hpcburst up -h`, `--port-base`). Those ports must be free.
-- **Tools:** `curl`, `openssl` and an OpenSSH client. To build from source you also need Go 1.26 or later ([development.md](development.md) lists the pins). The frps download in step 2 is pinned for Linux on x86_64. On another architecture, supply your own frps with `hpcburst up --frps-bin`, which checks it against the launcher's pin.
+- **Tools:** `curl` and an OpenSSH client. To build from source you also need Go 1.26 or later ([development.md](development.md) lists the pins). The frps download in step 2 is pinned for Linux on x86_64. On another architecture, supply your own frps with `hpcburst up --frps-bin`, which checks it against the launcher's pin.
 
 You need no gateway, no port forward and no restricted key. In `host-dialed` mode the Provider's ssh credentials are all that the host asks for. The other two modes, `direct` and `ssh`, need a route that you provide ([Alpha's limits](#alphas-limits)).
 
@@ -91,27 +91,28 @@ User <user>
 IdentityFile /home/<user>/.ssh/id_ed25519_athena
 ```
 
-**The front's client keys** are the keys your clients present to it, one per client ([HBEP-5](../hbep/0005-llmlab-compatible-front/README.md), Request path). Generate one without printing it, and build the three files from it:
-
-```
-(
-  umask 077
-  cd ~/.config/hpcburst
-  openssl rand -hex 32 > client.key
-  { printf '{"keys":[{"id":"me","key":"'; tr -d '\n' < client.key; printf '"}]}\n'; } > client-keys.json
-  { printf 'Authorization: Bearer '; cat client.key; } > client.hdr
-)
-```
-
-`client-keys.json` has the form `{"keys": [{"id": "me", "key": "..."}]}`. `client.hdr` is a header file for `curl -H @file`, so the key stays out of `ps`.
-
-The front's configuration names that file and a directory for usage records ([HBEP-5](../hbep/0005-llmlab-compatible-front/README.md), Parameters). Every other setting has a default:
+**The front's configuration** names the file of its client keys and a directory for usage records ([HBEP-5](../hbep/0005-llmlab-compatible-front/README.md), Parameters). Every other setting has a default:
 
 ```
 install -d -m 700 "$STATE/usage"
 cat > ~/.config/hpcburst/front.json <<EOF
 {"clientKeysFile": "$HOME/.config/hpcburst/client-keys.json", "usageDir": "$STATE/usage"}
 EOF
+```
+
+**The front's client keys** are the keys your clients present to it, one per client ([HBEP-5](../hbep/0005-llmlab-compatible-front/README.md), Request path). `hpcburst keys issue` makes the keys file with a first key, and writes the key to a file of its own, mode 600, without printing it:
+
+```
+bin/hpcburst keys issue me --out ~/.config/hpcburst/client.key \
+  --front-config ~/.config/hpcburst/front.json --state-dir "$STATE"
+```
+
+It exits 3 here and says why: no front runs yet, so the key takes effect when `up` starts the front in step 4. `client-keys.json` has the form `{"keys": [{"id": "me", "key": "..."}]}`, mode 600. Keys added or revoked later need no restart of the front ([operations: The front's client keys](operations.md#the-fronts-client-keys-beta)).
+
+Make a header file from the key for `curl -H @file`, so the key stays out of `ps`:
+
+```
+( umask 077; { printf 'Authorization: Bearer '; cat ~/.config/hpcburst/client.key; } > ~/.config/hpcburst/client.hdr )
 ```
 
 ## 4. Start the host

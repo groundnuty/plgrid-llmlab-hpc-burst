@@ -106,6 +106,12 @@ type StatusOptions struct {
 	// Now is the clock behind the front's "usage log behind" rule, which reads how long its unlogged
 	// records have stayed above none (HBEP-8, The durable log, When it is down). Nil is time.Now.
 	Now func() time.Time
+	// FrontClientAddr reads the front's client address from its configuration with the front's own
+	// loader, defaults applied: cmd/hpcburst fills it from front.LoadConfig, since this package can't
+	// import the front. With it, status judges /healthz's client keys and probes the client port with no
+	// key, under --no-api too (HBEP-11, the launcher; #834, amended 2026-12-29: checkFrontClient). Nil, as
+	// a library caller leaves it, does neither.
+	FrontClientAddr func(config string) (string, error)
 }
 
 func ptr(b bool) *bool { return &b }
@@ -216,6 +222,7 @@ func Status(ctx context.Context, o StatusOptions) (*StatusReport, error) {
 		now = time.Now
 	}
 	checkSupervision(l, st, sup, rep, now, bad)
+	checkFrontClient(st, rep, o.FrontClientAddr, bad)
 	checkFrpsNamesTheFront(l, st, bad)
 	checkFrpsBulkNamesTheFront(l, st, bad)
 	checkFrpsRecorded(st, rep, bad)

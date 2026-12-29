@@ -82,6 +82,87 @@ type EntryHealth struct {
 	// Streams are the durable log's streams with their bytes and messages, read from nats-server's
 	// monitoring port while the log answers its /healthz; empty for every other process.
 	Streams []StreamHealth `json:"streams,omitempty"`
+	// Keys is the front's /healthz keys member (HBEP-8, Usage records): the client keys in force and
+	// their reloads, never a key or an ID. Nil for every other process, and for a front whose /healthz
+	// did not answer 200 or stated none.
+	Keys *FrontKeys `json:"keys,omitempty"`
+	// ClientProbe is the keyless probe of the front's client port (HBEP-11; checkFrontClient); nil for
+	// every other process, and when status was given no reader of the front's configuration.
+	ClientProbe *ClientProbe `json:"client_probe,omitempty"`
+}
+
+// ClientProbe is status's keyless probe of the front's client port: GET /v1/models with no key, once,
+// within KeylessProbeTimeout. 401 is healthy; anything else is not, a 200 most of all.
+type ClientProbe struct {
+	// Addr is the client address as the front's configuration gives it; Dialled is where the probe went
+	// (ProbeAddr: an unspecified host on loopback).
+	Addr    string `json:"addr,omitempty"`
+	Dialled string `json:"dialled,omitempty"`
+	// Status is the answer's status code; 0 when there was none.
+	Status int    `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
+	// Skipped says why no probe was made: the front's supervised process does not run, or has not
+	// answered /healthz, and the front's existing reason stands.
+	Skipped string `json:"skipped,omitempty"`
+}
+
+// DegradedKeysRejected is EntryHealth.Degraded for a front whose /healthz states a lastError while a set
+// is still in force: the file on disk was rejected by a reload. The exit code stays 0, as for a failing
+// usage sink (the science agent's ruling of 29 Dec 2026; HBEP-11).
+const DegradedKeysRejected = "the keys file on disk was rejected, the front serves its last good set, and a restart would fail until it is fixed"
+
+// checkFrontClient judges the front's client keys from its /healthz and probes its client port with no key
+// (HBEP-11, the launcher; #834, amended 2026-12-29), when the command gave the reader of the front's
+// configuration and a front is configured. Both run only while the front's supervised process runs and has
+// answered /healthz; otherwise the front's existing reason stands. A keys member that is missing, or with a
+// count below 1, is unhealthy; a lastError with a set in force is degraded; the probe's 401 is healthy, and
+// any other answer, or none, is unhealthy. Status holds no client key: a keyed request is hpcburst check's.
+func checkFrontClient(st *State, rep *StatusReport, clientAddr func(string) (string, error), bad func(string, ...any)) {
+	if clientAddr == nil || st.FrontRun == nil {
+		return
+	}
+	var eh *EntryHealth
+	for i := range rep.Controllers {
+		if rep.Controllers[i].Name == frontEntryName {
+			eh = &rep.Controllers[i]
+		}
+	}
+	if eh == nil {
+		return // no supervisor's record of the front: checkSupervision has said why
+	}
+	probe := &ClientProbe{}
+	eh.ClientProbe = probe
+	if !eh.Running || eh.HealthzOK == nil || !*eh.HealthzOK {
+		probe.Skipped = "the front's process does not run, or has not answered /healthz"
+		return
+	}
+	switch k := eh.Keys; {
+	case k == nil:
+		bad("front: its /healthz states no client keys (no keys member)")
+	case k.Count < 1:
+		bad("front: its /healthz says %d client keys are in force", k.Count)
+	case k.LastError != "":
+		eh.addDegraded(DegradedKeysRejected)
+	}
+	addr, err := clientAddr(st.FrontRun.Config)
+	if err != nil {
+		probe.Error = err.Error()
+		bad("front: its client address could not be read from its configuration %s, so the keyless probe was not made: %v", st.FrontRun.Config, err)
+		return
+	}
+	probe.Addr = addr
+	probe.Dialled, _ = ProbeAddr(addr)
+	code, err := KeylessProbe(addr)
+	switch {
+	case err != nil:
+		probe.Error = err.Error()
+		bad("front: a request with no key to its client address %s failed: %v", addr, err)
+	case code != http.StatusUnauthorized:
+		probe.Status = code
+		bad("front: a request with no key to its client address %s answered %d, not 401%s", addr, code, notEnforced(code))
+	default:
+		probe.Status = code
+	}
 }
 
 // DegradedUsage is EntryHealth.Degraded for a failing usage sink. Status prints it as "degraded:
@@ -300,6 +381,7 @@ func checkEntry(sup *procHandle, supPID int, e EntryRecord) (EntryHealth, []stri
 	if ok {
 		if e.Name == frontEntryName {
 			eh.UsageLog, eh.UsageBehindSince = usageLogOf(body)
+			eh.Keys = frontKeysOf(body)
 		}
 		// A failing usage sink is stated, never counted against health: the front keeps serving.
 		switch eh.UsageState = usageStateOf(body); {
