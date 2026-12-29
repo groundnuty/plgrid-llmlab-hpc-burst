@@ -111,6 +111,7 @@ func (w *stWorld) alloc(name, uid, prov string, phase v1alpha1.AllocationPhase) 
 	a := &v1alpha1.Allocation{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, UID: types.UID(uid),
 		Labels: map[string]string{v1alpha1.LabelProvider: prov, v1alpha1.LabelModelDeployment: "md"}}}
 	a.Status.AtProvider.Phase = phase
+	a.Spec.ProviderConfigReference = &xpv2.ProviderConfigReference{Kind: v1alpha1.ProviderConfigKind, Name: prov}
 	return a
 }
 
@@ -525,5 +526,77 @@ func TestStagingConfirmResolvesProvidersAgain(t *testing.T) {
 	json.Unmarshal(out.Bytes(), &rep2)
 	if code != exitStopped || len(rep2.Removed) != 1 || !strings.Contains(strings.Join(rep2.Skipped, " "), "ns/a-warm") {
 		t.Fatalf("a warm Allocation on a Provider added mid-prune: exit %d, removed %v, skipped %v", code, rep2.Removed, rep2.Skipped)
+	}
+}
+
+// No absolute path is printed, not even one with a space, a colon or a comma in it: a plan that can't be kept,
+// because its state directory (at such a path) has a file where the plans go, is reported with the path replaced.
+// It fails a scrub that stops at those characters, and none at all.
+func TestStagingNoPathEvenAnOddOne(t *testing.T) {
+	w := newSTWorld(t)
+	stTree(w)
+	w.stateDir = filepath.Join(t.TempDir(), "a dir:with,odd", "state")
+	if err := os.MkdirAll(w.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staging.PlanDir(w.stateDir), []byte("x"), 0o600); err != nil {
+		t.Fatal(err) // a file where the plans' directory goes: keeping the plan fails with the path in the error
+	}
+	for _, asJSON := range []bool{false, true} {
+		var out, errOut bytes.Buffer
+		code := runStaging(context.Background(), w.input(true, ""), asJSON, &out, &errOut)
+		all := out.String() + errOut.String()
+		if code != exitFail || !strings.Contains(all, "keep the plan") {
+			t.Fatalf("json %v: exit %d, %s; want the plan's failure", asJSON, code, all)
+		}
+		for _, leak := range []string{"with,odd", "a dir:with", w.stateDir} {
+			if strings.Contains(all, leak) {
+				t.Errorf("json %v: the output prints %q:\n%s", asJSON, leak, all)
+			}
+		}
+	}
+	if got := withoutPaths("open /x/a dir:b,c/creds: no such file"); strings.Contains(got, "/x") {
+		t.Errorf("withoutPaths left a path: %q", got)
+	}
+	if got := withoutPaths("org/model@0123 sha256:ab"); got != "org/model@0123 sha256:ab" {
+		t.Errorf("withoutPaths mangled a key: %q", got)
+	}
+}
+
+// A Provider added during a confirmed prune on ANOTHER login, whose staging directory can't be resolved, doesn't
+// touch this directory, whose items still go, but the prune ends exit 3 and names it: a Provider of a given stack
+// that isn't resolved is a part not read. It fails a confirm that ends 0 with an unresolved Provider.
+func TestStagingConfirmAnUnresolvedProviderMidPrune(t *testing.T) {
+	w := newSTWorld(t)
+	stTree(w)
+	for _, o := range w.objs {
+		if p, ok := o.(*v1alpha1.PlatformProfile); ok && p.Name == "prof-batch" {
+			bad := p.DeepCopy()
+			bad.Name, bad.Spec.StagingDir = "prof-bad", "$NOPE/stage"
+			w.objs = append(w.objs, bad)
+			break
+		}
+	}
+	other := filepath.Join(t.TempDir(), "creds-other")
+	b, _ := os.ReadFile(w.creds)
+	os.WriteFile(other, bytes.Replace(b, []byte("login.example.org"), []byte("other.example.org"), 1), 0o600)
+	_, rep := w.run(true, "")
+	removed := false
+	in := w.input(true, rep.PlanID)
+	far := &v1alpha1.Provider{ObjectMeta: metav1.ObjectMeta{Name: "p-far"}, Spec: v1alpha1.ProviderSpec{
+		PlatformProfileRef: v1alpha1.ObjectReference{Name: "prof-bad"}, AllowedPartitions: []string{csPart},
+		CredentialsRef: &v1alpha1.CredentialsReference{File: other}}}
+	in.Stacks[0].Client = lateClient{Client: in.Stacks[0].Client.(client.Client), late: []client.Object{far}, removed: &removed}
+	open := in.Open
+	in.Open = func(v slurm.Validated) (stagingBatch, io.Closer, error) {
+		b, c, err := open(v)
+		return removalWatch{stagingBatch: b, removed: &removed}, c, err
+	}
+	var out, errOut bytes.Buffer
+	code := runStaging(context.Background(), in, true, &out, &errOut)
+	var rep2 stagingReport
+	json.Unmarshal(out.Bytes(), &rep2)
+	if code != exitStopped || len(rep2.Removed) != 2 || !strings.Contains(strings.Join(rep2.Unresolved, " "), "p-far") {
+		t.Fatalf("an unresolved Provider on another login mid-prune: exit %d, removed %v, unresolved %v", code, rep2.Removed, rep2.Unresolved)
 	}
 }

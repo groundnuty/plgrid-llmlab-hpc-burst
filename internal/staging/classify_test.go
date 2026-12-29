@@ -329,10 +329,17 @@ func TestIdentityRecordsReadWhole(t *testing.T) {
 	if v := classify(*empty); v.Prunable() {
 		t.Error("a served record naming no image was taken")
 	}
-	managed := rec.DeepCopy()
-	managed.Data.Raw = []byte(strings.Replace(string(managed.Data.Raw), `"served"`, `"managed"`, 1))
-	if v := classify(*managed); !v.Prunable() {
-		t.Errorf("a managed record: %v %v, want read (a managed entry stages nothing)", v.States, v.Why)
+	// A managed record (its canonical object names a platform's catalog entry, no checkpoint or engine): read, and
+	// it keeps nothing in use. One forged with a checkpoint keeps nothing in use either: managed stages nothing.
+	for _, raw := range []string{
+		`{"scheme":"v1","sha256":"` + idOld + `","canonical":{"kind":"managed","platform":"forge","catalog_name":"m"}}`,
+		strings.Replace(string(rec.Data.Raw), `"served"`, `"managed"`, 1),
+	} {
+		managed := rec.DeepCopy()
+		managed.Data.Raw = []byte(raw)
+		if v := classify(*managed); !v.Prunable() || v.Items[0].State != ItemPrunable {
+			t.Errorf("a managed record: %v %v, item %s; want read and the checkpoint prunable", v.States, v.Why, v.Items[0].State)
+		}
 	}
 }
 
@@ -350,7 +357,20 @@ func TestAllocationProviderByReference(t *testing.T) {
 		t.Errorf("a warm Allocation referencing this directory's Provider (label elsewhere): %v, want beside a fast path", v.States)
 	}
 	there := ref(alloc("ns", "a-there", "u-2", "p", v1alpha1.AllocationRunning), "other")
-	if v := Classify([]Stack{{Name: "a", Allocations: []v1alpha1.Allocation{there}, CurrentBuilds: map[string]bool{}}}, d); !v.Prunable() {
+	provs := []v1alpha1.Provider{{ObjectMeta: metav1.ObjectMeta{Name: "p"}}, {ObjectMeta: metav1.ObjectMeta{Name: "other"}}}
+	if v := Classify([]Stack{{Name: "a", Providers: provs, Allocations: []v1alpha1.Allocation{there}, CurrentBuilds: map[string]bool{}}}, d); !v.Prunable() {
 		t.Errorf("a warm Allocation referencing another Provider (label here): %v, want read", v.States)
+	}
+}
+
+// An Allocation whose reference names a Provider its stack no longer has (deleted while its Allocations finish) counts
+// on every directory: it fails a rule that drops it with its Provider.
+func TestAllocationOfADeletedProvider(t *testing.T) {
+	a := alloc("ns", "a-orphan", "u-1", "gone", v1alpha1.AllocationRunning)
+	a.Spec.ProviderConfigReference = &xpv2.ProviderConfigReference{Kind: v1alpha1.ProviderConfigKind, Name: "gone"}
+	st := Stack{Name: "a", Providers: []v1alpha1.Provider{{ObjectMeta: metav1.ObjectMeta{Name: "p"}}}, Allocations: []v1alpha1.Allocation{a}, CurrentBuilds: map[string]bool{}}
+	d := Directory{Name: "d", Providers: []ProviderRef{{Stack: 0, Provider: "p"}}, Items: []provider.StagedItem{checkpoint("org/nobody", revNew, t0)}}
+	if v := Classify([]Stack{st}, d); v.Prunable() {
+		t.Errorf("a warm Allocation of a deleted Provider: %v, want beside a fast path", v.States)
 	}
 }

@@ -198,6 +198,10 @@ func Classify(stacks []Stack, d Directory) Verdict {
 	allocOnDir := false
 	var blocking []string
 	for si, st := range stacks {
+		known := map[string]bool{} // the stack's Providers now
+		for i := range st.Providers {
+			known[st.Providers[i].Name] = true
+		}
 		hosted := map[string]bool{} // Allocations a live Instance runs on
 		for i := range st.Instances {
 			if in := &st.Instances[i]; in.Status.Phase != v1alpha1.InstanceEnded {
@@ -209,8 +213,9 @@ func Classify(stacks []Stack, d Directory) Verdict {
 			tag := v1alpha1.JobTag(a.Namespace, a.Name, a.UID)
 			allocs.add(tag, fmt.Sprintf("Allocation %s/%s (stack %s)", a.Namespace, a.Name, st.Name))
 			// Its Provider by the reference the Provider's controller reconciles on, never a label; one with no
-			// reference counts on every directory.
-			if ref := a.Spec.ProviderConfigReference; ref != nil && !onDir[fmt.Sprint(si)+"/"+ref.Name] {
+			// reference, or naming a Provider the stack no longer has (deleted while its Allocations finish), counts
+			// on every directory.
+			if ref := a.Spec.ProviderConfigReference; ref != nil && known[ref.Name] && !onDir[fmt.Sprint(si)+"/"+ref.Name] {
 				continue
 			}
 			allocOnDir = true

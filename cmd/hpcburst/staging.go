@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -153,7 +154,7 @@ func cmdStaging(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		st := stagingStack{StateDir: dir, ClientErr: err}
 		if err == nil {
 			if seen[dir] {
-				fmt.Fprintf(stderr, "hpcburst staging: --state-dir %s given twice\n", dir)
+				fmt.Fprintln(stderr, "hpcburst staging: a --state-dir is given twice")
 				return exitUsage
 			}
 			seen[dir] = true
@@ -269,6 +270,9 @@ func resolveProviders(ctx context.Context, in stagingInput, stacks []staging.Sta
 			}
 			sp := &stagingProvider{stack: si, name: p.Name}
 			out = append(out, sp)
+			if p.Spec.CredentialsRef != nil {
+				knowPath(p.Spec.CredentialsRef.File)
+			}
 			v, err := (&slurm.ProfileReader{Reader: c}).Read(ctx, p.Name)
 			if err != nil {
 				sp.readErr = fmt.Errorf("Provider %s: its profile and credentials: %s", p.Name, withoutPaths(err.Error()))
@@ -290,6 +294,7 @@ func resolveProviders(ctx context.Context, in stagingInput, stacks []staging.Sta
 				sp.readErr = fmt.Errorf("Provider %s: its staging directory wasn't resolved: %s", p.Name, withoutPaths(err.Error()))
 				continue
 			}
+			knowPath(paths.Staging)
 			sp.dir = sp.login + "\x00" + paths.Staging
 		}
 	}
@@ -441,15 +446,15 @@ func dirReport(v staging.Verdict) stagingDirReport {
 
 // runStaging reads, decides, prints and returns the exit code; a prune without --confirm keeps a plan.
 func runStaging(ctx context.Context, in stagingInput, asJSON bool, stdout, stderr io.Writer) int {
+	knownMu.Lock()
+	knownPaths = nil
+	knownMu.Unlock()
+	for _, s := range in.Stacks {
+		knowPath(s.StateDir)
+	}
 	stacks := readStacks(ctx, in)
 	provs := resolveProviders(ctx, in, stacks)
-	defer func() {
-		for _, p := range provs {
-			if p.closer != nil {
-				_ = p.closer.Close()
-			}
-		}
-	}()
+	defer func() { closeProviders(provs) }() // provs may be replaced by a confirm's re-resolution
 	rep := &stagingReport{SchemaVersion: 1, Directories: []stagingDirReport{}}
 	refused := false
 	for _, st := range stacks {
@@ -474,7 +479,7 @@ func runStaging(ctx context.Context, in stagingInput, asJSON bool, stdout, stder
 	}
 	dirs := directoriesOf(in, stacks, provs)
 	if in.Prune && in.Confirm != "" {
-		return confirmPrune(ctx, in, stacks, provs, rep, refused, asJSON, stdout, stderr)
+		return confirmPrune(ctx, in, stacks, &provs, rep, refused, asJSON, stdout, stderr)
 	}
 	var planItems []staging.PlanItem
 	for _, d := range dirs {
@@ -500,7 +505,7 @@ func runStaging(ctx context.Context, in stagingInput, asJSON bool, stdout, stder
 			err = staging.Save(in.Stacks[0].StateDir, p)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "hpcburst staging: keep the plan: %v\n", err)
+			fmt.Fprintf(stderr, "hpcburst staging: keep the plan: %s\n", withoutPaths(err.Error()))
 			return exitFail
 		}
 		rep.PlanID = p.ID
@@ -552,14 +557,14 @@ func providerNames(stacks []staging.Stack, provs []*stagingProvider) []string {
 // every given stack's API, its Providers (a Provider added or changed since is resolved again), of alloc/ and of the
 // queue, and only when it is still prunable; each removal under the agent's lock, on the plan's copy. Each item done
 // is recorded; an item now in use is done for this plan, which never removes it later; a completed plan is consumed.
-func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, provs []*stagingProvider,
+func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, provsp *[]*stagingProvider,
 	rep *stagingReport, refused, asJSON bool, stdout, stderr io.Writer) int {
 	p, err := staging.Load(in.Stacks[0].StateDir, in.Confirm)
 	if err != nil {
-		fmt.Fprintf(stderr, "hpcburst staging prune: --confirm %s: %v\n", in.Confirm, err)
+		fmt.Fprintf(stderr, "hpcburst staging prune: --confirm %s: %s\n", in.Confirm, withoutPaths(err.Error()))
 		return exitUsage
 	}
-	if !p.Matches(stateDirs(in), providerNames(stacks, provs)) {
+	if !p.Matches(stateDirs(in), providerNames(stacks, *provsp)) {
 		if len(rep.StacksNotRead) > 0 {
 			printStaging(stdout, rep, asJSON, true)
 			return exitStopped // a stack not read: its Providers can't be compared
@@ -581,9 +586,18 @@ func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, 
 		if pi.Done || stoppedDir[pi.Directory] {
 			continue
 		}
-		// The re-read before each item: every stack's API and its Providers, alloc/ and the queue.
+		// The re-read before each item: every stack's API, every Provider resolved afresh (a Provider added, changed
+		// or removed since is seen), alloc/ and the queue.
 		fresh := readStacks(ctx, in)
-		provs = refreshProviders(ctx, in, fresh, provs)
+		closeProviders(*provsp)
+		*provsp = resolveProviders(ctx, in, fresh)
+		provs := *provsp
+		for _, sp := range provs {
+			if !sp.managed && sp.dir == "" {
+				stopped = true // a Provider not resolved now: its own login's directories are refused below
+				rep.Unresolved = appendOnce(rep.Unresolved, sp.readErr.Error())
+			}
+		}
 		var d *stagingDirectory
 		for _, x := range directoriesOf(stagingInput{}, fresh, provs) {
 			if x.key == pi.Directory {
@@ -627,13 +641,13 @@ func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, 
 			}
 		}
 		if err := staging.Save(in.Stacks[0].StateDir, p); err != nil {
-			fmt.Fprintf(stderr, "hpcburst staging prune: record the plan's progress: %v\n", err)
+			fmt.Fprintf(stderr, "hpcburst staging prune: record the plan's progress: %s\n", withoutPaths(err.Error()))
 			failed = true
 		}
 	}
 	if p.Complete() {
 		if err := staging.Consume(in.Stacks[0].StateDir, p.ID); err != nil {
-			fmt.Fprintf(stderr, "hpcburst staging prune: consume the plan: %v\n", err)
+			fmt.Fprintf(stderr, "hpcburst staging prune: consume the plan: %s\n", withoutPaths(err.Error()))
 		}
 	} else {
 		rep.PlanID = p.ID
@@ -648,41 +662,55 @@ func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, 
 	return exitOK
 }
 
-// refreshProviders resolves the fresh stacks' cluster Providers again, keeping the open connection of one already
-// resolved with the same stack and name, and resolving one added since.
-func refreshProviders(ctx context.Context, in stagingInput, fresh []staging.Stack, old []*stagingProvider) []*stagingProvider {
-	byName := map[string]*stagingProvider{}
-	for _, p := range old {
-		byName[fmt.Sprint(p.stack)+"/"+p.name] = p
-	}
-	var keep []*stagingProvider
-	added := false
-	for si, st := range fresh {
-		for i := range st.Providers {
-			if p := byName[fmt.Sprint(si)+"/"+st.Providers[i].Name]; p != nil && (p.dir != "" || p.managed) {
-				keep = append(keep, p)
-			} else {
-				added = true
-			}
-		}
-	}
-	if !added {
-		return keep
-	}
-	// A Provider added or unresolved: resolve them all again (managed ones are skipped there), reusing nothing.
-	for _, p := range old {
+// closeProviders closes the Providers' connections.
+func closeProviders(provs []*stagingProvider) {
+	for _, p := range provs {
 		if p.closer != nil {
 			_ = p.closer.Close()
+			p.closer = nil
 		}
 	}
-	return resolveProviders(ctx, in, fresh)
 }
 
-// absPath is an absolute path in an error's text, which the report never prints (HBEP-11, What is staged, Output).
-var absPath = regexp.MustCompile(`(^|[\s'"(=:])/[^\s'"():,]+`)
+func appendOnce(list []string, s string) []string {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
 
-// withoutPaths is an error's text with every absolute path replaced by <path>.
-func withoutPaths(s string) string { return absPath.ReplaceAllString(s, "${1}<path>") }
+// absPath is an absolute path in an error's text, which the report never prints (HBEP-11, What is staged, Output):
+// from a slash after the line's start, a space, a quote, a parenthesis or an equals sign, to the next space or quote.
+var absPath = regexp.MustCompile(`(^|[\s'"(=])/[^\s'"]+`)
+
+// knownPaths are the paths a run knows (the state directories, the Providers' credentials files and resolved staging
+// directories), replaced whole first, so a path with a space in it goes too.
+var (
+	knownMu    sync.Mutex
+	knownPaths []string
+)
+
+func knowPath(p string) {
+	if p == "" {
+		return
+	}
+	knownMu.Lock()
+	defer knownMu.Unlock()
+	knownPaths = append(knownPaths, p)
+	sort.Slice(knownPaths, func(i, j int) bool { return len(knownPaths[i]) > len(knownPaths[j]) })
+}
+
+// withoutPaths is an error's text with every known path, then every other absolute path, replaced by <path>.
+func withoutPaths(s string) string {
+	knownMu.Lock()
+	for _, p := range knownPaths {
+		s = strings.ReplaceAll(s, p, "<path>")
+	}
+	knownMu.Unlock()
+	return absPath.ReplaceAllString(s, "${1}<path>")
+}
 
 func joinStates(ss []staging.State) string {
 	var out []string
