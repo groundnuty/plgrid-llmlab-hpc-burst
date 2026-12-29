@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/routingrecord"
 )
 
 // The load bounds' defaults, the schema defaults of spec.routing.loadBound
@@ -76,15 +77,27 @@ func Build(s Snapshot, in Inputs) *View {
 	for i := range s.Providers {
 		providers[s.Providers[i].Name] = &s.Providers[i]
 	}
+	routed := map[types.UID]bool{} // the Instances a served deployment of the snapshot has visited
 	for i := range s.Deployments {
 		md := &s.Deployments[i]
 		switch {
 		case md.Spec.Source.Served != nil:
 			v.addServed(md, byOwner[md.UID], providers, in)
+			for _, inst := range byOwner[md.UID] {
+				routed[inst.UID] = true
+			}
 		case md.Spec.Source.Managed != nil:
 			v.addManaged(md, providers, in)
 		}
 	}
+	// Every other Instance: no served ModelDeployment of the snapshot controls it (its own was deleted, or switched to
+	// managed), so it is never visited above and never routed.
+	for i := range s.Instances {
+		if inst := &s.Instances[i]; !routed[inst.UID] {
+			v.addRoute(inst, false, false, v.reasonOf(inst, nil, nil, nil, in))
+		}
+	}
+	sort.Slice(v.Routes, func(i, j int) bool { return v.Routes[i].Key < v.Routes[j].Key })
 	for _, m := range v.Models {
 		sort.Slice(m.Served, func(i, j int) bool { return m.Served[i].Key < m.Served[j].Key })
 		sort.Slice(m.Managed, func(i, j int) bool { return m.Managed[i].Key < m.Managed[j].Key })
@@ -133,6 +146,12 @@ func (v *View) addServed(md *v1alpha1.ModelDeployment, insts []*v1alpha1.Instanc
 	var err error
 	if d.TightPercent, d.LoosePercent, err = bounds(md.Spec.Routing); err != nil {
 		v.problemf("ModelDeployment %s: %v; it is not routed", d.Key, err)
+		// None of its Instances is routed; each one's reason is still the first of the list that holds, which may come
+		// before the invalid bound. The selection is read without a second problem for the log.
+		sel, _ := selectedProviders(md, providers)
+		for _, inst := range insts {
+			v.addRoute(inst, false, false, v.reasonOf(inst, md, sel, err, in))
+		}
 		return
 	}
 	if r := md.Spec.Routing; r != nil && r.MaxRequestDuration != nil {
@@ -142,7 +161,8 @@ func (v *View) addServed(md *v1alpha1.ModelDeployment, insts []*v1alpha1.Instanc
 	}
 	attached := v.attachedProviders(md, providers)
 	for _, inst := range insts {
-		if m := v.routable(md, d, inst, attached, in); m != nil {
+		m := v.routable(md, d, inst, attached, in)
+		if m != nil {
 			// Behind a router, an Instance whose router holds no worker healthy is not eligible
 			// (HBEP-5, Inside an Instance, Worker health).
 			if h := inst.Status.HealthyWorkers; h != nil && *h == 0 {
@@ -151,6 +171,7 @@ func (v *View) addServed(md *v1alpha1.ModelDeployment, insts []*v1alpha1.Instanc
 			d.Members = append(d.Members, m)
 			v.Joined[inst.UID] = true
 		}
+		v.addRoute(inst, m != nil, m != nil && m.Eligible, v.reasonOf(inst, md, attached, nil, in))
 	}
 	sort.Slice(d.Members, func(i, j int) bool { return d.Members[i].Key < d.Members[j].Key })
 	mm := v.model(md.Spec.Model)
@@ -161,16 +182,85 @@ func (v *View) addServed(md *v1alpha1.ModelDeployment, insts []*v1alpha1.Instanc
 // selection allows (HBEP-5, Notes, Routing policy). An unreadable selector
 // attaches none and is logged once.
 func (v *View) attachedProviders(md *v1alpha1.ModelDeployment, providers map[string]*v1alpha1.Provider) map[string]bool {
+	out, err := selectedProviders(md, providers)
+	if err != nil {
+		v.problemf("ModelDeployment %s: provider selector: %v; none of its Instances takes a new request", md.Namespace+"/"+md.Name, err)
+	}
+	return out
+}
+
+// selectedProviders is attachedProviders without the log: an unreadable selector
+// selects none, and its error is returned.
+func selectedProviders(md *v1alpha1.ModelDeployment, providers map[string]*v1alpha1.Provider) (map[string]bool, error) {
 	out := map[string]bool{}
 	for _, name := range sortedNames(providers) {
 		ok, err := selected(md.Spec.Providers, providers[name])
 		if err != nil {
-			v.problemf("ModelDeployment %s: provider selector: %v; none of its Instances takes a new request", md.Namespace+"/"+md.Name, err)
-			return map[string]bool{}
+			return map[string]bool{}, err
 		}
 		out[name] = ok
 	}
-	return out
+	return out, nil
+}
+
+// addRoute records an Instance's place in routing (View.Routes).
+func (v *View) addRoute(inst *v1alpha1.Instance, member, eligible bool, reason routingrecord.Reason) {
+	r := &Route{Key: inst.Namespace + "/" + inst.Name, Namespace: inst.Namespace, Name: inst.Name, UID: inst.UID, Member: member, Eligible: eligible, Reason: reason}
+	if ref := metav1.GetControllerOf(inst); ref != nil && ref.Kind == "ModelDeployment" {
+		r.Deployment = ref.Name
+	}
+	v.Routes = append(v.Routes, r)
+}
+
+// reasonOf is why the Instance is not an eligible member: the first reason of
+// HBEP-5's fixed list that holds (routingrecord.Reasons), the router's pause
+// aside, or "" when none does. Each condition is its own test, made in the
+// list's order, and none is read off which of routable's returns fired: the code
+// that decides membership tests them in another order, and several share one
+// branch there. md is the served ModelDeployment that controls the Instance, nil
+// when none does; attached is the set of Providers it selects; boundErr is its
+// load bound's error, when the bound is invalid.
+func (v *View) reasonOf(inst *v1alpha1.Instance, md *v1alpha1.ModelDeployment, attached map[string]bool, boundErr error, in Inputs) routingrecord.Reason {
+	phase := inst.Status.Phase
+	switch {
+	case inst.DeletionTimestamp != nil:
+		return routingrecord.Deleting
+	case phase == v1alpha1.InstanceEnded:
+		return routingrecord.Ended
+	case phase == v1alpha1.InstanceDraining:
+		return routingrecord.Draining
+	case md == nil:
+		return routingrecord.NoServedDeployment
+	case inst.Status.LeaseEnd == nil:
+		return routingrecord.NoLeaseEnd
+	}
+	prov := v.Providers[inst.Labels[v1alpha1.LabelProvider]]
+	switch {
+	case prov == nil, prov.Profile != nil && prov.Kind == v1alpha1.PlatformManaged:
+		return routingrecord.ProviderUnknownOrManaged
+	case prov.Profile == nil:
+		return routingrecord.ProfileMissing
+	case !attached[prov.Name]:
+		return routingrecord.ProviderNotSelected
+	}
+	drain, err := v1alpha1.DrainStart(inst.Status.LeaseEnd.Time, prov.Profile.Spec, md.Spec.Routing)
+	switch {
+	case err != nil:
+		return routingrecord.DrainStartNotComputable
+	case !in.Now.Before(drain):
+		return routingrecord.PastDrainStart
+	case boundErr != nil:
+		return routingrecord.InvalidLoadBound
+	case phase != v1alpha1.InstanceReady:
+		return routingrecord.NotReady
+	case !in.HasTransport(inst.UID):
+		return routingrecord.NotRegistered
+	case conditionTrue(inst.Status.Conditions, v1alpha1.ConditionAgentUnreachable):
+		return routingrecord.AgentUnreachable
+	case inst.Status.HealthyWorkers != nil && *inst.Status.HealthyWorkers == 0:
+		return routingrecord.NoHealthyWorker
+	}
+	return ""
 }
 
 // routable returns the Instance's routing entry when it is routable at

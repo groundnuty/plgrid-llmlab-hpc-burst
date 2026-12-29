@@ -113,6 +113,9 @@ var wantControllerRules = map[string][]string{
 // in hpcburst-system alone, and a lock is GET, CREATE and UPDATE. A create carries no name (the authorizer does not
 // know the name of a Lease that does not exist yet). The lifecycle READS the front's Lease and never writes it. The
 // Provider managers' Leases are provider-<name>, one per Provider and made at run time, so that role has no names.
+// The front's Role also holds its routing record (beta; HBEP-11, Controllers; #834): get and update of the one
+// ConfigMap hpcburst-front-routing, the core group's (written "" here, so the line starts with a space), and no
+// create, which the launcher makes.
 var wantLeaseRules = map[string][]string{
 	"hpcburst-lifecycle": {
 		"coordination.k8s.io leases create",
@@ -129,6 +132,8 @@ var wantLeaseRules = map[string][]string{
 		"coordination.k8s.io leases create",
 		"coordination.k8s.io leases get name=front",
 		"coordination.k8s.io leases update name=front",
+		" configmaps get name=hpcburst-front-routing",
+		" configmaps update name=hpcburst-front-routing",
 	},
 }
 
@@ -246,9 +251,19 @@ func TestTheLeaseNamesOfTheRolesAreTheNamesTheCodeUses(t *testing.T) {
 	if v1alpha1.LeaseLifecycle != "lifecycle" || v1alpha1.LeaseFront != "front" {
 		t.Fatalf("the Lease names are %q and %q: update the roles' resourceNames, and wantLeaseRules", v1alpha1.LeaseLifecycle, v1alpha1.LeaseFront)
 	}
+	if v1alpha1.FrontRoutingConfigMap != "hpcburst-front-routing" {
+		t.Fatalf("the routing record's ConfigMap is %q: update the front's Role and wantLeaseRules", v1alpha1.FrontRoutingConfigMap)
+	}
 	for id, lines := range wantLeaseRules {
 		for _, l := range lines {
-			if _, n, ok := strings.Cut(l, " name="); ok && n != v1alpha1.LeaseLifecycle && n != v1alpha1.LeaseFront {
+			_, n, ok := strings.Cut(l, " name=")
+			switch {
+			case !ok:
+			case strings.HasPrefix(l, " configmaps "):
+				if n != v1alpha1.FrontRoutingConfigMap {
+					t.Errorf("%s's ConfigMap rule %q names %q, which the front does not write", id, l, n)
+				}
+			case n != v1alpha1.LeaseLifecycle && n != v1alpha1.LeaseFront:
 				t.Errorf("%s's Lease rule %q names %q, which the code does not use", id, l, n)
 			}
 		}
@@ -281,6 +296,26 @@ func TestControllerManifestIsRefusedWhenItsShapeIsWrong(t *testing.T) {
 	setRule := func(role *unstructured.Unstructured, key string, val []any) {
 		rules, _, _ := unstructured.NestedSlice(role.Object, "rules")
 		rules[0].(map[string]any)[key] = val
+		_ = unstructured.SetNestedSlice(role.Object, rules, "rules")
+	}
+	// setRecordRule sets a key of the front Role's rule of the core group, its routing record's; a nil val removes it.
+	setRecordRule := func(role *unstructured.Unstructured, key string, val []any) {
+		rules, _, _ := unstructured.NestedSlice(role.Object, "rules")
+		found := false
+		for _, r := range rules {
+			rm := r.(map[string]any)
+			if g, _ := rm["apiGroups"].([]any); len(g) == 1 && g[0] == "" {
+				found = true
+				if val == nil {
+					delete(rm, key)
+				} else {
+					rm[key] = val
+				}
+			}
+		}
+		if !found {
+			t.Fatal("the front's Role holds no rule of the core group")
+		}
 		_ = unstructured.SetNestedSlice(role.Object, rules, "rules")
 	}
 	for _, c := range []struct {
@@ -343,6 +378,39 @@ func TestControllerManifestIsRefusedWhenItsShapeIsWrong(t *testing.T) {
 			_ = unstructured.SetNestedSlice(r.Object, rules, "rules")
 			return o
 		}, "wildcard"},
+		// The front's routing record (HBEP-11, Controllers): get and update of its one ConfigMap, in its own Role alone.
+		{"the record rule with a create", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "verbs", []any{"get", "update", "create"})
+			return o
+		}, "get and update alone"},
+		{"the record rule with a list", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "verbs", []any{"get", "list"})
+			return o
+		}, "get and update alone"},
+		{"the record rule on another ConfigMap", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "resourceNames", []any{"kube-root-ca.crt"})
+			return o
+		}, "the one name"},
+		{"the record rule on a second ConfigMap", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "resourceNames", []any{"hpcburst-front-routing", "other"})
+			return o
+		}, "the one name"},
+		{"the record rule with no name", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "resourceNames", nil)
+			return o
+		}, "the one name"},
+		{"the record rule on Secrets", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			setRecordRule(find(o, "Role", "hpcburst-front"), "resources", []any{"secrets"})
+			return o
+		}, "configmaps alone"},
+		{"the record rule in the lifecycle's Role", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
+			front := find(o, "Role", "hpcburst-front")
+			rules, _, _ := unstructured.NestedSlice(front.Object, "rules")
+			r := find(o, "Role", "hpcburst-lifecycle")
+			own, _, _ := unstructured.NestedSlice(r.Object, "rules")
+			_ = unstructured.SetNestedSlice(r.Object, append(own, rules[len(rules)-1]), "rules")
+			return o
+		}, "only the front's Role"},
 		{"a Role in another namespace", func(o []*unstructured.Unstructured) []*unstructured.Unstructured {
 			find(o, "Role", "hpcburst-front").SetNamespace("default")
 			return o

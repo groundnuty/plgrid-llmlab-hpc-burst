@@ -105,6 +105,14 @@ func TestThePolicyGivesEachRequestItsLevel(t *testing.T) {
 	add(request{user: "system:serviceaccount:hpcburst-system:hpcburst-other", verb: "update", group: "coordination.k8s.io", resource: "leases", namespace: "hpcburst-system"}, meta, "another account of the namespace")
 	add(request{user: lifecycle, verb: "get", group: "", resource: "leases", namespace: "hpcburst-system"}, meta, "a leases resource of another group")
 	add(request{user: lifecycle, verb: "update", group: "", resource: "configmaps"}, meta, "a controller's other write")
+	// The front's routing record (beta; HBEP-5, Request path, The routing record; #834): its read and update of the ConfigMap
+	// hpcburst-front-routing in hpcburst-system are logged at Metadata, a line each, like any other request: rule 1 names Leases
+	// alone, and the record is written at most every 2 s and at least every 5 minutes, so the lines stay few, and a refused
+	// one (a role that lost the rule) leaves its 403 in the log. An agent's read of it, for the inventory, likewise.
+	for _, verb := range []string{"get", "update"} {
+		add(request{user: front, verb: verb, group: "", resource: "configmaps", namespace: "hpcburst-system"}, meta, "the front's routing record is logged at Metadata")
+	}
+	add(request{user: agentA, verb: "get", group: "", resource: "configmaps", namespace: "hpcburst-system"}, meta, "an agent's read of the routing record is logged at Metadata")
 
 	// Rule 2, RequestResponse: the WRITES of Operations, their status, Approvals and ApprovalPolicies, by every user.
 	for _, res := range []struct{ resource, sub string }{{"operations", ""}, {"operations", "status"}, {"approvals", ""}, {"approvalpolicies", ""}} {

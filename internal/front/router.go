@@ -16,6 +16,7 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/balancer"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/clock"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/inventory"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/front/routingrecord"
 )
 
 // Router holds the routing view and one balancer group per served
@@ -50,6 +51,12 @@ type Router struct {
 	leaseEnds map[types.UID]time.Time
 	mds       map[string]*v1alpha1.ModelDeployment // for events
 	profiles  map[string]*v1alpha1.PlatformProfile
+
+	// record is the routing record's entries as the last rebuild made them (recordLocked), and onRecord, when set,
+	// is told when a rebuild changes them: the record writer's debounce (record.go). It is set before the router's
+	// first Update and never changed after; it is called under mu and must not block or take mu.
+	record   []routingrecord.Entry
+	onRecord func()
 
 	// usageFailing: a usage write has failed and none has succeeded since.
 	// usageNote is the event's message, from the latest failure, and
@@ -311,6 +318,9 @@ func (r *Router) rebuildLocked() {
 	r.reportShortLocked(v.ShortProfiles)
 	r.logProblemsLocked(v.Problems)
 	r.scheduleLocked(v.NextChange, now)
+	// The routing record follows the view, the pauses as they stand after this rebuild included (HBEP-5, Request path,
+	// The routing record).
+	r.recordLocked(now)
 	// The view has changed: a join, an Instance eligible again, the cap going off or a managed target that is eligible may have freed a route of a
 	// Workload that waits, and a Workload may have left the view. The wake is handed off: a Workload's mutex comes before this one.
 	r.wakeAsync()

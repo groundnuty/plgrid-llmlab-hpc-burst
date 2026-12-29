@@ -123,9 +123,10 @@ func controllerObjects() (*controllerManifest, error) {
 // controllerManifestOf sorts decoded objects into a controllerManifest. It refuses anything but the three
 // ServiceAccounts of hpcburst-system, the three ClusterRoles and ClusterRoleBindings, and the three Roles and
 // RoleBindings of hpcburst-system, each once; a binding that names more than its one ServiceAccount or a
-// role of another name, a role with an aggregationRule, a Role that grants anything but the Lease verbs, and
-// a rule with a wildcard in its groups, resources or verbs. A change to the file that the launcher does not
-// understand stops here and not at a start, and a role cannot grow a wildcard in silence.
+// role of another name, a role with an aggregationRule, a Role that grants anything but the Lease verbs and the
+// front's routing record (frontRecordRule), and a rule with a wildcard in its groups, resources or verbs. A change
+// to the file that the launcher does not understand stops here and not at a start, and a role cannot grow a
+// wildcard in silence.
 func controllerManifestOf(objs []*unstructured.Unstructured) (*controllerManifest, error) {
 	m := &controllerManifest{}
 	for _, o := range objs {
@@ -179,9 +180,15 @@ func controllerManifestOf(objs []*unstructured.Unstructured) (*controllerManifes
 					}
 				}
 			}
-			// The namespaced Role is the Lease verbs and nothing else: what a controller does in
-			// hpcburst-system alone.
+			// The namespaced Role is the Lease verbs and nothing else, what a controller does in
+			// hpcburst-system alone; the front's also holds the one rule of its routing record.
 			if r.GetKind() == "Role" {
+				if g, _ := rm["apiGroups"].([]any); len(g) == 1 && g[0] == "" {
+					if err := frontRecordRule(r.GetName(), rm); err != nil {
+						return nil, err
+					}
+					continue
+				}
 				if g, _ := rm["apiGroups"].([]any); len(g) != 1 || g[0] != "coordination.k8s.io" {
 					return nil, fmt.Errorf("the Role %s grants %v in %s, want the Lease verbs of coordination.k8s.io alone", r.GetName(), rm["apiGroups"], v1alpha1.ControllerNamespace)
 				}
@@ -207,6 +214,32 @@ func controllerManifestOf(objs []*unstructured.Unstructured) (*controllerManifes
 		}
 	}
 	return m, nil
+}
+
+// frontRecordRule checks a Role's rule of the core group: the front's grant of its routing record (HBEP-11,
+// Controllers; beta, #834), which only the front's Role holds, on configmaps, narrowed to the one name
+// v1alpha1.FrontRoutingConfigMap, with no verb but get and update: never a create, which a role cannot narrow by
+// name, and never another ConfigMap.
+func frontRecordRule(role string, rm map[string]any) error {
+	if role != ControllerFrontIdentity {
+		return fmt.Errorf("the Role %s grants %v of the core group in %s: only the front's Role holds a rule of it, its routing record's", role, rm["resources"], v1alpha1.ControllerNamespace)
+	}
+	if res, _ := rm["resources"].([]any); len(res) != 1 || res[0] != "configmaps" {
+		return fmt.Errorf("the Role %s grants %v of the core group, want configmaps alone (its routing record)", role, rm["resources"])
+	}
+	if names, _ := rm["resourceNames"].([]any); len(names) != 1 || names[0] != v1alpha1.FrontRoutingConfigMap {
+		return fmt.Errorf("the Role %s grants the ConfigMaps %v, want the one name %s", role, rm["resourceNames"], v1alpha1.FrontRoutingConfigMap)
+	}
+	verbs, _ := rm["verbs"].([]any)
+	if len(verbs) == 0 {
+		return fmt.Errorf("the Role %s's rule of its routing record has no verbs", role)
+	}
+	for _, v := range verbs {
+		if v != "get" && v != "update" {
+			return fmt.Errorf("the Role %s grants %v on its routing record, want get and update alone (no create: the launcher makes it)", role, v)
+		}
+	}
+	return nil
 }
 
 // InstallControllerRBAC makes the three ServiceAccounts, the roles and the bindings exist and be the manifest's,

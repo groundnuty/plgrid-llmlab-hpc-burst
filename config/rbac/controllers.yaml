@@ -297,7 +297,11 @@ rules:
     verbs: ["get", "create", "update"]
 ---
 # hpcburst-front: its own Lease, its heartbeat (v1alpha1.LeaseFront; internal/front/lease.go): get and update, and
-# the create of the first take.
+# the create of the first take. And its routing record (beta; HBEP-5, Request path, The routing record; HBEP-11,
+# Controllers; #834): the ConfigMap v1alpha1.FrontRoutingConfigMap, which the launcher creates empty at every up and
+# upgrade, and which the front reads and updates (internal/front/record.go, recordWriter.put): get and update on that
+# one name, with NO create (a role cannot narrow a create by name, so the launcher makes it) and no other ConfigMap. It
+# is a rule of this Role, in hpcburst-system alone: a ClusterRole would grant the name in every namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -310,6 +314,10 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     resourceNames: ["front"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["hpcburst-front-routing"]
     verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -97,6 +97,11 @@ type leaseKeeper struct {
 	// onHeld, when set, runs after each beat that leaves the front holding
 	// the Lease: the event that waited for a Lease to regard goes out then.
 	onHeld func()
+	// onTake, when set, runs after a beat that leaves the front holding the
+	// Lease when the beat before did not (the first take, or a take or renewal
+	// after a failure), before onHeld: the routing record is written at once
+	// then (HBEP-5, Request path, The routing record).
+	onTake func()
 
 	cur *coordinationv1.Lease // the Lease as last written
 	// observed, previous: the start's observation. The first read of the
@@ -154,6 +159,7 @@ func (k *leaseKeeper) run(ctx context.Context) {
 // beat takes the Lease when the front does not hold it, and renews it when it
 // does.
 func (k *leaseKeeper) beat(ctx context.Context) {
+	wasHeld := k.ref.held()
 	var err error
 	if k.cur == nil {
 		err = k.take(ctx)
@@ -166,6 +172,9 @@ func (k *leaseKeeper) beat(ctx context.Context) {
 		return
 	}
 	k.lastErr = ""
+	if !wasHeld && k.onTake != nil {
+		k.onTake()
+	}
 	if k.onHeld != nil {
 		k.onHeld()
 	}

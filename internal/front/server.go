@@ -202,6 +202,16 @@ func Run(ctx context.Context, o Options) error {
 	metrics.enableUsageLog(fwd)
 	router := NewRouter(cfg, o.Clock, o.Transports, o.Recorder, o.Log, metrics)
 	defer router.closePins()
+	// The run ID, drawn once for this start: the Lease keeper writes it on the heartbeat Lease and the routing record
+	// carries it (HBEP-5, Request path, The routing record).
+	runID := newRunID()
+	var recorder *recordWriter
+	if o.Kube != nil {
+		// The routing record's writer hears of each change of the view from the router's first rebuild on; it writes
+		// only once the keeper below holds the Lease.
+		recorder = newRecordWriter(o.Kube, o.Clock, o.Log, runID, router.lease.held, router.routingEntries)
+		router.onRecord = recorder.changed
+	}
 	watch, err := startWatch(ctx, o, router)
 	if err != nil {
 		return err
@@ -212,7 +222,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	proxy := NewProxy(ProxyOptions{Config: cfg, Host: o.Host, Clock: o.Clock, Router: router, Transports: o.Transports, Keys: keys, Sink: sink, Metrics: metrics, Log: o.Log, Records: records})
 	proxy.keySet = keySet
-	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel, keys: keySet, RunID: newRunID()}
+	f := &Front{Router: router, Watch: watch, Proxy: proxy, Sink: sink, Metrics: metrics, UsageLog: fwd, Tunnel: tunnel, keys: keySet, RunID: runID}
 	if o.KeysReload != nil {
 		// The reloads run until Run returns, and Run waits for the loop, so nothing outlives it.
 		if o.keySetHook != nil {
@@ -259,13 +269,19 @@ func Run(ctx context.Context, o Options) error {
 	}
 	o.Log.Info("front serving", "client", f.Client.String(), "dialHome", f.Dial.String(), "mode", o.Mode)
 	if o.Kube != nil {
-		// The heartbeat Lease, and with it the ObservationGap of a restart.
-		// It stops with ctx, and Run waits for it so nothing outlives Run.
+		// The heartbeat Lease, and with it the ObservationGap of a restart, and
+		// the routing record, written while the front holds the Lease. Both stop
+		// with ctx, and Run waits for them so nothing outlives Run.
 		var keeper sync.WaitGroup
-		keeper.Add(1)
+		keeper.Add(2)
+		go func() {
+			defer keeper.Done()
+			recorder.run(ctx)
+		}()
 		go func() {
 			defer keeper.Done()
 			k := newLeaseKeeper(o.Kube, o.Clock, o.Recorder, router.lease, o.Log, f.RunID)
+			k.onTake = recorder.taken
 			k.onHeld = func() {
 				router.flushUsageEvent()
 				// The probe's heartbeat is judged here, apart from its loop.
