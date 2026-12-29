@@ -159,6 +159,22 @@ type DeploymentRow struct {
 	// EligibleInstances is how many of its Instances the front's current routing record holds eligible, or why that
 	// is not known (beta; #834).
 	EligibleInstances Fact `json:"eligibleInstances,omitzero"`
+	// HostShare is the deployment's spec.resources and which of its allowed Providers' partitions fit it now, by the
+	// lifecycle controller's own rule (v1alpha1.HostShareFits; beta; HBEP-7, Provisioning; #834). Left out when the
+	// deployment sets no spec.resources.
+	HostShare *HostShareFact `json:"hostShare,omitempty"`
+}
+
+// HostShareFact is a served deployment's host share and the allowed Providers whose partitions fit it: Fits and
+// FitsNot by name, sorted, and NotKnown for an allowed Provider whose partition couldn't be read (it is missing, or
+// its profile is, its profile isn't a batch one, or it allows no described partition), which the controller reports
+// as ProviderUnavailable. A managed Provider is left out, as the controller leaves it out of a served deployment.
+type HostShareFact struct {
+	CPUsPerGPU *int32   `json:"cpusPerGpu,omitempty"`
+	MemPerGPU  string   `json:"memPerGpu,omitempty"`
+	Fits       []string `json:"fits"`
+	FitsNot    []string `json:"fitsNot"`
+	NotKnown   []string `json:"notKnown,omitempty"`
 }
 
 // EndedFact is a deployment's recorded end as the inventory shows it.

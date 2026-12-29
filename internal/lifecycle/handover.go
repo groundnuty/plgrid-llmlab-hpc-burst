@@ -119,7 +119,14 @@ func (p *pass) noProvider() {
 			short++
 		}
 	}
-	if len(p.sizingRefused) > 0 && len(p.sizingRefused) == countUsable(p.providers)-short {
+	refused := len(p.sizingRefused)
+	if len(p.hostShareRefused) > 0 && p.md != nil && len(hostShareOf(p.providers, p.md.Spec.Resources).fits) > 0 {
+		// An allowed Provider's partition fits the host share, but that Provider can't take the Instance now (it is
+		// unusable or too short): that is its own condition (ProviderUnavailable, PartitionTooShort), never an
+		// unsupported spec (HBEP-7, Provisioning: a host share above the profile).
+		refused -= len(p.hostShareRefused)
+	}
+	if refused > 0 && refused == countUsable(p.providers)-short {
 		msg := p.firstByProvider(p.sizingRefused)
 		p.specErr = msg
 		p.degrade(v1alpha1.ReasonSpecUnsupported, "%s", msg)

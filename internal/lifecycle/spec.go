@@ -66,7 +66,12 @@ type servedPlan struct {
 
 // unsupported is a spec the controller refuses (Degraded, SpecUnsupported):
 // nothing is provisioned for it.
-type unsupported struct{ msg string }
+// unsupported is a spec the framework refuses. hostShare marks a refusal for a host share above a partition
+// (partitionSizingShare), which is unsupported only when no allowed Provider's partition fits (noProvider).
+type unsupported struct {
+	msg       string
+	hostShare bool
+}
 
 func (u *unsupported) Error() string { return u.msg }
 

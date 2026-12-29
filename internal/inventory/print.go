@@ -69,6 +69,9 @@ func WriteText(w io.Writer, inv *Inventory) error {
 			counts += ", eligible " + d.EligibleInstances.String()
 		}
 		p("    instances %d (%s), %s, %s", d.Instances, counts, ends, uses)
+		if h := d.HostShare; h != nil {
+			p("    host share %s: fits %s; not %s%s", hostShareText(h), listOr(h.Fits), listOr(h.FitsNot), notKnownText(h.NotKnown))
+		}
 	}
 	none(&b, len(inv.ModelDeployments))
 
@@ -174,4 +177,30 @@ func retentionText(r RetentionRow) string {
 		parts = append(parts, "profile maxIdle "+r.ProfileMaxIdle.String())
 	}
 	return strings.Join(parts, ", ")
+}
+
+// hostShareText is a host share's values, as spec.resources sets them.
+func hostShareText(h *HostShareFact) string {
+	var parts []string
+	if h.CPUsPerGPU != nil {
+		parts = append(parts, fmt.Sprintf("cpusPerGpu %d", *h.CPUsPerGPU))
+	}
+	if h.MemPerGPU != "" {
+		parts = append(parts, "memPerGpu "+h.MemPerGPU)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func listOr(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
+}
+
+func notKnownText(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return "; not known " + strings.Join(names, ", ")
 }
