@@ -537,8 +537,8 @@ func TestAFailedWriteIsLoggedAndMadeAgainAtTheNextChangeOrRefresh(t *testing.T) 
 	if w := f.record().Written; !w.Equal(h.clk.Now()) {
 		t.Errorf("written at %s, want the second refresh's %s", w, h.clk.Now())
 	}
-	if n := f.configMapWrites("create"); n != 0 {
-		t.Errorf("the front created a ConfigMap (%d creates): it must not", n)
+	if n := f.configMapWrites("create"); n != 1 {
+		t.Errorf("%d creates of a ConfigMap, want the one the test made as the launcher: the front never creates it", n)
 	}
 }
 
