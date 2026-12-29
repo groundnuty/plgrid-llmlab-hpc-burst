@@ -1,13 +1,15 @@
 # An example systemd user unit for one hpc-burst host (beta; #834; docs/operations.md, Starting at boot).
 #
-# Copy it to ~/.config/systemd/user/hpcburst.service, replace the placeholders, then run
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now hpcburst.service
-#   loginctl enable-linger "$USER"     (so the unit starts at boot, before anyone logs in)
-#
 # The unit starts the host with `hpcburst up --resume`: the options of its last successful up or upgrade, which the
-# state directory keeps. So the host's first start is a manual `hpcburst up` with every option it needs; after that,
-# the unit starts and stops it. Stopping the unit runs `hpcburst down`, which keeps those options for the next start.
+# state directory keeps. Stopping the unit runs `hpcburst down`, which keeps those options for the next start. So:
+#   1. start the host once by hand, `hpcburst up` with every option it needs, and check it;
+#   2. stop it, `hpcburst down`: the unit's `up --resume` refuses while a host runs;
+#   3. copy this file to ~/.config/systemd/user/hpcburst.service, replace the placeholders, then run
+#        systemctl --user daemon-reload
+#        systemctl --user enable --now hpcburst.service
+#        loginctl enable-linger "$USER"     (so the unit starts at boot, before anyone logs in)
+# To retire the host, run `systemctl --user disable --now hpcburst.service`: its stop runs `hpcburst down`. A `disable`
+# without --now stops nothing, and a `hpcburst down` alone leaves the unit enabled, so the host starts again at boot.
 
 [Unit]
 Description=hpc-burst control plane (one host)
