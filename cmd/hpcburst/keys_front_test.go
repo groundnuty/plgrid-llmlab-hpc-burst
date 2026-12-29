@@ -33,6 +33,9 @@ import (
 // listener at base+7; its client listener is frontClientPort. TestFrontSupervision's block, one test at a time.
 const keysRigBase = 29220
 
+// keysRigTestenvBase is the rig's API server's port block, 29208-29211 (internal/testenv: inside 29200-29219).
+const keysRigTestenvBase = "29208"
+
 type frontRig struct {
 	t       *testing.T
 	dir     string // the state directory
@@ -66,6 +69,12 @@ func newFrontRig(t *testing.T, initial string) *frontRig {
 	}
 	ctx := context.Background()
 	work := shortTmp(t, false)
+	// The API server's block: 29208-29211, which no other package's tests take (api/v1alpha1/e2e has the default
+	// 29200, internal/lifecycle 29204, providerctl/e2e 29212, managed/e2e 29216), so go test ./... can run them
+	// side by side.
+	if os.Getenv("HPCBURST_TESTENV_PORT_BASE") == "" {
+		t.Setenv("HPCBURST_TESTENV_PORT_BASE", keysRigTestenvBase)
+	}
 	cp, err := testenv.Start(ctx, filepath.Join(work, "cp"), testenv.Options{WithoutControllerManager: true})
 	if err != nil {
 		t.Fatalf("the API server: %v", err)
@@ -377,7 +386,21 @@ func TestKeysAndRestartAgainstTheRealFront(t *testing.T) {
 		t.Fatal(err)
 	}
 	attempts := r.mustKeys().Attempts
-	res = r.cli("keys", "reload", st, r.dir)
+	// The command holds the lock until its reload's result is known: once the front's attempt is in, while the
+	// command still waits for one that read its file, another command cannot take the lock.
+	pending := make(chan cliResult, 1)
+	go func() { pending <- cli(t, "keys", "reload", st, r.dir) }()
+	waitFor(t, 20*time.Second, "the front's reload attempt after the path change", func() bool { k, ok := r.healthKeys(); return ok && k.Attempts > attempts })
+	lf, err := os.OpenFile(moved+".lock", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("the reload's lock file: %v", err)
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != syscall.EWOULDBLOCK {
+		t.Errorf("the lock was free (%v) while the reload still waited for its result", err)
+	}
+	lf.Close()
+	res = <-pending
+	r.outputs.WriteString(res.out + res.err)
 	if res.code != exitStopped || !strings.Contains(res.out, "no reload attempt that read the file came within 30s") {
 		t.Fatalf("reload after a path change: exit %d, %q %q", res.code, res.out, res.err)
 	}

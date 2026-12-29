@@ -165,3 +165,25 @@ func TestUpgradeRefusesAKeysFileTheFrontsLoaderRejects(t *testing.T) {
 		}
 	}
 }
+
+// TestRestartFrontExitsWithNothingToRestart: no host runs from the state directory: 3; a host whose record has no
+// front: 2. Neither signals anything (the record's processes do not exist).
+func TestRestartFrontExitsWithNothingToRestart(t *testing.T) {
+	e := newRefusalEnv(t)
+	if r := cli(t, "restart", "front", "--state-dir", e.state); r.code != exitStopped || !strings.Contains(r.err, "no host runs") {
+		t.Fatalf("no host: exit %d, %q", r.code, r.err)
+	}
+	st := launcher.State{Schema: 1, Version: "v1.36.5+k3s1", StartedAt: time.Now().UTC(),
+		Ports: launcher.Ports{API: 29220, HTTPS: 29221, KCM: 29222, Agent: 29223, LB: 29225, Controller: 29226},
+		Procs: []launcher.ProcRec{{Name: "k3s", PID: 4242, StartTicks: 7, BootID: "not-this-boot"}}}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(e.state, "state.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := cli(t, "restart", "front", "--state-dir", e.state); r.code != exitUsage || !strings.Contains(r.err, "runs no front") {
+		t.Fatalf("no front configured: exit %d, %q", r.code, r.err)
+	}
+	if r := cli(t, "restart", "front", "--state-dir", e.state, "--json"); r.code != exitUsage || !strings.Contains(r.out, `"outcome": "not_configured"`) {
+		t.Fatalf("no front configured, --json: exit %d, %q", r.code, r.out)
+	}
+}

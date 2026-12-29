@@ -166,11 +166,23 @@ func TestKeysEditTheFileWithoutAFront(t *testing.T) {
 	if r := e.run("list", "--json"); r.code != exitOK || json.Unmarshal([]byte(r.out), &listed) != nil || strings.Join(listed.IDs, ",") != "alice-7c1,bob-3d9" || listed.KeysFile != e.keys {
 		t.Fatalf("list --json: exit %d, %q", r.code, r.out)
 	}
+	// Each edit is a new file renamed over the old one, never a write into it.
+	inode := func() uint64 {
+		fi, err := os.Stat(e.keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Sys().(*syscall.Stat_t).Ino
+	}
+	ino0 := inode()
 	if r := e.run("revoke", "alice-7c1"); r.code != exitStopped || !strings.Contains(r.out, "revoked alice-7c1") {
 		t.Fatalf("revoke: exit %d, %q %q", r.code, r.out, r.err)
 	}
 	if _, ok := e.loaded().Match(alice); ok {
 		t.Error("the revoked key still matches")
+	}
+	if inode() == ino0 {
+		t.Error("revoke wrote into the keys file in place; an edit renames a checked temporary file over it")
 	}
 	if r := e.run("revoke", "nobody"); r.code != exitFail || !strings.Contains(r.err, "no key has the id") {
 		t.Fatalf("revoke of an absent id: exit %d, %q", r.code, r.err)
