@@ -47,8 +47,10 @@ const rkPassDelay = 29 * time.Minute
 func rkAt(h, m, s int) time.Time { return hoT(8+h, m, s) }
 
 // rkRig is the rig with per-Allocation engines: the time per output token each warm-up measures, the engine's
-// StartDelay, and an optional health double. noWait says the Provider has observed no queue wait ("no wait observed
-// on A"); otherwise its status keeps 20 waits of 1 h each, as the fixture says.
+// StartDelay, and an optional health double. noWait says each replacement is due at its primary's start: the
+// Provider's status keeps one wait longer than the 12 h lease, so the plan clamps at the start (HBEP-7, Test plan, "A
+// replacement waits for no ranking", as amended 2026-12-29: before, no wait observed did this; now that plans from the
+// primary's own wait or the 1 h default). Otherwise its status keeps 20 waits of 1 h each, as the fixture says.
 type rkRig struct {
 	*rig
 	tpot   map[string]time.Duration
@@ -119,7 +121,7 @@ func (h *rkRig) step() {
 		h.t.Fatalf("provider sync: %v", err)
 	}
 	if h.noWait {
-		hoSetWaits(h.rig)
+		hoSetWaits(h.rig, 13*time.Hour)
 	} else {
 		hoSetWaits(h.rig, slicesOf(20, time.Hour)...)
 	}

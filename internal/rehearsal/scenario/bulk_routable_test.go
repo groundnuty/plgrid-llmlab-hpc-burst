@@ -37,8 +37,8 @@ import (
 //
 // routable is a property of the model, not of one Instance: true for any eligible Instance, or any
 // managed entry that is not paused. startServing's deployment has no managed entry, but a replacement
-// can stand beside the primary (the controller creates it at the primary's start; TestRehearsalDirect's
-// comment). So a true answer rules out no_ready_target, which is what the key search's first request
+// can stand beside the primary (on the rehearsal's lease of minutes the controller creates it at the primary's
+// start; TestRehearsalDirect's comment). So a true answer rules out no_ready_target, which is what the key search's first request
 // met; it does not say which Instance the ring places a key on. KeyFor settles that, by the Instance
 // each reply's usage record names.
 func frontRoutes(addr, key, model string) (routes bool, why string) {

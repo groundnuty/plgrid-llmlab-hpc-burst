@@ -197,6 +197,11 @@ func (p *pass) failNoted(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reas
 // keep on failure keeps (keepableReason). On a Provider with keepOnFailure the Allocation may be kept for a retry
 // (decideKeep): the mark is written before the end, and the end then releases nothing (HBEP-7, Keep on failure).
 func (p *pass) failEnd(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, note string, rehash bool) error {
+	// A failed first start of a proven ID whose mark names another Instance that has not ended waits for that end, so it
+	// is judged against a settled mark (proven.go).
+	if p.retryWaits(in, reason) {
+		return nil
+	}
 	p.r.Recorder.Event(in, nil, eventFailing, reason, note)
 	// A crash-loop hold's record is written before the end, so a crash between the two never loses it (hold.go).
 	if err := p.recordHold(in, reason, msg); err != nil {
@@ -244,6 +249,14 @@ func (p *pass) endCaused(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reas
 
 // endReleasing is end, releasing the Allocation with cause when cause is set.
 func (p *pass) endReleasing(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason, msg, cause string) error {
+	// A retry mark naming the Instance is dropped before any end but a failed first start; a failed drop ends nothing
+	// (proven.go).
+	if err := p.dropUnspentMark(in, reason); err != nil {
+		return err
+	}
+	if err := p.persistReady(in); err != nil {
+		return err
+	}
 	release := cause != ""
 	now := metav1.NewTime(p.now)
 	if err := p.setStatus(in, func(s *v1alpha1.InstanceStatus) {
@@ -364,6 +377,10 @@ func (p *pass) shutdownInstance(in *v1alpha1.Instance, alloc *v1alpha1.Allocatio
 func (p *pass) startDrain(in *v1alpha1.Instance) error {
 	if in.Status.Phase == v1alpha1.InstanceDraining {
 		return nil
+	}
+	// What observing it ready did to the proven IDs is made durable before it leaves ready (proven.go).
+	if err := p.persistReady(in); err != nil {
+		return err
 	}
 	if _, ok := drainBegan(in); !ok {
 		if err := p.setMeta(in, func(n *v1alpha1.Instance) {

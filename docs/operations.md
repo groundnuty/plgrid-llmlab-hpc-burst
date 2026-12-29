@@ -193,7 +193,7 @@ A SAFE verdict says that nothing can submit or is live now; it stops nothing. To
 A served ModelDeployment carries three conditions ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Events and conditions):
 
 - `Ready`: `EnoughReady` when at least as many Instances are ready as desired, else `NotEnoughReady`;
-- `Progressing`: `Provisioning` while the controller creates, starts or replaces Instances, else `Stable`;
+- `Progressing`: `Provisioning` while the controller creates, starts or replaces Instances, else `Stable`; `RetryPending` (false) while a failed first start of a proven deployment ID waits for the end of the Instance that holds the ID's one retry, naming that Instance (`CrashLoopHeld`, below);
 - `Degraded`: `AsDesired` when false, and one of the twelve reasons below when true.
 
 When several reasons apply, `Degraded` carries the first in the order below, HBEP-7's ranking (Events and conditions, The ranking), and its message lists every reason that applies, each with its own messages: `SubmitLimitReached: <message> | CapacityDropped: 0 of 1 desired Instances are ready`. Read the whole message; the top reason is often not the only one.
@@ -233,7 +233,7 @@ A ModelDeployment with a managed source (an entry LLMLab serves) gets none of th
 
 ### `CrashLoopHeld`
 
-- **Means:** an Instance of the deployment ended `RestartLoop`, or ended `QualificationFailed` or `StartTimeout` without ever having been ready (a failed first start; a miss of the throughput gate excepted), while no Instance of its deployment ID was ready. The message names the trigger, the failed Instance, the held ID and the hold record, `crash-loop-hold-<failed Instance UID>`.
+- **Means:** an Instance of the deployment ended `RestartLoop`, or ended `QualificationFailed` or `StartTimeout` without ever having been ready (a failed first start; a miss of the throughput gate excepted), while no Instance of its deployment ID was ready. On a deployment ID the deployment has proven, one of its Instances having been ready, a failed first start holds only the second consecutive time: the first is its one retry, recorded in the deployment's `status.provenIDs` as that entry's `retry`, and the loop pause bounds it. An Instance of the ID becoming ready clears the retry. The message names the trigger, the failed Instance, the held ID and the hold record, `crash-loop-hold-<failed Instance UID>`.
 - **The controller** creates no Allocation and no Instance on that ID while the hold stands. It cancels, drains and blocks nothing that exists: a pending Instance goes on, and a ready one serves until its drain. It lifts the hold by itself when an Instance of the held ID becomes ready, when the serving spec changes (a new ID), or, after a failed first start, when the workload changes; each lift fires one `ready` event `CrashLoopHoldLifted` and marks the record lifted ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Health and restarts, The crash-loop hold).
 - **You:** read why the Instance failed in the hold's record, the ControllerRevision named `crash-loop-hold-<failed Instance UID>` in the message; the Instance and its job's log may already be gone. Its data holds the trigger, the failed Instance's end message (`endMessage`), and each of its conditions that was not True when it ended (`conditions`, the failed check's reason and message among them, each message cut to 4 KiB). One command prints it, with that name as `<record>`:
 

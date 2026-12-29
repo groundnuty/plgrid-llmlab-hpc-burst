@@ -275,6 +275,8 @@ type classID struct {
 	// held, when set, says why provisioning in the class is held: a crash-loop hold names its current ID
 	// (HBEP-7, Health and restarts, The crash-loop hold; hold.go).
 	held string
+	// retryWait says held is a failed first start waiting on a proven ID's retry, not a crash-loop hold (proven.go).
+	retryWait bool
 }
 
 // templateSHA resolves the chat template that scheme v1 hashes (HBEP-3).
