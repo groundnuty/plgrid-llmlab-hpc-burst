@@ -88,8 +88,13 @@ type DesiredState struct {
 	Version string `json:"version"`
 	// Action is what to do.
 	Action Action `json:"action"`
-	// Instance is set exactly when Action is ActionRun.
+	// Instance is set exactly when Action is ActionRun, for an Allocation that hosts one Instance.
 	Instance *DesiredInstance `json:"instance,omitempty"`
+	// Instances replaces Instance for an Allocation that hosts several (HBEP-259, phase 1): with ActionRun, it lists
+	// every Instance the agent runs, in the order the controller gives, and Instance is unset. A desired state with
+	// both, or with Instances and another Action, is malformed. Only an agent that declared the capability at
+	// registration is sent it, so a single-Instance desired state is byte for byte what it was.
+	Instances []DesiredInstance `json:"instances,omitempty"`
 	// Settings are the profile values the agent applies.
 	Settings AgentSettings `json:"settings"`
 }
@@ -319,6 +324,10 @@ type Report struct {
 	// Instance is the Instance the agent runs or last ran, absent when it has
 	// run none since it started.
 	Instance *InstanceReport `json:"instance,omitempty"`
+	// Instances replaces Instance while the agent runs from a desired state with Instances (HBEP-259, phase 1): one
+	// report per Instance it runs or last ran, in the desired state's order, then those no longer desired that it
+	// still stops.
+	Instances []InstanceReport `json:"instances,omitempty"`
 }
 
 // InstanceReport is what the agent knows of one Instance.

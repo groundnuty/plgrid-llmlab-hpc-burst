@@ -24,6 +24,9 @@ func TestWireJSONIsUnchanged(t *testing.T) {
 	fillAll(reflect.ValueOf(&report).Elem(), "Report", 0)
 	reg := RegisterRequest{}
 	fillAll(reflect.ValueOf(&reg).Elem(), "RegisterRequest", 0)
+	// The fields added since the golden files were written stay unset in the full population: with them unset, the
+	// bytes are today's. That each is omitted when unset is what the zero population's unchanged bytes show.
+	desired.Instances, report.Instances = nil, nil
 	for name, v := range map[string]any{
 		"desired-full": desired, "desired-zero": DesiredState{},
 		"report-full": report, "report-zero": Report{},

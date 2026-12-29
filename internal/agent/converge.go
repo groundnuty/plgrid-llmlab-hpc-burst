@@ -213,6 +213,14 @@ func (a *Agent) serveTunnel(uid string) {
 
 // checkDesired refuses a desired state the agent cannot act on.
 func checkDesired(d agentapi.DesiredState) error {
+	if len(d.Instances) > 0 {
+		// The several-Instance desired state (HBEP-259, phase 1) is acted on only by an agent that declared the
+		// capability, which this build does not yet: it is malformed here, as is one that sets both forms.
+		if d.Instance != nil {
+			return fmt.Errorf("it sets both instance and instances")
+		}
+		return fmt.Errorf("it lists several Instances, which this agent does not run")
+	}
 	if d.Action != agentapi.ActionRun {
 		return nil
 	}

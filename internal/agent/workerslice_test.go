@@ -188,3 +188,18 @@ func TestCheckDesiredRefusesBadWorkers(t *testing.T) {
 		}
 	}
 }
+
+// A several-Instance desired state (HBEP-259, phase 1) is malformed for an agent that doesn't run several, and one that
+// sets both forms is malformed for any agent; a single-Instance one is unchanged by the new field.
+func TestCheckDesiredRefusesSeveralInstancesForNow(t *testing.T) {
+	one := agentapi.DesiredInstance{UID: "u1", Workers: []agentapi.DesiredWorker{{Name: agentapi.WorkerName(0), EngineSocket: agentapi.ContainerEngineSocket(agentapi.WorkerName(0))}}}
+	if err := checkDesired(agentapi.DesiredState{Action: agentapi.ActionRun, Instances: []agentapi.DesiredInstance{one}}); err == nil || !strings.Contains(err.Error(), "does not run") {
+		t.Fatalf("a list: %v", err)
+	}
+	if err := checkDesired(agentapi.DesiredState{Action: agentapi.ActionRun, Instance: &one, Instances: []agentapi.DesiredInstance{one}}); err == nil || !strings.Contains(err.Error(), "both") {
+		t.Fatalf("both forms: %v", err)
+	}
+	if err := checkDesired(agentapi.DesiredState{Action: agentapi.ActionIdle, Instances: []agentapi.DesiredInstance{one}}); err == nil {
+		t.Fatal("a list with another Action accepted")
+	}
+}
