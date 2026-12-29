@@ -46,6 +46,10 @@ type Options struct {
 	// job's login with it in memory, to tell another user's jobs from the Provider's own (ReadWaiting); it is never
 	// stored, logged or written to a status.
 	Login string
+	// StackID is the stack's id, from <state>/stack-id (stable; HBEP-11, The launcher): every submission, the
+	// estimate's included, carries it as --comment=hpcburst:<id>. "" sends no --comment (a controller started by
+	// hand, without one).
+	StackID string
 }
 
 // Paths are the login node's resolved paths (HBEP-4, Transport): absolute,
@@ -106,6 +110,8 @@ type Batch struct {
 	busyIv time.Duration
 	// login is Options.Login: the Provider's own login, compared in memory only (ReadWaiting).
 	login string
+	// stackID is Options.StackID, set on every submission and estimate.
+	stackID string
 
 	mu       sync.Mutex
 	profile  provider.Profile
@@ -137,9 +143,21 @@ func NewBatch(runner Runner, profile provider.Profile, settings provider.Setting
 		o.BusyInterval = DefaultBusyInterval
 	}
 	return &Batch{
-		runner: runner, clock: o.Clock, poll: o.PollInterval, busyIv: o.BusyInterval, login: o.Login,
+		runner: runner, clock: o.Clock, poll: o.PollInterval, busyIv: o.BusyInterval, login: o.Login, stackID: o.StackID,
 		profile: profile, settings: settings, busy: map[string]bool{},
 	}
+}
+
+// checkedStackID is the stack id a submission carries: "" when the Batch has none, else the id, refused when it is not
+// 12 lowercase hex characters (which also keeps it inside the safe pattern every value in a command must match).
+func (b *Batch) checkedStackID() (string, error) {
+	if b.stackID == "" {
+		return "", nil
+	}
+	if !v1alpha1.ValidStackID(b.stackID) {
+		return "", fmt.Errorf("%w: the stack id %q is not 12 lowercase hex characters", provider.ErrInvalidRequest, b.stackID)
+	}
+	return b.stackID, nil
 }
 
 // Configure replaces the profile and settings, for example after the
@@ -350,6 +368,9 @@ type QueueState struct {
 	ID string
 	// Name is the job name.
 	Name string
+	// Comment is the job's comment as the listing gives it, "" when it gives none; a job of the framework carries the
+	// stack's marker, hpcburst:<stack id> (stable; v1alpha1.StackIDOfComment).
+	Comment string
 	// State is the scheduler's own job state, upper case: the base state, then any flags. It is empty when the
 	// listing gives none.
 	State []string
@@ -373,7 +394,7 @@ func (b *Batch) QueueStates(ctx context.Context) ([]QueueState, error) {
 	sort.SliceStable(recs, func(i, k int) bool { return recs[i].JobID < recs[k].JobID })
 	out := make([]QueueState, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, QueueState{ID: strconv.FormatInt(r.JobID, 10), Name: r.Name, State: r.JobState.upper(), SubmitTime: r.SubmitTime.epoch()})
+		out = append(out, QueueState{ID: strconv.FormatInt(r.JobID, 10), Name: r.Name, Comment: string(r.Comment), State: r.JobState.upper(), SubmitTime: r.SubmitTime.epoch()})
 	}
 	return out, nil
 }
@@ -712,6 +733,9 @@ func (b *Batch) Submit(ctx context.Context, req provider.SubmitRequest) (string,
 	profile, settings := b.config()
 	s, err := checkRequest(req, profile, settings)
 	if err != nil {
+		return "", provider.Rejected, err
+	}
+	if s.stackID, err = b.checkedStackID(); err != nil {
 		return "", provider.Rejected, err
 	}
 	paths, err := b.Paths(ctx)

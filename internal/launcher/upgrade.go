@@ -91,6 +91,11 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: %w", err)
 		}
 	}
+	// An existing stack id that cannot be read, or is malformed, is a refusal; a new one is written only before the
+	// host is replaced, after every refusal (stackid.go).
+	if _, err := l.readStackID(); err != nil {
+		return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: %w", err)
+	}
 	sv, err := l.loadStoreVersion()
 	if err != nil {
 		return nil, err
@@ -273,6 +278,12 @@ func replaceHost(ctx context.Context, l layout, st *State, bin Binary, ops hostO
 		return nil, "", 0, 0, fmt.Errorf("stopping the old host: %w", err)
 	}
 	stopDur = time.Since(t0)
+	// The stack id, once the old host is stopped (so no controller started without one still submits beside it) and
+	// before the backup, which records it: a state directory whose first up came before the marker gets its id here
+	// (stackid.go).
+	if _, err := l.ensureStackID(); err != nil {
+		return nil, "", stopDur, 0, fmt.Errorf("the old host is stopped, but the stack id could not be written (nothing was started; hpcburst up starts %s again): %w", st.Version, err)
+	}
 	backup, err = backupStore(l, st.Version)
 	if err != nil {
 		return nil, "", stopDur, 0, fmt.Errorf("the old host is stopped, but the store could not be backed up (nothing was started; hpcburst up starts %s again): %w", st.Version, err)
@@ -315,6 +326,9 @@ type backupInfo struct {
 	Version string    `json:"version"` // the k3s release that wrote the store
 	TakenAt time.Time `json:"taken_at"`
 	Files   []string  `json:"files"`
+	// StackID is the state directory's stack id when the backup was taken, "" in a backup taken before the marker
+	// (stackid.go); restore writes or checks it.
+	StackID string `json:"stack_id,omitempty"`
 }
 
 const backupInfoFile = "backup.json"
@@ -335,6 +349,11 @@ func backupStore(l layout, version string) (string, error) {
 		return "", err
 	}
 	info := backupInfo{Version: version, TakenAt: time.Now().UTC()}
+	id, err := l.readStackID()
+	if err != nil {
+		return "", err
+	}
+	info.StackID = id
 	for _, e := range ents {
 		if !e.Type().IsRegular() {
 			continue
