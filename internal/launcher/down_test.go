@@ -247,3 +247,29 @@ func skipOrFail(t *testing.T, why string) {
 	}
 	t.Skip(msg)
 }
+
+// down reads the Allocations before it stops anything; a read that fails (here no kubeconfig: no API server to ask) is
+// said, and down still stops everything and removes the record.
+func TestDownNotesAnUnreadableAPIAndStopsAnyway(t *testing.T) {
+	cmd := startBystander(t, "sleep", "300")
+	pid := cmd.Process.Pid
+	rec, err := newRec("k3s", pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := downFixture(t, rec) // a live process: down must still stop it after the failed read
+	var log strings.Builder
+	rep, err := Down(context.Background(), DownOptions{StateDir: l.dir, Grace: 2 * time.Second, Log: &log})
+	if err != nil || rep == nil || rep.PendingDeletions != 0 || len(rep.Procs) != 1 || rep.Procs[0].Before == "gone" {
+		t.Fatalf("%+v, %v; want the live process stopped and no count", rep, err)
+	}
+	if !waitNotRunning(pid, 5*time.Second) {
+		t.Fatal("the recorded process still runs: down stopped less after the failed read")
+	}
+	if !strings.Contains(log.String(), "could not read the Allocations to see whether deletions are pending") {
+		t.Errorf("down did not say it could not read the Allocations:\n%s", log.String())
+	}
+	if _, err := os.Stat(l.stateFile()); !os.IsNotExist(err) {
+		t.Error("record survived")
+	}
+}
