@@ -18,17 +18,23 @@ After=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# The state directory: the quickstart's default, ${XDG_STATE_HOME:-~/.local/state}/hpcburst (%S is XDG_STATE_HOME).
-Environment=HPCBURST_STATE=%S/hpcburst
-# Direct mode only: the host part of the --front-addr your last up used. up refuses a direct-mode front address that
-# is not an address of this host, and at boot the interface may not hold it yet, so the start first waits for it, for
-# at most 3 minutes. Replace the documentation address below. In ssh and host-dialed modes, or with
+# The state directory: the quickstart's default, ${XDG_STATE_HOME:-~/.local/state}/hpcburst, written out for an unset
+# XDG_STATE_HOME; if you set it, write that path here. (Not %S: some older systemd releases expand it to ~/.config in a
+# user unit.)
+Environment=HPCBURST_STATE=%h/.local/state/hpcburst
+# Direct mode only: the IP address, as `ip addr` prints it, that the host part of the --front-addr your last up used
+# names or resolves to. up refuses a direct-mode front address that is not an address of this host, and at boot the
+# interface may not hold it yet, so the start first waits for it, for at most 3 minutes. Replace the documentation
+# address below; a host name will never match. In ssh and host-dialed modes, or with
 # --front-addr-external (a NAT or floating address), remove this line and the ExecStartPre line.
 Environment=HPCBURST_FRONT_HOST=192.0.2.10
 ExecStartPre=/bin/sh -c 'for i in $$(seq 1 90); do ip -o addr show | grep -qF " ${HPCBURST_FRONT_HOST}/" && exit 0; sleep 2; done; echo "no interface holds ${HPCBURST_FRONT_HOST} after 3 minutes" >&2; exit 1'
 # Where you installed hpcburst: the release archive's bin/hpcburst.
 ExecStart=%h/.local/bin/hpcburst up --resume --state-dir ${HPCBURST_STATE}
 ExecStop=%h/.local/bin/hpcburst down --state-dir ${HPCBURST_STATE}
+# up exits 4 when the host is up but an agent build failed (it names the build to fix): the host runs, so the unit
+# stays active and its stop still runs down, rather than systemd killing the host's processes as a failed start.
+SuccessExitStatus=4
 TimeoutStartSec=15min
 TimeoutStopSec=5min
 

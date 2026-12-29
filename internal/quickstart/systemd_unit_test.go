@@ -37,6 +37,8 @@ func TestTheExampleUnitStartsWithResumeAndStopsWithDown(t *testing.T) {
 	d := unitLines(readRepoFile(t, exampleUnit))
 	for k, want := range map[string]string{
 		"Type": "oneshot", "RemainAfterExit": "yes", "TimeoutStartSec": "15min", "TimeoutStopSec": "5min", "WantedBy": "default.target",
+		// up exits 4 with the host up (an agent build failed): a success, or systemd kills the host without down.
+		"SuccessExitStatus": "4",
 	} {
 		if got := d[k]; len(got) != 1 || got[0] != want {
 			t.Errorf("%s = %v, want %s", k, got, want)
@@ -62,6 +64,10 @@ func TestTheExampleUnitStartsWithResumeAndStopsWithDown(t *testing.T) {
 	// No real address: the example's is from the documentation range (RFC 5737), for the operator to replace.
 	if env := strings.Join(d["Environment"], "\n"); !strings.Contains(env, "HPCBURST_FRONT_HOST=192.0.2.") {
 		t.Errorf("Environment = %q, want a documentation address for HPCBURST_FRONT_HOST", env)
+	}
+	// The quickstart's default state directory, written out: %S is ~/.config in a user unit on some older systemd.
+	if env := strings.Join(d["Environment"], "\n"); !strings.Contains(env, "HPCBURST_STATE=%h/.local/state/hpcburst") {
+		t.Errorf("Environment = %q, want HPCBURST_STATE=%%h/.local/state/hpcburst", env)
 	}
 	if ips := regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`).FindAllString(readRepoFile(t, exampleUnit), -1); len(ips) != 1 || !strings.HasPrefix(ips[0], "192.0.2.") {
 		t.Errorf("the unit names the addresses %v, want only its documentation one", ips)
