@@ -2,9 +2,6 @@ package launcher
 
 import (
 	"errors"
-	"fmt"
-	"os"
-	"strings"
 )
 
 // CurrentBuilds are the builds this host's controllers stage now (HBEP-11, What is staged: "the builds the given
@@ -30,35 +27,13 @@ func CurrentBuilds(stateDir string) (map[string]bool, error) {
 // currentBuildsIn hashes the builds in an agent-builds directory, a symbolic link followed as the controllers follow
 // it when they stage the build.
 func currentBuildsIn(dir string) (map[string]bool, error) {
-	entries, err := os.ReadDir(dir)
+	byName, err := agentBuildDigests(dir)
 	if err != nil {
-		return nil, fmt.Errorf("the agent-builds directory: %w", err)
+		return nil, err
 	}
 	out := map[string]bool{}
-	for _, e := range entries {
-		kind := ""
-		switch name := e.Name(); {
-		case strings.HasPrefix(name, "hb-agent-"):
-			kind = "agent"
-		case strings.HasPrefix(name, "frpc-"):
-			kind = "frpc"
-		case strings.HasPrefix(name, "envoy-"):
-			kind = "envoy"
-		default:
-			continue
-		}
-		fi, err := os.Stat(dir + "/" + e.Name())
-		if err != nil {
-			return nil, fmt.Errorf("build %s: %w", e.Name(), err)
-		}
-		if !fi.Mode().IsRegular() {
-			continue
-		}
-		sum, err := sha256Of(dir + "/" + e.Name())
-		if err != nil {
-			return nil, fmt.Errorf("build %s: %w", e.Name(), err)
-		}
-		out[kind+"/"+sum] = true
+	for name, sum := range byName {
+		out[buildKind(name)+"/"+sum] = true
 	}
 	return out, nil
 }
