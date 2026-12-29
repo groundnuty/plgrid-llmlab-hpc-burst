@@ -915,7 +915,7 @@ Every `up`, `--resume` included, refuses before it starts anything when the fron
 bin/hpcburst upgrade --state-dir "$STATE" --bin-dir "$BIN" --to <version>
 ```
 
-The only way back is to stop the host and restore that backup; `up`, with the same flags as before, then starts the backup's release. After a new build, put the earlier binaries back where the host runs them before that `up`. Changes made since the upgrade are lost:
+The only way back is to stop the host and restore that backup; `up`, with the same flags as before, then starts the backup's release. After a new build, run `restore` with the new build's hpcburst binary, since an earlier one puts back the store alone and ignores the agent builds, then put the earlier binaries back where the host runs them before that `up`. Changes made since the upgrade are lost:
 
 ```
 bin/hpcburst down --state-dir "$STATE"
