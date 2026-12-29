@@ -378,9 +378,15 @@ func (p *pass) startDrain(in *v1alpha1.Instance) error {
 	if in.Status.Phase == v1alpha1.InstanceDraining {
 		return nil
 	}
-	// What observing it ready did to the proven IDs is made durable before it leaves ready (proven.go).
+	// What observing it ready did to the proven IDs, and to the holds of its ID, is made durable before it leaves ready
+	// (proven.go; hold.go, liftOnReady).
 	if err := p.persistReady(in); err != nil {
 		return err
+	}
+	if in.Status.Phase == v1alpha1.InstanceReady && !p.stale[in.UID] && in.DeletionTimestamp.IsZero() {
+		if err := p.liftOnReady(in); err != nil {
+			return err
+		}
 	}
 	if _, ok := drainBegan(in); !ok {
 		if err := p.setMeta(in, func(n *v1alpha1.Instance) {

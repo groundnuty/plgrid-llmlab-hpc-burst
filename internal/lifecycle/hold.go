@@ -227,6 +227,7 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 		p.holds = map[holdKey]bool{}
 	}
 	p.holds[k] = true
+	p.keepHeld(k, g...)
 	// The pass that ends the Instance creates nothing on the ID either: the holds were read at its start, before
 	// this record existed, and placement runs later in the same pass.
 	if cid := p.ids[class]; cid != nil && cid.id == in.Spec.DeploymentID && (cid.held == "" || cid.retryWait) {
@@ -332,12 +333,75 @@ func (p *pass) applyHolds() error {
 			p.holds = map[holdKey]bool{}
 		}
 		p.holds[k] = true
+		p.keepHeld(k, g...)
 		if cid == nil || cid.id != k.id {
 			continue // a held ID that is not the class's current one blocks nothing in this pass
 		}
 		msg := holdMessage(g)
 		cid.held = msg
 		p.degrade(v1alpha1.ReasonCrashLoopHeld, "provisioning in class %s/%s is held: %s", k.class.GPUModel, k.class.CPUArch, msg)
+	}
+	return nil
+}
+
+// keepHeld keeps a hold's unlifted records for the rest of the pass, so that an Instance of its ID that becomes ready
+// later in the pass lifts it (liftOnReady).
+func (p *pass) keepHeld(k holdKey, g ...heldRecord) {
+	if p.heldGroups == nil {
+		p.heldGroups = map[holdKey][]heldRecord{}
+	}
+	p.heldGroups[k] = append(p.heldGroups[k], g...)
+}
+
+// liftOnReady lifts, at once, every unlifted hold of in's ID that the pass knows (read at step 2, or written in this
+// pass), never one whose record names in: a hold lifts by itself when an Instance of its ID becomes ready (HBEP-7, The
+// crash-loop hold, What lifts it), and an Instance that becomes ready in step 6 and leaves ready before the next pass's
+// step 2 (drained as surplus in step 7, a hedge's loser) would otherwise never be seen ready there (#834's finding 4).
+// The class is no longer held for the rest of the pass. A failed lift write returns its error: becomeReady records it,
+// and the pass fails after step 6, so nothing is drained before the lift is written; a later pass then sees the
+// Instance still ready at step 2, or the lift written.
+func (p *pass) liftOnReady(in *v1alpha1.Instance) error {
+	if in.Spec.DeploymentID == "" || p.holdEnds[in.UID] != "" {
+		return nil
+	}
+	keys := make([]holdKey, 0, len(p.heldGroups))
+	for k := range p.heldGroups {
+		if k.id == in.Spec.DeploymentID {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return keys[i].class.GPUModel+"/"+keys[i].class.CPUArch < keys[j].class.GPUModel+"/"+keys[j].class.CPUArch
+	})
+	for _, k := range keys {
+		var g []heldRecord
+		for _, r := range p.heldGroups[k] {
+			if r.data.InstanceUID != in.UID {
+				g = append(g, r)
+			}
+		}
+		if len(g) == 0 {
+			continue
+		}
+		const cause = "an Instance of the held ID is ready"
+		if err := p.liftHold(g, cause, ""); err != nil {
+			return err
+		}
+		delete(p.heldGroups, k)
+		p.holds[k] = false
+		p.r.Recorder.Event(p.md, nil, eventReady, v1alpha1.EventReasonCrashLoopHoldLifted,
+			fmt.Sprintf("the crash-loop hold on deployment ID %s in class %s/%s lifted: %s", k.id.Display(), k.class.GPUModel, k.class.CPUArch, cause))
+		if cid := p.ids[k.class]; cid != nil && cid.id == k.id && !cid.retryWait {
+			cid.held = ""
+		}
+		prefix := fmt.Sprintf("provisioning in class %s/%s is held: ", k.class.GPUModel, k.class.CPUArch)
+		kept := p.degraded[:0]
+		for _, d := range p.degraded {
+			if d.reason != v1alpha1.ReasonCrashLoopHeld || !strings.HasPrefix(d.message, prefix) {
+				kept = append(kept, d)
+			}
+		}
+		p.degraded = kept
 	}
 	return nil
 }

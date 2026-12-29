@@ -114,6 +114,10 @@ type pass struct {
 	// holds are the crash-loop holds that stand in this pass, each ID and class, the current IDs' and the others'
 	// (hold.go): a second record on a held ID raises no second event.
 	holds map[holdKey]bool
+	// heldGroups keeps the unlifted holds the pass knows, by ID and class, for liftOnReady; liftErr is a lift at becoming
+	// ready whose write failed, which fails the pass after step 6 (hold.go).
+	heldGroups map[holdKey][]heldRecord
+	liftErr    error
 	// holdEnds are the failed Instances of the unlifted crash-loop hold records, each with its trigger: one not ended
 	// yet had its end cut short, which resumeHoldEnd carries out.
 	holdEnds map[types.UID]string
@@ -273,6 +277,11 @@ func (p *pass) run() error {
 	// An Instance's failure does not hold back the rest of the pass; it is
 	// returned at the end, so the key is retried with backoff.
 	instErr := p.instances()
+	// A hold that an Instance becoming ready in step 6 lifted, but whose lift write failed, fails the pass here, before
+	// anything may drain that Instance (hold.go, liftOnReady).
+	if p.liftErr != nil {
+		return errors.Join(instErr, p.liftErr)
+	}
 	// In beta, keep on failure's mark is cleared once an Instance on the kept Allocation is ready, whether or not
 	// becomeReady's own clear landed, and once its Provider no longer sets keepOnFailure (keep.go).
 	instErr = errors.Join(instErr, p.clearKeptMarks())

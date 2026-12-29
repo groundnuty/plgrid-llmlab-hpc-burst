@@ -7,8 +7,15 @@ package lifecycle
 // drained before the next pass's step 2 (as surplus in step 7, or as a hedge's loser), is never seen ready there.
 
 import (
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	afake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi/fake"
@@ -70,5 +77,60 @@ func TestHoldLiftsWhenASiblingIsReadyInTheSamePassAndThenDrains(t *testing.T) {
 	if rec.Annotations[v1alpha1.AnnotationCrashLoopHoldLifted] == "" {
 		t.Errorf("hold %s is still unlifted although Instance %s of its ID became ready (at %s) after it began; nothing ready is left to lift it",
 			rec.Name, i2.Name, rg.instance(i2.Name).Status.ReadyTime.Time.Format(time.TimeOnly))
+	}
+}
+
+// The crash-safety condition (the science agent's ruling on #834's finding 4): the lift at becoming ready is written
+// before anything may drain that Instance, and a failed lift write fails the pass. Here the record's lift patch fails
+// once: becoming ready reports it (and the pass would fail after step 6), a drain of that Instance is refused, and the
+// Instance stays ready; the next pass sees it ready at step 2 and lifts the hold.
+func TestHoldAFailedLiftAtReadyDrainsNothing(t *testing.T) {
+	var failPatch atomic.Bool
+	rg := newRig(t, withInterceptors(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		if _, ok := obj.(*appsv1.ControllerRevision); ok && failPatch.Load() {
+			return errors.New("injected lift patch failure")
+		}
+		return c.Patch(ctx, obj, patch, opts...)
+	}}))
+	rg.engine = func(string) afake.Engine { return afake.Engine{StartDelay: 6 * time.Hour} }
+	md := mdSpec("md")
+	md.Spec.Instances = 2
+	md.Spec.OverAllocation = ptrTo(int32(0))
+	rg.create(md)
+	startUntil(rg, "md", 5*time.Minute, "two Instances started", func() bool {
+		started := 0
+		for _, a := range rg.allocations("md") {
+			if a.Status.AtProvider.StartTime != nil {
+				started++
+			}
+		}
+		return len(rg.instances("md")) == 2 && started == 2
+	})
+	p := rg.passOf("md")
+	i1, i2 := p.insts[0], p.insts[1]
+	a1, a2 := p.allocs[i1.Spec.AllocationRef.Name], p.allocs[i2.Spec.AllocationRef.Name]
+	if err := p.failNoted(i1, a1, v1alpha1.ReasonQualificationFailed, "the health check failed", "the Instance's health check failed"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(holdRecords(rg)); n != 1 {
+		t.Fatalf("%d hold records, want 1", n)
+	}
+	failPatch.Store(true)
+	if err := p.becomeReady(i2, a2); err == nil || p.liftErr == nil {
+		t.Fatalf("becoming ready with a failing lift: %v, liftErr %v; want the failure reported and recorded for the pass", err, p.liftErr)
+	}
+	if err := p.startDrain(i2); err == nil {
+		t.Fatal("the Instance was drained although its ID's hold could not be lifted")
+	}
+	if got := rg.instance(i2.Name); got.Status.Phase != v1alpha1.InstanceReady {
+		t.Fatalf("the Instance is %s, want still ready", got.Status.Phase)
+	}
+	if rec := holdRecords(rg)[0]; rec.Annotations[v1alpha1.AnnotationCrashLoopHoldLifted] != "" {
+		t.Fatal("the hold reads lifted although its lift patch failed")
+	}
+	failPatch.Store(false)
+	_ = rg.passOf("md") // step 2 of the next pass sees the Instance ready and lifts the hold
+	if rec := holdRecords(rg)[0]; rec.Annotations[v1alpha1.AnnotationCrashLoopHoldLifted] == "" {
+		t.Error("the next pass did not lift the hold, though an Instance of its ID is ready")
 	}
 }
