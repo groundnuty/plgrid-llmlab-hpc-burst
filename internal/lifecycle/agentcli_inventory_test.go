@@ -337,6 +337,8 @@ func (w *cliWorld) inventoryRow(t *testing.T, asA, asB agentcli.Env) {
 			posts++
 		case r.method == http.MethodGet && (r.path == recordPath || r.path == leasePath):
 			byName[r.path]++
+		case r.method == http.MethodGet && isDiscovery(r.path):
+			// the client's discovery of the API's groups, for its REST mapping of the core and coordination kinds: a read
 		case r.method == http.MethodGet:
 			lists[r.path[strings.LastIndex(r.path, "/")+1:]]++
 		default:
@@ -465,4 +467,10 @@ func (w *cliWorld) inventoryRefused(t *testing.T, asA agentcli.Env, adminCS kube
 	if u, _ := d.rows(t, "instances")["inst-inv-a"]["routing"].(map[string]any); u["unknown"] != refused {
 		t.Errorf("after the refusal agent A's Instance's routing is %v", d.rows(t, "instances")["inst-inv-a"]["routing"])
 	}
+}
+
+// isDiscovery reports whether a path is one of the API's discovery documents (/api, /api/v1, /apis, /apis/<group>/<version>),
+// which a client reads to map a kind to its resource.
+func isDiscovery(p string) bool {
+	return p == "/api" || p == "/api/v1" || p == "/apis" || (strings.HasPrefix(p, "/apis/") && strings.Count(p, "/") <= 3)
 }
