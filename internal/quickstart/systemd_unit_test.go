@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-const exampleUnit = "examples/hpcburst.service"
+const exampleUnit = "config/systemd/hpcburst.service"
 
 // unitLines returns the unit's directive lines, key to values in order, comments and blanks left out.
 func unitLines(text string) map[string][]string {
