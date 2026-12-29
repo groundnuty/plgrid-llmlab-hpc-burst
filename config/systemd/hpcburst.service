@@ -1,0 +1,44 @@
+# An example systemd user unit for one hpc-burst host (beta; #834; docs/operations.md, Starting at boot).
+#
+# The unit starts the host with `hpcburst up --resume`: the options of its last successful up or upgrade, which the
+# state directory keeps. Stopping the unit runs `hpcburst down`, which keeps those options for the next start. So:
+#   1. start the host once by hand, `hpcburst up` with every option it needs, and check it;
+#   2. stop it, `hpcburst down`: the unit's `up --resume` refuses while a host runs;
+#   3. copy this file to ~/.config/systemd/user/hpcburst.service, replace the placeholders, then run
+#        systemctl --user daemon-reload
+#        systemctl --user enable --now hpcburst.service
+#        loginctl enable-linger "$USER"     (so the unit starts at boot, before anyone logs in)
+# To retire the host, run `systemctl --user disable --now hpcburst.service`: its stop runs `hpcburst down`. A `disable`
+# without --now stops nothing, and a `hpcburst down` alone leaves the unit enabled, so the host starts again at boot.
+
+[Unit]
+Description=hpc-burst control plane (one host)
+Documentation=https://github.com/groundnuty/plgrid-llmlab-hpc-burst/blob/main/docs/operations.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The state directory: the quickstart's default, ${XDG_STATE_HOME:-~/.local/state}/hpcburst, written out for an unset
+# XDG_STATE_HOME; if you set it, write that path here. (Not %S: some older systemd releases expand it to ~/.config in a
+# user unit.)
+Environment=HPCBURST_STATE=%h/.local/state/hpcburst
+# Direct mode only: the IP address, as `ip addr` prints it, that the host part of the --front-addr your last up used
+# names or resolves to. up refuses a direct-mode front address that is not an address of this host, and at boot the
+# interface may not hold it yet, so the start first waits for it, for at most 3 minutes. Replace the documentation
+# address below; a host name will never match. In ssh and host-dialed modes, or with
+# --front-addr-external (a NAT or floating address), remove this line and the ExecStartPre line.
+Environment=HPCBURST_FRONT_HOST=192.0.2.10
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 90); do ip -o addr show | grep -qF " ${HPCBURST_FRONT_HOST}/" && exit 0; sleep 2; done; echo "no interface holds ${HPCBURST_FRONT_HOST} after 3 minutes" >&2; exit 1'
+# Where you installed hpcburst: the release archive's bin/hpcburst.
+ExecStart=%h/.local/bin/hpcburst up --resume --state-dir ${HPCBURST_STATE}
+ExecStop=%h/.local/bin/hpcburst down --state-dir ${HPCBURST_STATE}
+# up exits 4 when the host is up but an agent build failed (it names the build to fix): the host runs, so the unit
+# stays active and its stop still runs down, rather than systemd killing the host's processes as a failed start.
+SuccessExitStatus=4
+TimeoutStartSec=15min
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=default.target

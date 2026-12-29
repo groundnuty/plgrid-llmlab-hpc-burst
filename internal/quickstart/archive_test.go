@@ -79,7 +79,7 @@ func launcherLayout(t *testing.T) (k3s, frps string) {
 // archiveCommitDirs are the commit's directories the archive carries whole, as HBEP-15's Releases
 // lists them (config/crd/, profiles/ and examples/, the last by its amendment of 12 Nov 2026), typed
 // here: hack/release-archive.sh's own list is not read.
-var archiveCommitDirs = []string{"config/crd", "profiles", "examples"}
+var archiveCommitDirs = []string{"config/crd", "config/systemd", "profiles", "examples"}
 
 // archiveMembers maps each file name of the archive to its content: the files the page's lines
 // read, and the commit's files under archiveCommitDirs, with their content, as the real archive

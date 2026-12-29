@@ -433,7 +433,7 @@ type secondHeldRun struct {
 // standInSecondHeld runs a two-job row's LIVE steps over the stand-in with its second job held in the queue: the first job runs through
 // the real stack, the second never starts. wrapAPI, when not nil, wraps the run's API client (liveRun.wrapAPI). The run's Close keeps
 // the stack's own stop apart from the run's error, for the caller to check before anything the scenario said (PR #317's review).
-func standInSecondHeld(t *testing.T, name, what string, reshape func(*stack.ClusterShape), wrapAPI func(client.Client) client.Client) secondHeldRun {
+func standInSecondHeld(t *testing.T, name, what string, reshape func(*stack.ClusterShape), wrapAPI func(client.Client) client.Client, scenarioEnd func()) secondHeldRun {
 	t.Helper()
 	if os.Getenv(envStandIn) != "1" {
 		t.Skipf("the stand-in proof of the live steps runs only with %s=1 (internal/alpha, standin_test.go)", envStandIn)
@@ -456,6 +456,9 @@ func standInSecondHeld(t *testing.T, name, what string, reshape func(*stack.Clus
 	lr := newLiveRun(t, cfg, w)
 	lr.wrapAPI, lr.stop = wrapAPI, &stackStop{}
 	var st Steps = lr
+	if scenarioEnd != nil {
+		st = scenarioThen{liveRun: lr, then: scenarioEnd}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.PendingMax+20*time.Minute)
 	defer cancel()
 	failures, err := Run(ctx, cfg, st, rec, t.Logf)
@@ -496,7 +499,7 @@ func (s secondHeldRun) wroteNothing(t *testing.T, why string) {
 // its line saying what was read of ReplacementLate, no record and no text to post. The stack's own stop is checked first: a failed
 // close already turns this run's error into no NOT RUN (Run), and a stack left running must fail it too.
 func runStandInSecondHeld(t *testing.T, name, wantLate string, reshape func(*stack.ClusterShape)) {
-	s := standInSecondHeld(t, name, "", reshape, nil)
+	s := standInSecondHeld(t, name, "", reshape, nil, nil)
 	if err := s.stop.problem(); err != nil {
 		t.Fatalf("the stack did not stop cleanly, whatever the run ended with: %v", err)
 	}
@@ -515,20 +518,40 @@ func runStandInSecondHeld(t *testing.T, name, wantLate string, reshape func(*sta
 // errAllocationList is the failure allocationListFails gives every LIST of Allocations.
 var errAllocationList = errors.New("the API server is unavailable (the stand-in's injected failure of a LIST of Allocations)")
 
-// allocationListFails is the run's API client with every LIST of Allocations failing, as a call to the API can fail. On the two-job rows'
-// path only their result catch-ups list Allocations (stack.Recorder.CatchUp): the watch has a client of its own, the worker restart's
-// catch-up covers the Instances alone, and the rest are reads of one object, of Instances or of events. Everything else passes through.
+// allocationListFails is the run's API client with every LIST of Allocations failing, as a call to the API can fail, until done is set
+// (never, when it is nil). On the two-job rows' path only their result catch-ups list Allocations (stack.Recorder.CatchUp): the watch has a
+// client of its own, the worker restart's catch-up covers the Instances alone, and the rest are reads of one object, of Instances or of
+// events. Everything else passes through. The scenario sets done as it ends (scenarioThen), so that Close's wait for the run's leaving
+// Allocations (liveRun.allocationsGone), which lists them too, reads the API as it is: the catch-up is the read under test.
 type allocationListFails struct {
 	client.Client
 	failed *atomic.Int32
+	done   *atomic.Bool
 }
 
 func (c allocationListFails) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	if _, ok := list.(*v1alpha1.AllocationList); ok {
+	if _, ok := list.(*v1alpha1.AllocationList); ok && (c.done == nil || !c.done.Load()) {
 		c.failed.Add(1)
 		return errAllocationList
 	}
 	return c.Client.List(ctx, list, opts...)
+}
+
+// scenarioThen is a two-job row's run whose scenario calls then as it ends, before Run closes the steps: the end of allocationListFails'
+// failures.
+type scenarioThen struct {
+	*liveRun
+	then func()
+}
+
+func (s scenarioThen) Handover(ctx context.Context, p Plan) (HandoverObs, error) {
+	defer s.then()
+	return s.liveRun.Handover(ctx, p)
+}
+
+func (s scenarioThen) NoOverlap(ctx context.Context, p Plan) (NoOverlapObs, error) {
+	defer s.then()
+	return s.liveRun.NoOverlap(ctx, p)
 }
 
 // runStandInSecondHeldCatchUpFails is runStandInSecondHeld with the row's result catch-up failing, on demand, in the real waiter
@@ -537,10 +560,10 @@ func (c allocationListFails) List(ctx context.Context, list client.ObjectList, o
 // beside it, and never NOT RUN (the science agent, on PR 284). Run ends it before any record or text to post. The verdict
 // (catchUpFailed) checks the stack's own stop first, so that a failed stop cannot pass inside the error the run is meant to give.
 func runStandInSecondHeldCatchUpFails(t *testing.T, name string, reshape func(*stack.ClusterShape)) {
-	failed := new(atomic.Int32)
+	failed, done := new(atomic.Int32), new(atomic.Bool)
 	s := standInSecondHeld(t, name, ", and its result catch-up's LIST of Allocations failing", reshape, func(c client.Client) client.Client {
-		return allocationListFails{Client: c, failed: failed}
-	})
+		return allocationListFails{Client: c, failed: failed, done: done}
+	}, func() { done.Store(true) })
 	if err := s.catchUpFailed(failed.Load()); err != nil {
 		t.Fatal(err)
 	}

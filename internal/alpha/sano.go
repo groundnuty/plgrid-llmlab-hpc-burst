@@ -48,7 +48,7 @@ const SanoStageBudget = NowStageBudget
 // SanoHandoverRow is the handover on Sano: two A100 Allocations at once on gpu, one stream across the drain start, one
 // restart at the worker rung. It is alpha-athena-handover's shape (the same lease and clock) on another platform.
 func SanoHandoverRow() Row {
-	return Row{Name: SanoHandoverName, Cluster: "sano", Partition: "gpu", GPUs: 1, Lease: MinLease(), Budget: 150 * time.Minute, MostJobs: 2,
+	return Row{Name: SanoHandoverName, Cluster: "sano", Partition: "gpu", GPUs: 1, Lease: MinLease(), Budget: 151 * time.Minute, MostJobs: 2,
 		PostsTo: "#735", Deployment: SanoDeployment, ProviderStaging: true}
 }
 
