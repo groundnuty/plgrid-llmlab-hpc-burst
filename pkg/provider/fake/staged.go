@@ -62,6 +62,25 @@ func (b *Batch) ListStaged(context.Context) ([]provider.StagedItem, error) {
 	return b.stagedLocked(), nil
 }
 
+// ListStagedAllocations implements provider.Batch: the Allocation directories (and unrecognised alloc/ entries)
+// alone, with no disk use.
+func (b *Batch) ListStagedAllocations(context.Context) ([]provider.StagedItem, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.readErr != nil {
+		return nil, b.readErr
+	}
+	b.log("list-staged-allocations")
+	var out []provider.StagedItem
+	for _, it := range b.stagedLocked() {
+		if strings.HasPrefix(it.Path, "alloc/") {
+			it.SizeKiB = -1
+			out = append(out, it)
+		}
+	}
+	return out, nil
+}
+
 // stagedLocked is every item, b.mu held: the placed ones, then the directories the stored files imply.
 func (b *Batch) stagedLocked() []provider.StagedItem {
 	out := make([]provider.StagedItem, 0, len(b.staged))

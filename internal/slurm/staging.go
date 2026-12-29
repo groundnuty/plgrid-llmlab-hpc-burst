@@ -311,20 +311,45 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 		}
 	}
 
-	allocs, err := b.listDir(ctx, s, "alloc", 1, 1)
+	allocs, err := b.allocationItems(ctx, s)
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range allocs {
-		rel := "alloc/" + e.rel
-		if e.dir && agentapi.IsTag(e.rel) {
-			add(provider.StagedItem{Kind: provider.StagedAllocation, Path: rel, Key: e.rel, Tag: e.rel, StagedAt: e.mtime})
-		} else {
-			add(provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime})
-		}
-	}
+	items = append(items, allocs...)
 
 	if err := b.stagedSizes(ctx, s, items); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Path < items[j].Path })
+	return items, nil
+}
+
+// allocationItems lists alloc/ to depth 1: an Allocation's directory by the tag form, anything else unrecognised.
+func (b *Batch) allocationItems(ctx context.Context, staging string) ([]provider.StagedItem, error) {
+	es, err := b.listDir(ctx, staging, "alloc", 1, 1)
+	if err != nil {
+		return nil, err
+	}
+	var items []provider.StagedItem
+	for _, e := range es {
+		rel := "alloc/" + e.rel
+		if e.dir && agentapi.IsTag(e.rel) {
+			items = append(items, provider.StagedItem{Kind: provider.StagedAllocation, Path: rel, Key: e.rel, Tag: e.rel, StagedAt: e.mtime, SizeKiB: -1})
+		} else {
+			items = append(items, provider.StagedItem{Kind: provider.StagedUnrecognised, Path: rel, Key: rel, StagedAt: e.mtime, SizeKiB: -1})
+		}
+	}
+	return items, nil
+}
+
+// ListStagedAllocations implements provider.Batch: alloc/ alone, one find, no disk use (each item's SizeKiB is -1).
+func (b *Batch) ListStagedAllocations(ctx context.Context) ([]provider.StagedItem, error) {
+	paths, err := b.Paths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	items, err := b.allocationItems(ctx, paths.Staging)
+	if err != nil {
 		return nil, err
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].Path < items[j].Path })
