@@ -54,22 +54,31 @@ const attachChatPath = "/v1/chat/completions"
 // run, and hack/live-checks.sh's timeout for the attach row is above it (hack/livechecks compares them). The attach row judges one Instance and refuses a deployment with more
 // (AttachConfig.Spread), so these are its bounds.
 //
-// `hpcburst check` judges every ready Instance of the deployment's own when it has more than one (HBEP-10, Operator checks, amended 2026-12-29): each check then makes
-// at most AttachMostAttempts attempts, the image check's pair counting as one, so it sends at most CheckMostRequests, six of each of the five, 30; CheckWorstCase is
-// those at their cap, the Hub read and the same margin, 4 h 10 min. The margin is for the reads of about two Instances: each further Instance judged adds five reads, and
-// each UID a reply names that is not judged one list (more only while that list fails, up to one for each such reply), each bounded by attachReadCap. No live row runs the
-// command, so no row's timeout stands over CheckWorstCase.
+// `hpcburst check` (attach_spread.go) makes at most AttachMostAttempts attempts of each check, the image check's pair counting as one, so it sends at most
+// CheckMostRequests, six of each of the five, 30, with one Instance judged or more (one Instance sends more than one of a check only when a later Instance answers).
+// CheckWorstCase bounds its whole run (HBEP-10, Operator checks; rider of 29 Dec 2026). A check stops at its first request with no HTTP response or answered 401 or 403,
+// so a front that is down, or refuses the key, costs one request of each check; but a reply that comes just inside the cap, a slow 503 or a later Instance's, lets the
+// check go on, so the bound is still every request at its cap.
 const (
 	AttachRequestCap   = 8 * time.Minute
 	AttachMostRequests = 5
 	AttachWorstCase    = AttachMostRequests*AttachRequestCap + HubReadCap + 5*time.Minute
 	AttachMostAttempts = 6
 	CheckMostRequests  = AttachMostAttempts * AttachMostRequests
-	CheckWorstCase     = CheckMostRequests*AttachRequestCap + HubReadCap + 5*time.Minute
 	// attachReadCap bounds one API read; attachBodyMax one reply's body.
 	attachReadCap = 30 * time.Second
 	attachBodyMax = 8 << 20
 )
+
+// CheckWorstCase bounds a run of `hpcburst check` that judges n Instances: CheckMostRequests at AttachRequestCap; one read of the checkpoint's template files at HubReadCap
+// (once per run, whatever n); and its API reads at attachReadCap each: the deployment and the list of Instances, five for each judged Instance (its identity record; its
+// Instance and verification record, for the KV check's record; its Instance for the KV cache, and again for its throughput), and at most one list of the Instances again
+// for each of the CheckMostRequests replies (a reply that names an Instance not judged, when the list before it failed or the UID is new). Not counted: the read of the
+// owner of each other ready Instance on the pinned Provider and ID, before any request, to compare its model. With one Instance that is 4 h 23 min 30 s, with two 4 h 26 min.
+func CheckWorstCase(n int) time.Duration {
+	reads := 2 + 5*n + CheckMostRequests
+	return CheckMostRequests*AttachRequestCap + HubReadCap + time.Duration(reads)*attachReadCap
+}
 
 // AttachWorld is a World that attached to a deployment it did not make: beside the seam, what it attached to.
 type AttachWorld interface {
@@ -134,9 +143,10 @@ type AttachConfig struct {
 	HubTokenFile string
 	// Logf receives what the run reads and cannot read, in words that name no value.
 	Logf func(format string, args ...any)
-	// Spread judges every ready Instance of the deployment's own when it has more than one, a handover's or spec.instances' (HBEP-10, Operator checks, amended
-	// 2026-12-29): the command sets it. Without it a deployment with more than one is refused before any request, as it always was: the attach row, whose verdict and
-	// post are one Instance's, leaves it off.
+	// Spread is the command's run (attach_spread.go; HBEP-10, Operator checks, amended 2026-12-29): it judges every ready Instance of the deployment's own when it has
+	// more than one, a handover's or spec.instances', and with one it lists a later Instance's reply rather than judging it (the rider of 29 Dec 2026). The command sets
+	// it. Without it a deployment with more than one is refused before any request, as it always was, and every reply is judged against the one Instance: the attach row,
+	// whose verdict and post are one Instance's, leaves it off, so its requests and bounds (AttachMostRequests, AttachWorstCase) are as they were.
 	Spread bool
 }
 
@@ -282,14 +292,16 @@ type attachWorld struct {
 	unreadRecord     bool
 	unreadThroughput bool
 
-	// spread says the run judges every ready Instance of the deployment's own when it has more than one (AttachConfig.Spread); judged are those Instances, with what
-	// Start read of each (attach_spread.go); session is the run's prefix of the session header and attempts the attempts sent under it; owners are the Instances a
-	// reply named that are not judged, by UID, as the run read them again: the <namespace>/<name> of one of the deployment's own, "" for another's.
-	spread   bool
-	judged   []spreadInstance
-	session  string
-	attempts int
-	owners   map[string]string
+	// spread says the run is the command's (AttachConfig.Spread): judged are the ready Instances of the deployment's own it judges, one or more, with what Start read of
+	// each (attach_spread.go); session is the run's prefix of the session header and attempts the attempts sent under it; laterSeen says a reply named an Instance that is
+	// not judged, so the deployment has more than one ready Instance now; owners are the Instances a reply named that are not judged, by UID, as the run read them again:
+	// the <namespace>/<name> of one of the deployment's own, "" for another's.
+	spread    bool
+	judged    []spreadInstance
+	session   string
+	attempts  int
+	laterSeen bool
+	owners    map[string]string
 }
 
 var _ AttachWorld = (*attachWorld)(nil)
@@ -531,13 +543,33 @@ func (w *attachWorld) Start(ctx context.Context) (Started, error) {
 	if t := w.in.Status.ReadyTime; t != nil {
 		st.ReadyAt = t.Time
 	}
-	ok, u := w.recompute(ctx, st.Identity, w.idRecord)
+	ok, u := w.recompute(st.Identity, w.idRecord, w.templateOnce(ctx))
 	if u != nil {
 		u.Identity = &st.Identity
 		return Started{}, u
 	}
 	w.recomputed = ok
+	if w.spread {
+		w.startLone(in, st.Identity, ok)
+	}
 	return st, nil
+}
+
+// templateOnce is the chat template's hash of the deployment's current spec, as recompute.go resolves it (the spec's own template, else the checkpoint's files from the
+// Hub), read at most once whatever the number of Instances it is asked for: one Hub read per run, which HubReadCap bounds.
+func (w *attachWorld) templateOnce(ctx context.Context) func() (string, error) {
+	var (
+		sha  string
+		err  error
+		done bool
+	)
+	return func() (string, error) {
+		if !done {
+			sha, err = templateSHA(ctx, w.md.Spec.Source.Served, w.templates)
+			done = true
+		}
+		return sha, err
+	}
 }
 
 // started is what Start gives once the Instance (or the Instances) it judges are decided: the pinned name, the engine and the flags.
@@ -551,11 +583,11 @@ func (w *attachWorld) started(maxLen int64, hasFlag bool) Started {
 }
 
 // recompute recomputes the deployment ID from the deployment's current serving spec, with the file list and accelerator class of the Instance's identity record (its
-// data, as identity read it), and compares it with the Instance's: true when they are the same; false, and no *Undecided, when there is no identity record to recompute
+// data, as identity read it) and the template's hash that template gives (templateOnce: one Hub read per run), and compares it with the Instance's: true when they are the same; false, and no *Undecided, when there is no identity record to recompute
 // from (that is a failure of the identity check, which the run goes on to make). Anything else is an *Undecided: the Instance may serve a spec the deployment no longer
 // holds (a handover can leave that for a while), or the ID cannot be recomputed (the record cannot be read or holds no file list, the chat template cannot be read from the
 // Hub). The caller puts the Instance's identity as read on it.
-func (w *attachWorld) recompute(ctx context.Context, id Identity, record []byte) (bool, *Undecided) {
+func (w *attachWorld) recompute(id Identity, record []byte, template func() (string, error)) (bool, *Undecided) {
 	switch {
 	case id.Unread:
 		return false, undecided("the identity record could not be read, so the deployment ID cannot be recomputed from the deployment's current spec: no request was sent")
@@ -564,7 +596,7 @@ func (w *attachWorld) recompute(ctx context.Context, id Identity, record []byte)
 		// from it. The run goes on, and its requests judge the rest.
 		return false, nil
 	}
-	got, err := RecomputeID(ctx, w.md.Spec.Source.Served, record, w.templates)
+	got, err := recomputeWith(w.md.Spec.Source.Served, record, template)
 	switch {
 	case err != nil:
 		return false, undecided("the deployment ID cannot be recomputed from the deployment's current spec (%v): no request was sent", err)

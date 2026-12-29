@@ -86,11 +86,18 @@ func templateSHA(ctx context.Context, s *v1alpha1.ServingSpec, tr TemplateReader
 
 // RecomputeID is the full deployment ID (64 hex) of the serving spec s as it stands now, with the file list and accelerator class of the identity record's data.
 func RecomputeID(ctx context.Context, s *v1alpha1.ServingSpec, record []byte, tr TemplateReader) (string, error) {
+	return recomputeWith(s, record, func() (string, error) { return templateSHA(ctx, s, tr) })
+}
+
+// recomputeWith is RecomputeID with the chat template's hash given by template, which a run that recomputes the ID of several Instances resolves once (the Hub is read
+// once per run, whatever the number of Instances, and HubReadCap bounds that one read). template is asked only once the record has given its file list and accelerator
+// class, as RecomputeID asks the Hub.
+func recomputeWith(s *v1alpha1.ServingSpec, record []byte, template func() (string, error)) (string, error) {
 	accel, files, err := canonicalOf(record)
 	if err != nil {
 		return "", err
 	}
-	tmpl, err := templateSHA(ctx, s, tr)
+	tmpl, err := template()
 	if err != nil {
 		return "", err
 	}

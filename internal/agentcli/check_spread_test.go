@@ -414,28 +414,29 @@ func TestCheckOneInstanceFailingACheckFailsTheRun(t *testing.T) {
 	}{
 		{"a wrong answer in B's reply", handover(), modelchecktest.Backend{Name: instB, UID: uidB, Fault: "text-wrong-answer"}, nText,
 			nameB + ": the text check: message.content does not hold the answer 391 as a whole number (the reasoning text does not count)"},
-		{"a short stream from B", handover(), modelchecktest.Backend{Name: instB, UID: uidB, Fault: "stream-short"}, "",
-			""},
+		{"a short stream from B", handover(), modelchecktest.Backend{Name: instB, UID: uidB, Fault: "stream-short"}, nStream,
+			nameB + ": the throughput stream's usage counts 1000 completion tokens, want exactly 1024"},
 		{"B's own KV cache below the context", []*v1alpha1.Instance{modelchecktest.Instance(instA, types.UID(uidA), v1alpha1.InstanceReady), lowKV}, backend(instB, uidB), nKV,
 			nameB + ": the KV check: status.kvCacheTokens is 100000, below the example's max-model-len of 262144"},
 		{"B's own identity record name", []*v1alpha1.Instance{modelchecktest.Instance(instA, types.UID(uidA), v1alpha1.InstanceReady), badLabel}, backend(instB, uidB), nIdentity,
 			nameB + ": the Instance's deployment-ID label or identity record is not its ID's display form"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			w := spreadCheck(t, modelchecktest.Opts{Instances: c.instances}, backend(instA, uidA), c.b)
-			code, r := w.spreadJSON()
-			if c.check == "" {
-				// The stream reached A (the first new session id goes to A), so B's short stream was never asked for: the control that the fault is B's alone.
-				if code != exitOK {
-					t.Fatalf("exit %d, reasons %q", code, r.Check.Reasons)
-				}
-				return
+			a := backend(instA, uidA)
+			if c.check == nStream {
+				a.Kinds = []string{"text", "tool"} // the stream goes to B
 			}
+			w := spreadCheck(t, modelchecktest.Opts{Instances: c.instances}, a, c.b)
+			code, r := w.spreadJSON()
 			if code != exitFail || r.Check.Verdict != "fail" {
 				t.Fatalf("exit %d, verdict %s, reasons %q", code, r.Check.Verdict, r.Check.Reasons)
 			}
 			got := r.instanceResults()
-			if got[nameB][c.check] != "fail" || got[nameA][c.check] != "ok" || results(r.Check.Checks)[c.check] != "fail" {
+			wantA := "ok"
+			if c.check == nStream {
+				wantA = "notApplicable" // the stream is judged once, on B
+			}
+			if got[nameB][c.check] != "fail" || got[nameA][c.check] != wantA || results(r.Check.Checks)[c.check] != "fail" {
 				t.Errorf("%s: B %s, A %s, over them %s", c.check, got[nameB][c.check], got[nameA][c.check], results(r.Check.Checks)[c.check])
 			}
 			if !slices.Contains(r.Check.Reasons, c.failure) {
@@ -446,7 +447,9 @@ func TestCheckOneInstanceFailingACheckFailsTheRun(t *testing.T) {
 }
 
 // A reply the front emitted is judged as with one Instance, for the run, whatever Instance it names: a 503 fails the check it answered (never UNKNOWN) and attribution,
-// for the run, while the Instance it names keeps its own result; a 401 (the key refused) is UNKNOWN, for the run, and fails nothing.
+// for the run, while the Instance it names keeps its own result, and it counts toward the check's 6 attempts (the front's record: a front that answers every other text
+// request with a 503 and never sends B one takes 6); a 401 (the key refused) is UNKNOWN, for the run, fails nothing, and ends the check's attempts (the rider of
+// 29 Dec 2026), so A and B are not reached for it.
 func TestCheckAFrontEmittedReplyIsJudgedForTheRun(t *testing.T) {
 	front503 := modelchecktest.Backend{Name: instA, UID: uidA, Status: 503, Kinds: []string{"text"}}
 	front401 := modelchecktest.Backend{Name: instA, UID: uidA, Status: 401, Kinds: []string{"text"}}
@@ -468,6 +471,14 @@ func TestCheckAFrontEmittedReplyIsJudgedForTheRun(t *testing.T) {
 	if got := r.instanceResults(); got[nameA][nText] != "ok" || got[nameA][nAttribution] != "ok" || got[nameB][nText] != "ok" {
 		t.Errorf("a front 503 naming A is A's: %v", got)
 	}
+	// Counted toward the 6: the front's 503s and A's replies take turns, B is never sent the text request, and the front takes 6, not more.
+	w = spreadCheck(t, modelchecktest.Opts{Instances: handover()}, front503, backend(instA, uidA), backend(instB, uidB, "tool", "stream"))
+	if code, r := w.spreadJSON(); code != exitFail || r.instanceResults()[nameB][nText] != "unknown" {
+		t.Errorf("a front 503 beside A alone: exit %d, B's text %s", code, r.instanceResults()[nameB][nText])
+	}
+	if n := kinds(w)["text"]; n != 6 {
+		t.Errorf("a front 503 beside A alone: the front took %d text requests, want 6", n)
+	}
 
 	w = spreadCheck(t, modelchecktest.Opts{Instances: handover()}, front401, backend(instA, uidA), backend(instB, uidB))
 	code, r = w.spreadJSON()
@@ -482,8 +493,11 @@ func TestCheckAFrontEmittedReplyIsJudgedForTheRun(t *testing.T) {
 	if !slices.Contains(r.Check.Reasons, "the run: the text check: HTTP status 401, want 200") {
 		t.Errorf("a front 401: the reasons %q", r.Check.Reasons)
 	}
-	if got := r.instanceResults(); got[nameA][nText] != "ok" || got[nameB][nText] != "ok" {
-		t.Errorf("a front 401: %v", got)
+	if got := r.instanceResults(); got[nameA][nText] != "unknown" || got[nameB][nText] != "unknown" || got[nameA][nTool] != "ok" {
+		t.Errorf("a front 401 ends the text check's attempts: %v", got)
+	}
+	if n := kinds(w)["text"]; n != 1 {
+		t.Errorf("a front 401: the front took %d text requests, want 1", n)
 	}
 }
 
@@ -669,8 +683,12 @@ func TestCheckTheOutputOfAHandover(t *testing.T) {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		if want := []string{"checks", "deploymentID", "name", "provider", "reasons", "uid", "verdict"}; !slices.Equal(keys, want) && !slices.Equal(keys, slices.DeleteFunc(slices.Clone(want), func(k string) bool { return k == "reasons" })) {
+		if want := []string{"checks", "deploymentID", "name", "provider", "reasons", "uid", "verdict"}; !slices.Equal(keys, want) {
 			t.Errorf("an Instance's keys are %q, want %q", keys, want)
+		}
+		// A's verdict is a pass: its reasons are an empty list, never null and never left out.
+		if string(in["name"]) == `"`+nameA+`"` && string(in["reasons"]) != "[]" {
+			t.Errorf("A's reasons are %s, want []", in["reasons"])
 		}
 	}
 	var later []map[string]string
@@ -743,8 +761,8 @@ func TestCheckEachInstancesKVCheckReadsItsOwnVerificationRecord(t *testing.T) {
 	}
 }
 
-// With more than one Instance, a request that gets no HTTP response is UNKNOWN for the run, never a failure, and does not stop the attempts: every check of replies makes
-// its 6 attempts, as the front counted them, while each Instance's own objects are still judged (KV ok).
+// With more than one Instance, a request that gets no HTTP response is UNKNOWN for the run, never a failure, and ends its check's attempts (the rider of 29 Dec 2026):
+// each check of replies sends one request, as the front counted them, while each Instance's own objects are still judged (KV ok).
 func TestCheckNoAnswerWithMoreThanOneInstanceIsUnknown(t *testing.T) {
 	gone := func(name, uid string) modelchecktest.Backend {
 		return modelchecktest.Backend{Name: name, UID: uid, Fault: "all-no-response"}
@@ -766,8 +784,159 @@ func TestCheckNoAnswerWithMoreThanOneInstanceIsUnknown(t *testing.T) {
 	if !slices.Contains(r.Check.Reasons, "the run: the text check: the front gave no answer") {
 		t.Errorf("the reasons %q", r.Check.Reasons)
 	}
-	want := map[string]int{"text": 6, "tool": 6, "stream": 6}
+	want := map[string]int{"text": 1, "tool": 1, "stream": 1}
 	if got := kinds(w); !mapsEqual(intsToStrings(got), intsToStrings(want)) {
 		t.Errorf("the front took %v, want %v", got, want)
+	}
+}
+
+// With ONE ready Instance (the rider of 29 Dec 2026), a reply that names an Instance of the deployment's own that was not ready at the start is a later Instance's: listed,
+// not judged, no attribution failure, and counted toward the check's 6 attempts. The first request is today's, with no session header; once the later Instance has
+// answered, the deployment has more than one ready Instance, so the check's next attempts, and every later check's, carry fresh x-session-ids, and the front's ring reaches
+// the one Instance. The report is the one-Instance report: `instance` names it.
+func TestCheckWithOneInstanceALaterInstancesReplyIsListedAndNotJudged(t *testing.T) {
+	one := []*v1alpha1.Instance{modelchecktest.Instance(instA, types.UID(uidA), v1alpha1.InstanceReady), laterC()}
+	wrongC := modelchecktest.Backend{Name: instC, UID: uidC, Fault: "text-wrong-answer"}
+	w := spreadCheck(t, modelchecktest.Opts{Instances: one}, wrongC, backend(instA, uidA))
+	code, r := w.spreadJSON()
+	if code != exitOK || r.Check.Verdict != "pass" {
+		t.Fatalf("exit %d, verdict %s, reasons %q", code, r.Check.Verdict, r.Check.Reasons)
+	}
+	if r.Check.Instance == nil || !strings.Contains(string(*r.Check.Instance), nameA) || len(r.Check.Instances) != 0 {
+		t.Errorf("the report of one Instance judged names %v and lists %d Instances", r.Check.Instance, len(r.Check.Instances))
+	}
+	if len(r.Check.Later) != 1 || r.Check.Later[0].Name != nameC || r.Check.Later[0].UID != uidC {
+		t.Errorf("the later Instances are %+v, want C", r.Check.Later)
+	}
+	if got := results(r.Check.Checks); got[nAttribution] != "ok" || got[nText] != "ok" {
+		t.Errorf("the results are %v", got)
+	}
+	reqs := w.rig.Front.Requests()
+	if want := map[string]int{"text": 2, "tool": 2, "stream": 2}; !mapsEqual(intsToStrings(kinds(w)), intsToStrings(want)) {
+		t.Fatalf("the front took %v, want %v", kinds(w), want)
+	}
+	seen := map[string]bool{}
+	for i, q := range reqs {
+		id := q.Header.Get("X-Session-Id")
+		switch {
+		case i == 0 && id != "":
+			t.Errorf("the first request carried the session id %q, want none (the one-Instance run's own request)", id)
+		case i > 0 && (id == "" || seen[id] || !strings.HasPrefix(id, "hpcburst-check-")):
+			t.Errorf("request %d carried the session id %q, want a fresh one", i+1, id)
+		}
+		seen[id] = true
+	}
+	// Counted toward the 6: a front that sends every text request to C makes 6 text attempts, and A's text check is unknown, not reached.
+	w = spreadCheck(t, modelchecktest.Opts{Instances: one}, backend(instC, uidC, "text"), backend(instA, uidA, "tool", "stream"))
+	code, r = w.spreadJSON()
+	if code != exitUnknown || results(r.Check.Checks)[nText] != "unknown" || !slices.Contains(r.Check.Reasons, "the text check: not reached in 6 attempts") {
+		t.Errorf("C alone for the text: exit %d, text %s, reasons %q", code, results(r.Check.Checks)[nText], r.Check.Reasons)
+	}
+	if n := kinds(w)["text"]; n != 6 {
+		t.Errorf("C alone for the text: the front took %d text requests, want 6", n)
+	}
+}
+
+// `laterInstances` is always in the JSON, an empty list when no later Instance answered, with one Instance judged or more (HBEP-10, Output).
+func TestCheckLaterInstancesIsAlwaysPresent(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		w    func() *checkWorld
+	}{
+		{"one Instance", func() *checkWorld { return newCheckWorld(t, modelchecktest.Opts{}) }},
+		{"two Instances", func() *checkWorld {
+			return spreadCheck(t, modelchecktest.Opts{Instances: handover()}, backend(instA, uidA), backend(instB, uidB))
+		}},
+		{"none ready", func() *checkWorld { return newCheckWorld(t, modelchecktest.Opts{Instances: []*v1alpha1.Instance{}}) }},
+	} {
+		w := c.w()
+		w.run("--json")
+		var raw struct {
+			Check map[string]json.RawMessage `json:"check"`
+		}
+		if err := json.Unmarshal(w.out.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(raw.Check["laterInstances"]); got != "[]" {
+			t.Errorf("%s: laterInstances is %q, want []", c.name, got)
+		}
+	}
+}
+
+// Attribution in a run of more than one Instance checks every leg, not only the UID a reply is judged by: a reply with B's UID that names another Instance, another
+// Provider or another deployment ID fails B's attribution (and the last, B's deployment ID too), while A's stays ok.
+func TestCheckAttributionChecksEveryLegOfAJudgedInstancesReply(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		b     modelchecktest.Backend
+		alsoB string
+	}{
+		{"another Instance's name", modelchecktest.Backend{Name: "another-instance", UID: uidB}, ""},
+		{"another Provider", modelchecktest.Backend{Name: instB, UID: uidB, Provider: "another-provider"}, ""},
+		{"another deployment ID", modelchecktest.Backend{Name: instB, UID: uidB, Display: modelchecktest.OtherDisplay}, nIdentity},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := spreadCheck(t, modelchecktest.Opts{Instances: handover()}, backend(instA, uidA), c.b)
+			code, r := w.spreadJSON()
+			got := r.instanceResults()
+			if code != exitFail || got[nameB][nAttribution] != "fail" || got[nameA][nAttribution] != "ok" {
+				t.Errorf("exit %d, B's attribution %s, A's %s", code, got[nameB][nAttribution], got[nameA][nAttribution])
+			}
+			if c.alsoB != "" && got[nameB][c.alsoB] != "fail" {
+				t.Errorf("B's %s is %s, want fail", c.alsoB, got[nameB][c.alsoB])
+			}
+			if !slices.Contains(r.Check.Reasons, nameB+": a response lacked its attribution headers") {
+				t.Errorf("the reasons %q", r.Check.Reasons)
+			}
+		})
+	}
+}
+
+// A stream reply the front emitted is judged for the run, as with one Instance: a 503 fails the stream (never UNKNOWN), and the stream's next attempt reaches A, whose
+// result it is.
+func TestCheckAFrontEmittedStreamFailsTheStream(t *testing.T) {
+	front503 := modelchecktest.Backend{Name: instA, UID: uidA, Status: 503, Kinds: []string{"stream"}}
+	w := spreadCheck(t, modelchecktest.Opts{Instances: handover()}, backend(instA, uidA, "text", "tool"), backend(instB, uidB, "text", "tool"), front503,
+		backend(instA, uidA, "stream"))
+	code, r := w.spreadJSON()
+	if code != exitFail || results(r.Check.Checks)[nStream] != "fail" {
+		t.Fatalf("exit %d, the stream %s, reasons %q", code, results(r.Check.Checks)[nStream], r.Check.Reasons)
+	}
+	if !slices.Contains(r.Check.Reasons, "the run: the throughput stream did not finish by its completion rule") {
+		t.Errorf("the reasons %q", r.Check.Reasons)
+	}
+	if got := r.instanceResults(); got[nameA][nStream] != "ok" || got[nameB][nStream] != "notApplicable" {
+		t.Errorf("the stream per Instance: %v", got)
+	}
+	if n := kinds(w)["stream"]; n != 2 {
+		t.Errorf("the front took %d streams, want 2", n)
+	}
+}
+
+// Each Instance's ID is recomputed with ITS OWN identity record. Two Instances on one display ID name the same record when well formed, so this can only be seen with an
+// Instance whose record name is not its ID's display form: B names a record whose accelerator class (H100) is not the one its ID was computed with, so B's recompute
+// differs and the run is decided before any request (UNKNOWN naming B's recompute, B's failed legs winning: FAIL), where A's record would have recomputed equal.
+func TestCheckEachInstancesIDIsRecomputedWithItsOwnRecord(t *testing.T) {
+	b := modelchecktest.Instance(instB, types.UID(uidB), v1alpha1.InstanceReady)
+	b.Spec.IdentityRecord = "id-" + modelchecktest.OtherDisplay
+	h100 := modelchecktest.IdentityRecordOf(modelchecktest.OtherDisplay, b.Spec.IdentityRecord, modelchecktest.DeployID,
+		strings.Replace(modelchecktest.CanonicalJSON, `"gpu_model":"A100"`, `"gpu_model":"H100"`, 1))
+	o := modelchecktest.Opts{Instances: []*v1alpha1.Instance{modelchecktest.Instance(instA, types.UID(uidA), v1alpha1.InstanceReady), b}, Extra: []client.Object{h100}}
+	w := spreadCheck(t, o, backend(instA, uidA), backend(instB, uidB))
+	code, r := w.spreadJSON()
+	if code != exitFail {
+		t.Fatalf("exit %d, reasons %q", code, r.Check.Reasons)
+	}
+	reasons := strings.Join(r.Check.Reasons, "; ")
+	if !strings.Contains(reasons, nameB+": the Instance's deployment-ID label or identity record is not its ID's display form") {
+		t.Errorf("the reasons %q lack B's failed leg", reasons)
+	}
+	// The recompute that differs is B's alone, in the deployment ID check's facts (a FAIL's reasons are its failures).
+	if f := factsOf(r.Check.Checks, nIdentity); !strings.Contains(f, "not run: Instance "+nameB+": the Instance's deployment ID "+modelchecktest.DeployID+" is not the ") ||
+		strings.Contains(f, "Instance "+nameA+": ") {
+		t.Errorf("the deployment ID check's facts %q do not name B's recompute alone", f)
+	}
+	if n := len(w.rig.Front.Requests()); n != 0 {
+		t.Errorf("the front took %d requests: B's recompute did not differ", n)
 	}
 }

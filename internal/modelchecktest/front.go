@@ -56,8 +56,9 @@ type Backend struct {
 	// Name and UID are the Instance's: Name in Namespace, and the UID every reply names.
 	Name string
 	UID  string
-	// Display is the display form of the deployment ID its replies name: the front's when empty.
-	Display string
+	// Display is the display form of the deployment ID its replies name: the front's when empty. Provider is the Provider they name: the fixtures' when empty.
+	Display  string
+	Provider string
 	// Fault is the engine's fault for its replies (Engine's names), else the front's own Fault.
 	Fault string
 	// Status, when set, makes the front answer in its own name (Hpcburst-Emitter: front) with that status and an error body: a 503 names the Instance as its
@@ -189,6 +190,9 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if target.Fault == "" {
 			target.Fault = f.Fault
 		}
+	}
+	if target.Provider != "" {
+		h.Set("Hpcburst-Provider", target.Provider)
 	}
 	h.Set("Hpcburst-Deployment-Id", target.Display)
 	h.Set("Hpcburst-Instance", Namespace+"/"+target.Name)

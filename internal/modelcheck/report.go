@@ -77,8 +77,8 @@ type CheckResult struct {
 //
 // A run that judged more than one Instance (HBEP-10, Operator checks, amended 2026-12-29) leaves Instance out and holds Instances, each judged Instance with its own
 // checks and verdict; its Checks are then each check's worst over the Instances and the run, each failure and reason naming its Instance or the run, and its DeploymentID
-// is the one recomputed from the deployment's spec. LaterInstances are the Instances of the deployment's own that became ready during the run and answered a request:
-// listed, not judged.
+// is the one recomputed from the deployment's spec. LaterInstances, with one Instance judged or more, are the Instances of the deployment's own that became ready during
+// the run and answered a request: listed, not judged; always present, empty when none.
 type Report struct {
 	Deployment   DeploymentRef `json:"deployment"`
 	Instance     *InstanceRef  `json:"instance,omitempty"`
@@ -89,11 +89,11 @@ type Report struct {
 	// Reasons are the failures of a fail verdict, or what makes an unknown one (a check that is unknown, a condition decided before any request).
 	Reasons        []string         `json:"reasons,omitempty"`
 	Instances      []InstanceReport `json:"instances,omitempty"`
-	LaterInstances []LaterRef       `json:"laterInstances,omitempty"`
+	LaterInstances []LaterRef       `json:"laterInstances"`
 }
 
 // InstanceReport is one Instance of a run that judged more than one: its <namespace>/<name>, UID, Provider and full deployment ID, its checks (the eight, judged from the
-// replies that named it and its own objects), and its verdict with its reasons.
+// replies that named it and its own objects), and its verdict with its reasons (always present, empty for a pass).
 type InstanceReport struct {
 	Name         string        `json:"name"`
 	UID          string        `json:"uid"`
@@ -101,7 +101,7 @@ type InstanceReport struct {
 	DeploymentID string        `json:"deploymentID"`
 	Checks       []CheckResult `json:"checks"`
 	Verdict      Verdict       `json:"verdict"`
-	Reasons      []string      `json:"reasons,omitempty"`
+	Reasons      []string      `json:"reasons"`
 }
 
 // LaterRef is an Instance of the deployment's own that was not ready when the run started and answered a request: <namespace>/<name> and its UID.
@@ -224,29 +224,22 @@ type Inspection struct {
 // refuses before reading or sending anything. Everything else is a report: a condition decided before any request is an UNKNOWN verdict whose checks are
 // unknown, "not run", with nothing sent.
 func Inspect(ctx context.Context, in Inspection) (Report, error) {
-	rep := Report{Deployment: DeploymentRef{Namespace: in.Namespace, Name: in.Name}}
+	rep := Report{Deployment: DeploymentRef{Namespace: in.Namespace, Name: in.Name}, LaterInstances: []LaterRef{}}
 	w, err := newAttachWorld(AttachConfig{Front: in.Front, Key: in.Key, Deployment: in.Namespace + "/" + in.Name, Templates: in.Templates, Logf: in.Logf, Spread: true}, in.Reader)
 	if err != nil {
 		return rep, fmt.Errorf("%w: %v", ErrUsage, err)
 	}
-	// The run starts here, not in Observe, since a deployment with more than one ready Instance takes the spread run (attach_spread.go); with one, the run is
-	// Observe's, step for step.
+	// The run starts here, not in Observe: the command's run is attach_spread.go's, with one Instance or more. With one, and no later Instance answering, it sends the
+	// requests Observe's run sends, step for step, and judges them as it does.
 	s := Settings{Images: in.Images, Logf: in.Logf}
 	var (
 		o  Obs
 		so *SpreadObs
 	)
 	st, err := w.Start(ctx)
-	switch {
-	case err == nil && len(w.judged) > 1:
+	if err == nil {
 		so = w.runSpread(ctx, st, s)
 		o = Obs{AskedMaxModelLen: st.AskedMaxModelLen, NoMaxModelLenFlag: st.NoMaxModelLenFlag, ToolNotApplicable: st.ToolNotApplicable, Engine: st.Engine}
-	case err == nil:
-		o, err = runStarted(ctx, w, st, s)
-		if err == nil {
-			a := w.Attached()
-			o.Attach = &a
-		}
 	}
 	if errors.Is(err, ErrManaged) {
 		return rep, ErrManaged
@@ -267,6 +260,23 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 		u      *Undecided
 	)
 	switch {
+	case so != nil && so.lone():
+		// One Instance judged: the report it always was, with the later Instances it heard from.
+		x := so.Instances[0]
+		rep.Instance = &InstanceRef{Name: x.Name, UID: x.UID, Provider: x.Provider}
+		rep.DeploymentID = x.DeploymentID
+		rep.LaterInstances = laterRefs(so)
+		ro := x.readingsObs(o)
+		for _, c := range JudgeLone(o, so, Options{Images: in.Images, ListNotApplicable: true}) {
+			checks = append(checks, c)
+			rep.Checks = append(rep.Checks, render(c, &ro))
+		}
+		checks = append(checks, notReadChecks...)
+		for _, c := range notReadChecks {
+			rep.Checks = append(rep.Checks, render(c, nil))
+		}
+		rep.Verdict, rep.Reasons = JudgeChecks(checks, nil)
+		return rep, nil
 	case so != nil:
 		opt := Options{Images: in.Images, ListNotApplicable: true}
 		each, worst := JudgeSpread(o, so, opt)
@@ -277,11 +287,12 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 				ir.Checks = append(ir.Checks, render(c, &ro))
 			}
 			ir.Verdict, ir.Reasons = JudgeChecks(each[i], nil)
+			if ir.Reasons == nil {
+				ir.Reasons = []string{}
+			}
 			rep.Instances = append(rep.Instances, ir)
 		}
-		for _, l := range so.Later {
-			rep.LaterInstances = append(rep.LaterInstances, LaterRef{Name: l.Name, UID: l.UID})
-		}
+		rep.LaterInstances = laterRefs(so)
 		rep.DeploymentID = so.DeploymentID
 		checks = append(worst, notReadChecks...)
 		for _, c := range checks {
@@ -313,6 +324,15 @@ func Inspect(ctx context.Context, in Inspection) (Report, error) {
 	}
 	rep.Verdict, rep.Reasons = JudgeChecks(checks, pre)
 	return rep, nil
+}
+
+// laterRefs are the later Instances a run heard from, as the report lists them: an empty list when none.
+func laterRefs(so *SpreadObs) []LaterRef {
+	out := []LaterRef{}
+	for _, l := range so.Later {
+		out = append(out, LaterRef{Name: l.Name, UID: l.UID})
+	}
+	return out
 }
 
 // notRun is the list of checks of a run that decided, before any request, that it cannot judge the deployment (u): every check that applies is unknown,

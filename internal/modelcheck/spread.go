@@ -140,6 +140,9 @@ func (so *SpreadObs) imagesOf(imgs []ImageObs) ([]Finding, string) {
 	return dedupeFindings(f), strings.Join(dedupe(parts), "; ")
 }
 
+// lone says the run judged one Instance: every reply that is no later Instance's was judged against it, as always.
+func (so *SpreadObs) lone() bool { return len(so.Instances) == 1 }
+
 // instanceChecks are the checks of the judged Instance i, in the order Checks lists them.
 func (so *SpreadObs) instanceChecks(o Obs, i int, opt Options) []Check {
 	in := so.Instances[i]
@@ -176,6 +179,9 @@ func (so *SpreadObs) instanceChecks(o Obs, i int, opt Options) []Check {
 	switch {
 	case so.StreamTo == i:
 		add(NameStream, throughputCheck(*in.Stream), "")
+	case so.lone():
+		// The one Instance: every stream attempt went to a later Instance, or one the run could not tell.
+		add(NameStream, []Finding{so.notReached("the throughput stream")}, "")
 	case so.StreamTo >= 0:
 		cs = append(cs, Check{Name: NameStream, Result: ResultNotApplicable, Facts: "the stream is judged once, and it reached " + so.Instances[so.StreamTo].Name})
 	default:
@@ -185,7 +191,11 @@ func (so *SpreadObs) instanceChecks(o Obs, i int, opt Options) []Check {
 		add(NameAttribution, []Finding{{Text: fmt.Sprintf("no reply named the Instance in %d attempts of each check, so its attribution is unknown", so.MostAttempts), Unknown: true}},
 			"no reply named it")
 	} else {
-		add(NameAttribution, attributionChecks(in.Responses, in.Attributed, in.Unjudged), fmt.Sprintf("%d of %d responses that named it carried it", in.Attributed, in.Responses))
+		facts := fmt.Sprintf("%d of %d responses that named it carried it", in.Attributed, in.Responses)
+		if so.lone() {
+			facts = fmt.Sprintf("%d of %d responses carried it", in.Attributed, in.Responses) // every reply but a later Instance's, as always
+		}
+		add(NameAttribution, attributionChecks(in.Responses, in.Attributed, in.Unjudged), facts)
 	}
 	return cs
 }
@@ -228,7 +238,7 @@ func (so *SpreadObs) runChecks(opt Options) map[string]Check {
 	for _, s := range r.Streams {
 		sf = append(sf, throughputCheck(s)...)
 	}
-	if so.StreamTo < 0 {
+	if so.StreamTo < 0 && !so.lone() {
 		sf = append(sf, Finding{Text: fmt.Sprintf("the throughput stream reached no judged Instance in %d attempts", so.MostAttempts), Unknown: true})
 	}
 	if len(sf) > 0 {
@@ -294,6 +304,27 @@ func JudgeSpread(o Obs, so *SpreadObs, opt Options) (each [][]Check, worst []Che
 		worst = append(worst, c)
 	}
 	return each, worst
+}
+
+// JudgeLone judges the command's run of a deployment with one ready Instance (lone): its checks, as they always were, with what is the run's alone, a reply that named an
+// Instance the run could not tell, said after them as the run's.
+func JudgeLone(o Obs, so *SpreadObs, opt Options) []Check {
+	cs := so.instanceChecks(o, 0, opt)
+	run := so.runChecks(opt)
+	for k, c := range cs {
+		rc, ok := run[c.Name]
+		if !ok {
+			continue
+		}
+		fs := append([]Finding(nil), c.Findings...)
+		for _, f := range rc.Findings {
+			fs = append(fs, Finding{Text: "the run: " + f.Text, Unknown: f.Unknown})
+		}
+		m := NewCheck(c.Name, fs, c.Facts)
+		m.NotRead = c.NotRead
+		cs[k] = m
+	}
+	return cs
 }
 
 // readingsObs is an Instance's observation as the report's readings read it: its first text reply's fingerprint, its verification record, its KV cache, its stream and

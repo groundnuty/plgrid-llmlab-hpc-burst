@@ -1,10 +1,16 @@
 package modelcheck
 
-// A run that judges more than one Instance (HBEP-10, Operator checks, "Which Instances it checks", amended 2026-12-29). The deployment has more than one ready Instance of
-// its own when the run starts, a handover's or spec.instances', and they share one Provider and one display ID, so one pinned name reaches them all and no request can
-// name one. So each attempt goes under a fresh session header, a prefix of the run and a counter, for the front's ring to spread the attempts over them (HBEP-5,
-// Conversation key); each check makes at most AttachMostAttempts attempts, whatever answers them (the image check's pair is one attempt, under one header), and stops
-// once every judged Instance has answered it; and each reply is judged against the Instance it names (whose).
+// The command's run (HBEP-10, Operator checks, "Which Instances it checks", amended 2026-12-29). With more than one ready Instance of the deployment's own when the run
+// starts, a handover's or spec.instances', sharing one Provider and one display ID, one pinned name reaches them all and no request can name one. So each attempt goes
+// under a fresh session header, a prefix of the run and a counter, for the front's ring to spread the attempts over them (HBEP-5, Conversation key); each check makes at
+// most AttachMostAttempts attempts (the image check's pair is one attempt, under one header), stops once every judged Instance has answered it, and stops at its first
+// request with no HTTP response, or answered 401 or 403, which is unknown for the run (a rider of 29 Dec 2026); and each reply is judged against the Instance it names
+// (whose).
+//
+// With one ready Instance (lone: the rider of 29 Dec 2026 on the later Instances) the run is the one it always was, request for request, until a reply names an Instance of
+// the deployment's own that was not ready at the start: every reply is judged against the one Instance, as before, except that one, which is a later Instance's (listed,
+// counted toward the check's attempts, not judged). From then on the deployment has more than one ready Instance, so the check's next attempts, and every later check's,
+// go under fresh session headers until the one Instance answers.
 //
 // This file is the attach world's: guard_test.go parses it under the rules of every attach*.go file. It sends through attach.go's post and reads through its get and
 // its Reader alone.
@@ -68,14 +74,15 @@ func (w *attachWorld) startSpread(ctx context.Context, ready, others []v1alpha1.
 	w.pinned = w.md.Spec.Model + "@" + provider + "/" + display
 	maxLen, hasFlag := maxModelLenOf(w.md.Spec.Source.Served)
 	st := w.started(maxLen, hasFlag)
-	// Each Instance's deployment ID and the ID recomputed with its own identity record, before any request.
+	// Each Instance's deployment ID and the ID recomputed with its own identity record and the deployment's template, read once for all of them, before any request.
 	var u Undecided
 	var judged []spreadInstance
+	template := w.templateOnce(ctx)
 	for i := range ready {
 		j := spreadInstance{in: ready[i]}
 		var record []byte
 		j.identity, record = w.identity(ctx, ready[i])
-		ok, r := w.recompute(ctx, j.identity, record)
+		ok, r := w.recompute(j.identity, record, template)
 		if r != nil {
 			for _, reason := range r.Reasons {
 				u.Reasons = append(u.Reasons, "Instance "+j.name()+": "+reason)
@@ -91,6 +98,24 @@ func (w *attachWorld) startSpread(ctx context.Context, ready, others []v1alpha1.
 	w.judged = judged
 	w.session = "hpcburst-check-" + rand.Text()
 	return st, nil
+}
+
+// startLone makes the command's run of a deployment with one ready Instance, which Start has decided and read as it always did: that Instance is the one judged.
+func (w *attachWorld) startLone(in v1alpha1.Instance, id Identity, recomputed bool) {
+	w.judged = []spreadInstance{{in: in, identity: id, recomputed: recomputed}}
+	w.session = "hpcburst-check-" + rand.Text()
+}
+
+// lone says the run judges one Instance.
+func (w *attachWorld) lone() bool { return len(w.judged) == 1 }
+
+// sessionFor is the session header of the next attempt: a fresh one, except in a lone run that has heard from no later Instance yet, whose requests are the ones the
+// command always sent, with none.
+func (w *attachWorld) sessionFor() string {
+	if w.lone() && !w.laterSeen {
+		return ""
+	}
+	return w.nextSession()
 }
 
 // nextSession is a fresh session header for the next attempt: the run's prefix and the attempt's number.
@@ -115,6 +140,15 @@ const (
 	ownerUntold
 )
 
+// theRuns is whose a reply is that is no Instance's (no HTTP response, the front's, or another deployment's Instance's): the run's, or in a lone run the one Instance's,
+// as every such reply always was (it is judged against it, and fails its attribution).
+func (w *attachWorld) theRuns() answer {
+	if w.lone() {
+		return answer{owner: ownerJudged, index: 0}
+	}
+	return answer{owner: ownerRun}
+}
+
 // answer is whose a reply is, and what the attribution and identity checks read of its headers.
 type answer struct {
 	owner owner
@@ -132,7 +166,11 @@ type answer struct {
 // whose tells whose a reply is from its headers: the front's when Hpcburst-Emitter is not "instance"; else the judged Instance its Hpcburst-Instance-Uid names; else,
 // by the deployment's Instances read again (ownerOf), a later Instance of its own, or the run's (another deployment's Instance, or none).
 func (w *attachWorld) whose(ctx context.Context, status int, h http.Header) answer {
-	a := answer{owner: ownerRun, heard: judged(status), id: h.Get("Hpcburst-Deployment-Id"), uid: h.Get("Hpcburst-Instance-Uid")}
+	a := w.theRuns()
+	a.heard, a.id, a.uid = judged(status), h.Get("Hpcburst-Deployment-Id"), h.Get("Hpcburst-Instance-Uid")
+	if a.owner == ownerJudged {
+		a.attributed = AttributedToAttached(h, w.provider, w.display, w.judged[0].name(), string(w.judged[0].in.UID))
+	}
 	if h.Get("Hpcburst-Emitter") != "instance" {
 		return a
 	}
@@ -192,7 +230,7 @@ func (w *attachWorld) chatAs(ctx context.Context, body, session string) (Reply, 
 	resp, cancel, err := w.post(ctx, body, session)
 	if err != nil {
 		w.logf("a request to the front got no answer")
-		return Reply{NoAnswer: true}, answer{owner: ownerRun}
+		return Reply{NoAnswer: true}, w.theRuns()
 	}
 	defer cancel()
 	defer resp.Body.Close()
@@ -209,7 +247,7 @@ func (w *attachWorld) streamAs(ctx context.Context, body, session string) (Strea
 	resp, cancel, err := w.post(ctx, body, session)
 	if err != nil {
 		w.logf("the stream got no answer")
-		return Stream{Opened: start, Ended: time.Now(), Error: "no reply", NoAnswer: true}, answer{owner: ownerRun}
+		return Stream{Opened: start, Ended: time.Now(), Error: "no reply", NoAnswer: true}, w.theRuns()
 	}
 	defer cancel()
 	defer resp.Body.Close()
@@ -219,7 +257,15 @@ func (w *attachWorld) streamAs(ctx context.Context, body, session string) (Strea
 
 // note counts a reply where it belongs: toward the judged Instance it names (its replies' deployment IDs, its attributed replies, those not judged), the run's, or
 // the later Instances'. It returns where its body is judged: the judged Instance's index, -1 for the run, or false for a reply that is not judged at all (a later
-// Instance's, or one the run could not tell).
+// Instance's, or one the run could not tell). A reply of an Instance that is not judged tells the world that the deployment has more than one ready Instance now.
+func (w *attachWorld) note(so *SpreadObs, a answer) (int, bool) {
+	if a.owner == ownerLater || a.owner == ownerUntold {
+		w.laterSeen = true
+	}
+	return so.note(a)
+}
+
+// note is the counting of attachWorld's note.
 func (so *SpreadObs) note(a answer) (int, bool) {
 	switch a.owner {
 	case ownerJudged:
@@ -250,9 +296,9 @@ func (so *SpreadObs) note(a answer) (int, bool) {
 	return -1, true
 }
 
-// attempt makes one check's attempts: each sends the bodies, in order, under one fresh session header, and hands each reply to keep with where it is judged (the judged
-// Instance's index, or -1 for the run's) and the body's index. It stops once every judged Instance has answered every body, or after AttachMostAttempts whatever
-// answered them, and returns the attempts made.
+// attempt makes one check's attempts: each sends the bodies, in order, under one session header (sessionFor), and hands each reply to keep with where it is judged (the
+// judged Instance's index, or -1 for the run's) and the body's index. It stops once every judged Instance has answered every body, at its first request with no HTTP
+// response or answered 401 or 403 (unknown for the run: such a front answers the next attempt no better), or after AttachMostAttempts, and returns the attempts made.
 func (w *attachWorld) attempt(ctx context.Context, so *SpreadObs, bodies []string, keep func(i, k int, r Reply)) int {
 	answered := make([][]bool, len(w.judged))
 	for i := range answered {
@@ -268,13 +314,13 @@ func (w *attachWorld) attempt(ctx context.Context, so *SpreadObs, bodies []strin
 		}
 		return true
 	}
-	made := 0
-	for made < AttachMostAttempts && !all() {
+	made, refused := 0, false
+	for made < AttachMostAttempts && !all() && !refused {
 		made++
-		session := w.nextSession()
+		session := w.sessionFor()
 		for k, b := range bodies {
 			r, a := w.chatAs(ctx, b, session)
-			i, judgedHere := so.note(a)
+			i, judgedHere := w.note(so, a)
 			if !judgedHere {
 				continue
 			}
@@ -282,6 +328,10 @@ func (w *attachWorld) attempt(ctx context.Context, so *SpreadObs, bodies []strin
 				answered[i][k] = true
 			}
 			keep(i, k, r)
+			if !a.heard {
+				refused = true
+				break
+			}
 		}
 	}
 	return made
@@ -345,12 +395,16 @@ func (w *attachWorld) runSpread(ctx context.Context, st Started, s Settings) *Sp
 	made := 0
 	for made < AttachMostAttempts && so.StreamTo < 0 {
 		made++
-		str, a := w.streamAs(ctx, StreamBody(st.Model), w.nextSession())
-		switch i, judgedHere := so.note(a); {
+		str, a := w.streamAs(ctx, StreamBody(st.Model), w.sessionFor())
+		i, judgedHere := w.note(so, a)
+		switch {
 		case judgedHere && i >= 0:
 			so.Instances[i].Stream, so.StreamTo = &str, i
 		case judgedHere:
 			so.Run.Streams = append(so.Run.Streams, str)
+		}
+		if judgedHere && !a.heard {
+			break
 		}
 	}
 	so.Attempts[NameStream] = made
