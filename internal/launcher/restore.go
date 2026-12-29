@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/relaykeeper"
@@ -33,12 +34,20 @@ type RestoreReport struct {
 	// it sits beside this backup, and otherwise the live log store was left alone, and why. Empty when
 	// there is no copy.
 	EventLog string `json:"event_log,omitempty"`
+	// AgentBuilds says what became of the agent builds (HBEP-11, amended 2026-12-29, a build-only upgrade): put back
+	// from the backup, the ones they replaced moved aside; or, from a backup taken before upgrade backed them up, left
+	// as they are, with a warning.
+	AgentBuilds string `json:"agent_builds,omitempty"`
 }
 
+// noAgentBuildsInBackupWarning is restore's warning for a backup without the agent builds.
+const noAgentBuildsInBackupWarning = "warning: the backup holds no agent builds (an upgrade before they were backed up took it), so the agent builds in %s were left as they are: if they are newer than the restored build's, put its builds back (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds) before the first submission"
+
 // Restore puts a backup's store and server token back in place of the current ones, with the host
-// stopped, and records the backup's release as the store's writer. It is HBEP-11's way down: the
-// only way to start an earlier release on a store a later one has written. Changes made after
-// the backup are lost from the store, but the replaced store is moved aside, not deleted.
+// stopped, and records the backup's release as the store's writer, then puts back the agent builds
+// the backup holds. It is HBEP-11's way down: the only way to start an earlier release on a store a
+// later one has written, or an earlier build of the framework. Changes made after the backup are
+// lost from the store, but the replaced store and agent builds are moved aside, not deleted.
 func Restore(o RestoreOptions) (*RestoreReport, error) {
 	l, err := newLayout(o.StateDir)
 	if err != nil {
@@ -157,15 +166,27 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	if rep.Replaced != "" {
 		logf(o.Log, "the store it replaced is in %s", rep.Replaced)
 	}
+	// The agent builds go back with the store, as the backup holds them, so that the restored controllers do not
+	// stage the newer builds of a later build-only upgrade. After the store, which is restored by now: a failure
+	// here names what is left to do, and the event log's copy below is still restored.
+	var buildsErr error
+	if info.AgentBuilds == nil {
+		rep.AgentBuilds = fmt.Sprintf(noAgentBuildsInBackupWarning, l.agentBuildsDir())
+	} else if rep.AgentBuilds, buildsErr = restoreAgentBuilds(l, src, info.AgentBuilds.Files, aside); buildsErr != nil {
+		buildsErr = fmt.Errorf("the API store is restored, but the agent builds were not: %w", buildsErr)
+	}
+	if rep.AgentBuilds != "" {
+		logf(o.Log, "%s", rep.AgentBuilds)
+	}
 	// The log's copy goes back only with the backup it sits beside (R5), after the API store, which
 	// is restored by now: a failure here names what is left to do.
 	if rep.EventLog, err = restoreEventLog(l, src, aside); err != nil {
-		return rep, fmt.Errorf("the API store is restored, but the event log's copy was not: %w", err)
+		return rep, errors.Join(fmt.Errorf("the API store is restored, but the event log's copy was not: %w", err), buildsErr)
 	}
 	if rep.EventLog != "" {
 		logf(o.Log, "%s", rep.EventLog)
 	}
-	return rep, nil
+	return rep, buildsErr
 }
 
 // readBackupInfo reads and checks backup.json: a known release, and the store and token present.
@@ -194,5 +215,71 @@ func readBackupInfo(dir string) (backupInfo, error) {
 	if !have["db/state.db"] || !have["token"] {
 		return info, fmt.Errorf("the backup %s must hold db/state.db and token, and holds %v", dir, info.Files)
 	}
+	if info.AgentBuilds != nil {
+		for _, f := range info.AgentBuilds.Files {
+			if f == "" || filepath.Base(f) != f || !filepath.IsLocal(f) || strings.HasPrefix(f, ".") {
+				return info, fmt.Errorf("%s lists the agent build %q, which is not a file name", filepath.Join(dir, backupInfoFile), f)
+			}
+			if fi, err := os.Stat(filepath.Join(dir, backupAgentBuildsDir, f)); err != nil || !fi.Mode().IsRegular() {
+				return info, fmt.Errorf("the backup %s lacks the agent build %s: %v", dir, f, err)
+			}
+		}
+	}
 	return info, nil
+}
+
+// restoreAgentBuilds puts the backup's agent builds in place of the agent-builds directory, as the store is put
+// back: the backup's files are copied, mode kept, into a new directory beside it, the current directory (a symbolic
+// link itself, if it is one) is moved into aside, and the copy takes its name. A failed copy changes nothing. It
+// returns what it did, in words.
+func restoreAgentBuilds(l layout, backup string, files []string, aside string) (string, error) {
+	live := l.agentBuildsDir()
+	if _, err := os.Lstat(live); len(files) == 0 && errors.Is(err, os.ErrNotExist) {
+		return "the backup holds no agent builds, and there are none to replace", nil
+	}
+	tmp, err := os.MkdirTemp(l.dir, "."+backupAgentBuildsDir+".restore-")
+	if err != nil {
+		return "", err
+	}
+	for _, f := range files {
+		src := filepath.Join(backup, backupAgentBuildsDir, f)
+		fi, err := os.Stat(src)
+		if err == nil {
+			err = copyFileSyncMode(src, filepath.Join(tmp, f), fi.Mode().Perm())
+		}
+		if err != nil {
+			_ = os.RemoveAll(tmp)
+			return "", fmt.Errorf("copy %s from the backup (the agent builds in %s are as they were): %w", f, live, err)
+		}
+	}
+	if err := syncDir(tmp); err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", err
+	}
+	moved := ""
+	if _, err := os.Lstat(live); err == nil {
+		if err := os.MkdirAll(aside, 0o700); err != nil {
+			_ = os.RemoveAll(tmp)
+			return "", err
+		}
+		moved = filepath.Join(aside, backupAgentBuildsDir)
+		if err := os.Rename(live, moved); err != nil {
+			_ = os.RemoveAll(tmp)
+			return "", fmt.Errorf("move the current agent builds aside (they are as they were in %s): %w", live, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		_ = os.RemoveAll(tmp)
+		return "", err
+	}
+	if err := os.Rename(tmp, live); err != nil {
+		return "", fmt.Errorf("put the backup's agent builds in place: they are in %s, and the ones they replace in %s; move the first to %s by hand: %w", tmp, moved, live, err)
+	}
+	if err := syncDir(l.dir); err != nil {
+		return "", err
+	}
+	what := fmt.Sprintf("restored %d agent builds to %s from the backup", len(files), live)
+	if moved != "" {
+		what += "; the ones they replaced are in " + moved
+	}
+	return what, nil
 }

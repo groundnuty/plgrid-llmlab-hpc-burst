@@ -3,6 +3,7 @@ package launcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -315,15 +316,28 @@ type backupInfo struct {
 	Version string    `json:"version"` // the k3s release that wrote the store
 	TakenAt time.Time `json:"taken_at"`
 	Files   []string  `json:"files"`
+	// AgentBuilds is the copy of the host's agent-builds directory (HBEP-11, amended 2026-12-29, a build-only
+	// upgrade), apart from Files, which an earlier restore checks entry by entry and would refuse it in. Nil in a
+	// backup taken before upgrade backed the agent builds up: restore then leaves them as they are, with a warning.
+	AgentBuilds *backupAgentBuilds `json:"agent_builds,omitempty"`
 }
 
-const backupInfoFile = "backup.json"
+// backupAgentBuilds lists the files of the agent-builds directory a backup holds, by name, under
+// backupAgentBuildsDir; an empty list is a directory that held none, or none at all.
+type backupAgentBuilds struct {
+	Files []string `json:"files"`
+}
+
+const (
+	backupInfoFile       = "backup.json"
+	backupAgentBuildsDir = "agent-builds"
+)
 
 // backupStore copies the store as k3s left it to a new directory under backups/: every file of
 // data/server/db, and the server token, without which k3s cannot read a restored store (k3s's
-// backup and restore documentation). Each file is streamed and synced to disk, and backup.json
-// names the release that wrote the store. The directory gets its final name only once it is
-// complete. The store must not be in use.
+// backup and restore documentation), and the agent builds (backupAgentBuildsTo). Each file is
+// streamed and synced to disk, and backup.json names the release that wrote the store. The
+// directory gets its final name only once it is complete. The store must not be in use.
 func backupStore(l layout, version string) (string, error) {
 	dst := filepath.Join(l.backupsDir(), fmt.Sprintf("%s-%s", time.Now().UTC().Format("20060102T150405Z"), version))
 	tmp := dst + ".partial"
@@ -351,6 +365,11 @@ func backupStore(l layout, version string) (string, error) {
 		return "", fmt.Errorf("the server token: %w", err)
 	}
 	info.Files = append(info.Files, "token")
+	builds, err := backupAgentBuildsTo(l.agentBuildsDir(), filepath.Join(tmp, backupAgentBuildsDir))
+	if err != nil {
+		return "", fmt.Errorf("the agent builds: %w", err)
+	}
+	info.AgentBuilds = &backupAgentBuilds{Files: builds}
 	b, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return "", err
@@ -358,7 +377,7 @@ func backupStore(l layout, version string) (string, error) {
 	if err := writeFileAtomic(filepath.Join(tmp, backupInfoFile), append(b, '\n'), 0o600); err != nil {
 		return "", err
 	}
-	for _, d := range []string{filepath.Join(tmp, "db"), tmp} {
+	for _, d := range []string{filepath.Join(tmp, "db"), filepath.Join(tmp, backupAgentBuildsDir), tmp} {
 		if err := syncDir(d); err != nil {
 			return "", err
 		}
@@ -369,15 +388,64 @@ func backupStore(l layout, version string) (string, error) {
 	return dst, syncDir(l.backupsDir())
 }
 
+// backupAgentBuildsTo copies the builds of the agent-builds directory dir into the new directory dst, mode kept, and
+// returns their names, sorted: each agent, frpc and Envoy build (buildKind) that is a regular file, a symbolic link
+// followed as the controllers follow it when they stage the build. These are the files whose digests the upgrade
+// read before it stopped anything. A missing dir is an empty copy.
+//
+// Copies, never hard links, though they would cost no space: a link holds the old build only while every writer of
+// the directory replaces a file by rename, and the release archive's install (docs/quickstart.md, cp agent-builds/*
+// "$STATE/agent-builds/") and the rehearsal's harness (internal/rehearsal/stack) write a build over an existing one in
+// place, which would rewrite the linked backup with it. hack/build-agents.sh, hack/fetch-frp.sh --agent-builds and
+// hack/fetch-envoy.sh --agent-builds rename (mv -fT).
+func backupAgentBuildsTo(dir, dst string) ([]string, error) {
+	if err := os.Mkdir(dst, 0o700); err != nil {
+		return nil, err
+	}
+	names := []string{}
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return names, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range ents {
+		if buildKind(e.Name()) == "" {
+			continue
+		}
+		src := filepath.Join(dir, e.Name())
+		fi, err := os.Stat(src)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		if err := copyFileSyncMode(src, filepath.Join(dst, e.Name()), fi.Mode().Perm()); err != nil {
+			return nil, err
+		}
+		names = append(names, e.Name())
+	}
+	return names, nil
+}
+
 // copyFileSync streams src to a new file dst (mode 0600) and syncs it to disk.
-func copyFileSync(src, dst string) error {
+func copyFileSync(src, dst string) error { return copyFileSyncMode(src, dst, 0o600) }
+
+// copyFileSyncMode is copyFileSync with dst's mode set to mode, whatever the umask.
+func copyFileSyncMode(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
+		return err
+	}
+	if err := out.Chmod(mode); err != nil {
+		out.Close()
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
