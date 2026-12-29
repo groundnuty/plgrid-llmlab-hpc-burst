@@ -9,15 +9,39 @@ import (
 	"testing"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/testenv"
 )
 
 const (
-	resumeUpBase       = 29920 // the block runs to base+17 with the bulk path and the event log
-	resumeUpClientPort = 29939 // outside it
+	resumeUpBase  = 29920 // the first candidate block; it runs to base+17 with the bulk path and the event log
+	resumeUpStep  = 40    // the next candidates, a block and its client port apart
+	resumeUpTries = 10
 )
 
+// resumeUpBlock is this test's port block and client port (base+19, outside the block): the first candidate,
+// from resumeUpBase in steps of resumeUpStep, whose 18 ports and client port are all free on this host. A
+// test must not depend on a port a real service may hold (a long-running front held 29920 on a development
+// host); the values found are this test's own, which the resumed record is compared with.
+func resumeUpBlock(t *testing.T) (base, client int) {
+	t.Helper()
+	var last error
+	for i := 0; i <= resumeUpTries; i++ {
+		base := resumeUpBase + i*resumeUpStep
+		addrs := make([]string, 0, 19)
+		for p := base; p <= base+17; p++ {
+			addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", p))
+		}
+		addrs = append(addrs, fmt.Sprintf("127.0.0.1:%d", base+19))
+		if last = testenv.FreePorts(addrs...); last == nil {
+			return base, base + 19
+		}
+	}
+	t.Fatalf("no free port block among %d candidates from %d: %v", resumeUpTries+1, resumeUpBase, last)
+	return 0, 0
+}
+
 // Every option the first up sets, each not up's default, comes back after down and up --resume,
-// compared with this test's own literal values in the resumed stack's record, not with the file
+// compared with this test's own values (its literals, and the port block it found free) in the resumed stack's record, not with the file
 // the resume read (HBEP-11, Test plan, Resuming a stopped stack: "Every option carried,
 // host-dialed"). A second resume while the stack runs is refused as up is today. It runs in CI's
 // launcher-k3s job.
@@ -27,16 +51,17 @@ func TestUpResumeCarriesEveryKeptOption(t *testing.T) {
 	fb := frontBinary(t)
 	frps := frpsArgs(t)
 	work := shortTmp(t, false)
+	upBase, clientPort := resumeUpBlock(t)
 	keys := filepath.Join(work, "client-keys.json")
 	if err := os.WriteFile(keys, []byte(`{"keys":[{"id":"e2e","key":"resume-e2e-client-key-`+strings.Repeat("7", 20)+`"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := filepath.Join(work, "front.json")
-	body := fmt.Sprintf(`{"clientListen":"127.0.0.1:%d","clientKeysFile":%q,"usageDir":%q}`, resumeUpClientPort, keys, filepath.Join(work, "usage"))
+	body := fmt.Sprintf(`{"clientListen":"127.0.0.1:%d","clientKeysFile":%q,"usageDir":%q}`, clientPort, keys, filepath.Join(work, "usage"))
 	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args := h.upArgs(resumeUpBase, append(frps, "--json", "--nice", "11", "--controller-bin", ctl, "--manifests", "../../config/crd",
+	args := h.upArgs(upBase, append(frps, "--json", "--nice", "11", "--controller-bin", ctl, "--manifests", "../../config/crd",
 		"--front-config", cfg, "--front-bin", fb, "--front-mode", "host-dialed", "--relay-keeper", "--bulk-path", "--instance-router", "envoy",
 		"--event-log", "--event-log-events-cap", "64MiB", "--event-log-usage-cap", "32MiB", "--event-log-floor", "1GB")...)
 	if r := cli(t, args...); r.code != exitOK {
@@ -64,7 +89,7 @@ func TestUpResumeCarriesEveryKeptOption(t *testing.T) {
 		name      string
 		got, want any
 	}{
-		{"port base", st.Ports.Base(), resumeUpBase},
+		{"port base", st.Ports.Base(), upBase},
 		{"nice", st.Nice, 11},
 		{"front mode", st.Front.Mode, "host-dialed"},
 		{"relay keeper", st.RelayKeeper, true},

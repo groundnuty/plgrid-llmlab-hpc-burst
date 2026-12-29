@@ -13,6 +13,9 @@
 //
 // Its settings are in the configuration file (HBEP-5, Parameters). Keys are
 // read from mode-600 files at run time and never appear on its command line.
+// SIGHUP makes it re-read its client keys file, keeping the set in force when
+// the file is refused; hpcburst keys reload sends it (HBEP-5, Request path
+// step 1; HBEP-10).
 package main
 
 import (
@@ -52,6 +55,13 @@ func main() {
 type usageError struct{ error }
 
 func run(args []string) error {
+	// SIGHUP re-reads the client keys file (HBEP-5, Request path step 1, amended 2026-12-29). It is
+	// caught before anything is read, so a signal is never fatal; one that arrives before the first
+	// read of the keys is folded into it (front.Run drains the channel first). Capacity 1, to which
+	// os/signal never blocks: signals that arrive during a reload, or together, make one reload more.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 	fs := flag.NewFlagSet("hpcburst-front", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "the front's configuration file (required)")
 	stateDir := fs.String("state-dir", "", "the launcher's state directory (required)")
@@ -115,6 +125,7 @@ func run(args []string) error {
 	o := options(cfg, agentapi.Host{StateDir: *stateDir, PortBase: *portBase}, *mode, dyn, cs, records, rec, log, *health)
 	o.BulkPath = *bulkPath
 	o.EventLogTokenFile = *eventLogTokenFile
+	o.KeysReload = hup
 	return frontRun(ctx, o)
 }
 

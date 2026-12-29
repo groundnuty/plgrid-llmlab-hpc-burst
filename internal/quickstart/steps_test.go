@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -27,13 +26,7 @@ import (
 // front's configuration file.
 func frontFiles(t *testing.T, d dirs, home string) string {
 	t.Helper()
-	keys := only(t, "block that generates the client key", func(b block) bool { return strings.Contains(b.text, "openssl rand") })
-	cfg := only(t, "block that writes front.json", func(b block) bool { return strings.Contains(b.text, "front.json") && strings.Contains(b.text, "cat >") })
-	cmd := exec.Command("bash", "-c", "set -eu\nmkdir -p ~/.config/hpcburst\n"+keys.text+"\n"+cfg.text)
-	cmd.Env = append(baseEnv(home), "STATE="+d.state)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("the front's snippets fail: %v\n%s", err, out)
-	}
+	runFrontSnippets(t, home, d.state)
 	return filepath.Join(home, ".config", "hpcburst", "front.json")
 }
 

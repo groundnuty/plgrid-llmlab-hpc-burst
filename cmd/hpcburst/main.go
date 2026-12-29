@@ -15,6 +15,8 @@
 //	hpcburst approvals|operation   list what the caller may approve, or show an Operation's plan and report
 //	hpcburst inventory [-n NS | -A] [--owner USER]   one read-only query: every ModelDeployment, Allocation and Instance the caller can read
 //	hpcburst check <md> --front URL --key-file FILE   run the model checks against a served deployment, read-only (exit 0 pass, 1 fail, 3 unknown)
+//	hpcburst keys issue|revoke|list|reload   change the front's client keys and reload them, no restart (exit 0 loaded, 1 refused, 3 unknown)
+//	hpcburst restart front     restart the supervised front alone, after its own checks (exit 0 back, 1 failed, 2 no front, 3 unknown)
 //	hpcburst version           print the binary's release from its build information
 //
 // "hpcburst version" prints one line, "hpcburst <tag> <commit> <time>[ dirty]" (internal/version
@@ -24,7 +26,7 @@
 // up also starts the controllers' supervisor, a hidden "hpcburst supervise" process that keeps
 // hpcburst-controller running and restarts it when it exits.
 //
-// Exit codes: 0 success, 1 failure (status: unhealthy; check: a check failed; can-submit: unsafe), 2 usage error, 3 (status) stopped or (check, can-submit) unknown,
+// Exit codes: 0 success, 1 failure (status: unhealthy; check: a check failed; can-submit: unsafe; keys: refused), 2 usage error, 3 (status) stopped or (check, can-submit, keys, restart front) unknown,
 // 4 (up only) the host is up and left running, but an agent build or frpc build that a
 // PlatformProfile partition needs is missing or does not match its pin (or the check could not
 // read the profiles): fix the builds (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds) and
@@ -56,7 +58,7 @@ const (
 	exitStopped   = 3
 	exitBuilds    = 4
 	envBinDir     = "HPCBURST_BIN_DIR"
-	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|accounting|can-submit|scale|end|release|confirm|approvals|approve|operation|inventory|check|version> [flags]  (hpcburst <command> -h lists a command's flags)"
+	usageSummary  = "usage: hpcburst <up|status|upgrade|restore|down|guard|identity|keys|restart|accounting|can-submit|scale|end|release|confirm|approvals|approve|operation|inventory|check|version> [flags]  (hpcburst <command> -h lists a command's flags)"
 	stateDirUsage = "state directory (default $XDG_STATE_HOME/hpcburst, or ~/.local/state/hpcburst)"
 	binDirUsage   = "directory with the pinned k3s binaries, as hack/fetch-k3s.sh lays them out (default $" + envBinDir + ", or $XDG_CACHE_HOME/hpcburst/k3s, or ~/.cache/hpcburst/k3s)"
 )
@@ -89,6 +91,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdGuard(ctx, args[1:], stdout, stderr)
 	case "identity":
 		return cmdIdentity(ctx, args[1:], stdout, stderr)
+	case "keys":
+		return cmdKeys(ctx, args[1:], stdout, stderr)
+	case "restart":
+		return cmdRestart(ctx, args[1:], stdout, stderr)
 	case "accounting":
 		return cmdAccounting(ctx, args[1:], stdout, stderr)
 	case "can-submit":
@@ -226,6 +232,7 @@ func cmdUp(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	o.Log = stderr
 	o.Preflight = true
 	o.ClientListen = frontClientListen(o.FrontConfig, stderr)
+	o.CheckFrontKeys = frontKeysCheck(false)
 	rep, err := launcher.Up(ctx, o)
 	// An AgentBuildsError comes with the report: the host is up, and the builds are the operator's
 	// to fix. The report is printed as usual, and the ERROR and the exit code come last.
@@ -375,6 +382,7 @@ func cmdStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if o.StateDir, err = stateDir(sd); err != nil {
 		return fail(stderr, err)
 	}
+	o.FrontClientAddr = frontClientAddr
 	rep, err := launcher.Status(ctx, o)
 	if err != nil {
 		return fail(stderr, err)
@@ -587,7 +595,7 @@ func frontClientListen(config string, stderr io.Writer) string {
 	}
 	c, err := front.LoadConfig(config)
 	if err != nil {
-		fmt.Fprintf(stderr, "warning: the front's configuration could not be read, so its client address was not checked before the start: %v\n", err)
+		fmt.Fprintf(stderr, "warning: the front's configuration could not be read, so its client address was not checked before the start, nor its client keys file: %v\n", err)
 		return ""
 	}
 	return c.ClientListen
@@ -619,6 +627,8 @@ func cmdUpgrade(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return fail(stderr, err)
 	}
 	o.Log = stderr
+	o.CheckFrontKeys = frontKeysCheck(true)
+	o.FrontClientAddr = frontClientAddr
 	rep, err := launcher.Upgrade(ctx, o)
 	if rep != nil {
 		if asJSON {

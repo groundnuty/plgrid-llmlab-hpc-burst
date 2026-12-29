@@ -47,10 +47,7 @@ func TestUpgrade(t *testing.T) {
 	// The front runs under the same supervisor (issue #64), here as the fake in its front role: the
 	// upgrade must start it again with the controller.
 	frontBin, frontDir := fakeFront(t)
-	frontCfg := filepath.Join(filepath.Dir(h.dir), "front.json")
-	if err := os.WriteFile(frontCfg, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	frontCfg := fakeFrontConfig(t, filepath.Dir(h.dir))
 	r := cli(t, h.upArgs(base, append(frpsArgs(t), "--version", "1.35.9", "--json",
 		"--front-mode", "ssh", "--front-addr", "front.example.test", "--front-key", keyFile,
 		"--manifests", manifestsWithControllerCRDs(t, "testdata/manifests"), "--controller-bin", ctlBin, "--front-config", frontCfg, "--front-bin", frontBin)...)...)
@@ -452,10 +449,7 @@ func TestInterruptedUpgradeKeepsTheSupervision(t *testing.T) {
 	h := newHost(t)
 	ctlBin, _ := fakeController(t)
 	frontBin, _ := fakeFront(t)
-	frontCfg := filepath.Join(filepath.Dir(h.dir), "front.json")
-	if err := os.WriteFile(frontCfg, []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	frontCfg := fakeFrontConfig(t, filepath.Dir(h.dir))
 	if r := cli(t, h.upArgs(base, append(frpsArgs(t), "--version", "1.35.9", "--controller-bin", ctlBin, "--manifests", "../../config/crd", "--front-config", frontCfg, "--front-bin", frontBin)...)...); r.code != exitOK {
 		t.Fatalf("up exited %d: %s", r.code, r.err)
 	}
@@ -503,4 +497,21 @@ func TestInterruptedUpgradeKeepsTheSupervision(t *testing.T) {
 	if !running(newK3s) {
 		t.Errorf("the new k3s (pid %d) is gone", newK3s)
 	}
+}
+
+// fakeFrontConfig writes the configuration the fake front runs with: one the front's own loader accepts,
+// with a keys file it accepts (up and upgrade read both, HBEP-11; #834), and the client address the fake
+// serves for status's keyless probe, frontClientPort.
+func fakeFrontConfig(t *testing.T, dir string) string {
+	t.Helper()
+	keys := filepath.Join(dir, "client-keys.json")
+	if err := os.WriteFile(keys, []byte(`{"keys":[{"id":"e2e","key":"upgrade-fake-front-key-`+strings.Repeat("6", 16)+`"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "front.json")
+	body := fmt.Sprintf(`{"clientListen":"127.0.0.1:%d","clientKeysFile":%q,"usageDir":%q}`, frontClientPort, keys, filepath.Join(dir, "usage"))
+	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }

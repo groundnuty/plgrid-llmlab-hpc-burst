@@ -173,6 +173,12 @@ type Batch struct {
 	late []lateJob
 	// est are Estimate's controls (estimate.go).
 	est estimateControls
+	// staged are the images, checkpoints and other items the agent would stage, by path (staged.go); the
+	// Allocations' directories and the builds come from files. stagedLocks are the items whose agent lock is held,
+	// and stagedNoLock makes every locked removal fail as without flock support.
+	staged       map[string]provider.StagedItem
+	stagedLocks  map[string]bool
+	stagedNoLock bool
 	// pending is the partition's pending queue of other logins, for the pending-queue read (pending.go).
 	pending pendingQueue
 }
