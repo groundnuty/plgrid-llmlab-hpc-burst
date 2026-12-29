@@ -221,6 +221,17 @@ func TestAlphaSanoOperatorCommands(t *testing.T) {
 	runRow(t, "operatorcommands", SanoOperatorCommandsName)
 }
 
+// TestAlphaSanoServingWindow is the serving-window row (servingwindow.go; #834; the science agent's ruling of 29 Dec 2026, Q5): on Sano's gpu
+// partition, a deployment with a ten-minute spec.servingWindow and no spec.endTime serves one Instance, a chat answered at ready and eight minutes in;
+// its end is start + servingWindow, before the drain start, recorded with reason ServingWindow within two passes, with no second Instance or
+// Allocation at any time; the job then gone and can-submit SAFE; and the reopen annotation naming that end, set with the admin kubeconfig, refused
+// once, creating nothing across ten passes. It starts warm from the Provider's staging, or is NOT RUN when its job does not start in time.
+//
+//livecheck:alpha-sano-serving-window
+func TestAlphaSanoServingWindow(t *testing.T) {
+	runRow(t, "servingwindow", SanoServingWindowName)
+}
+
 // TestBetaSanoLLMLabBaseline is HBEP-764's baseline row (issue #764, item 4; baseline.go) on Sano's gpu partition under profiles/sano.yaml: Qwen3-VL-8B on
 // one A100 and on LLMLab, LLMLab attached by a managed Provider as HBEP-5's overflow, on today's code with no Workload. P0 (one request answered by LLMLab
 // before the GPU job), the gate, P1 (N = the cap, none to LLMLab), P1-long (24k to 28k contexts, the engine's KV use and preemptions at the cap), P2 (N = the

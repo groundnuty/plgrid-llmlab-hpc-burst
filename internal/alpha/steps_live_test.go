@@ -313,6 +313,10 @@ func (f failedSteps) ModelServe(context.Context, Plan) (ModelServeObs, error) {
 func (f failedSteps) OperatorCommands(context.Context, Plan) (OperatorObs, error) {
 	return OperatorObs{}, f.err
 }
+
+func (f failedSteps) ServingWindow(context.Context, Plan) (ServingWindowObs, error) {
+	return ServingWindowObs{}, f.err
+}
 func (f failedSteps) Ledger() Ledger              { return &BatchLedger{} }
 func (f failedSteps) Close(context.Context) error { return nil }
 func (f failedSteps) WatchResets() int            { return 0 }
@@ -734,7 +738,11 @@ func (r *liveRun) createServed(p Plan) {
 	t := r.t
 	t.Helper()
 	md := r.deployment(p.Row)
-	p.Logf("%s: the deployment's first end is %s after the cluster's clock read before its creation", p.Row.Name, md.Spec.EndTime.Sub(r.clusterAtCreate).Round(time.Second))
+	if md.Spec.EndTime != nil {
+		p.Logf("%s: the deployment's first end is %s after the cluster's clock read before its creation", p.Row.Name, md.Spec.EndTime.Sub(r.clusterAtCreate).Round(time.Second))
+	} else {
+		p.Logf("%s: the deployment has no end time: its serving window ends it (endTimeAtCreate)", p.Row.Name)
+	}
 	r.created = time.Now()
 	stack.Create(t, r.c, md)
 	if r.guard != nil {
@@ -794,6 +802,9 @@ func (r *liveRun) deployment(row Row) *v1alpha1.ModelDeployment {
 		t.Fatalf("the cluster's clock before the deployment: %v", err)
 	}
 	r.clusterAtCreate = now
+	if !endTimeAtCreate(row) {
+		return md // a windowed deployment has no replacement of its own; an end time would stop one anyway, and hide that (endTimeAtCreate)
+	}
 	var end time.Time
 	switch row.MostJobs {
 	case 1:
@@ -813,7 +824,7 @@ func (r *liveRun) deployment(row Row) *v1alpha1.ModelDeployment {
 
 // applyPlan is the world's deployment with the row's plan applied, but for the end: the row's Provider alone, its lease, its routing block with the
 // request deadline and, for a row with a hand-set cap (Row.InstanceCap, the baseline row's), the cap, one Instance and no hedge; for the no-overlap rows
-// ReleaseWhenIdle with its idle limit. It is a function of its own so that a test reads what the run would create (deployment_test.go): today's rows
+// ReleaseWhenIdle with its idle limit; and the row's servingWindow (Row.ServingWindow). It is a function of its own so that a test reads what the run would create (deployment_test.go): today's rows
 // replaced the whole routing block with the deadline alone, which would lose the cap.
 func applyPlan(base *v1alpha1.ModelDeployment, row Row, provider string) *v1alpha1.ModelDeployment {
 	md := base.DeepCopy()
@@ -829,6 +840,9 @@ func applyPlan(base *v1alpha1.ModelDeployment, row Row, provider string) *v1alph
 	}
 	if plan.ReleaseWhenIdle {
 		md.Spec.RetentionPolicy = &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: dur(plan.IdleLimit)}
+	}
+	if plan.ServingWindow > 0 {
+		md.Spec.ServingWindow = dur(plan.ServingWindow)
 	}
 	return md
 }
@@ -1116,9 +1130,10 @@ func (r *liveRun) firstReady(p Plan) (v1alpha1.Instance, error) {
 	if err := r.firstJobStarted(p); err != nil {
 		return v1alpha1.Instance{}, err
 	}
-	if p.Row.MostJobs == 1 {
+	if p.Row.MostJobs == 1 && endTimeAtCreate(p.Row) {
 		// At once: the deployment's first end holds only until a job that
-		// waited the whole first clock could have moved it (FirstClock).
+		// waited the whole first clock could have moved it (FirstClock). A
+		// windowed row's deployment has no end to move (endTimeAtCreate).
 		var first v1alpha1.Instance
 		r.waitFor(stack.WaitDeadline, "the first Instance's lease end", func() bool {
 			for _, x := range r.instances() {

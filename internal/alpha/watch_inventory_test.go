@@ -44,6 +44,9 @@ var watchReaders = map[string]stack.WatchClass{
 	"opEditEndTime": {Syncs: []string{"KindAllocations|KindInstances"}},
 	"opSeen": {Why: "helper: opEditEndTime makes the catch-up before its read after the passes; its read before the edit takes the API's list too, and an " +
 		"object the watch had not yet seen there shows only as created after, a failure, never a pass"},
+	// The serving-window row (#834; servingwindow_flow_test.go).
+	"ServingWindow": {Syncs: []string{"KindAllocations|KindInstances"}},
+	"swReopen":      {Syncs: []string{"KindAllocations|KindInstances"}},
 }
 
 func TestWatchInventory(t *testing.T) {
