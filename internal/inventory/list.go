@@ -345,8 +345,8 @@ func operationRow(op *v1alpha1.Operation) OperationRow {
 // spec.resources.
 func hostShareFact(md *v1alpha1.ModelDeployment, provs []v1alpha1.Provider, profs []v1alpha1.PlatformProfile) *HostShareFact {
 	share := md.Spec.Resources
-	if share == nil {
-		return nil
+	if share == nil || md.Spec.Source.Served == nil {
+		return nil // a managed deployment's spec.resources sizes nothing: the controller ignores it
 	}
 	f := &HostShareFact{CPUsPerGPU: share.CPUsPerGPU, Fits: []string{}, FitsNot: []string{}}
 	if share.MemPerGPU != nil {
@@ -365,6 +365,14 @@ func hostShareFact(md *v1alpha1.ModelDeployment, provs []v1alpha1.Provider, prof
 		j := slices.IndexFunc(profs, func(p v1alpha1.PlatformProfile) bool { return p.Name == provs[i].Spec.PlatformProfileRef.Name })
 		if j < 0 {
 			f.NotKnown = append(f.NotKnown, n)
+			continue
+		}
+		switch profs[j].Spec.ProviderKind {
+		case v1alpha1.PlatformManaged:
+			continue // a served deployment ignores managed Providers (HBEP-7, step 1), as the controller does
+		case v1alpha1.PlatformBatch:
+		default:
+			f.NotKnown = append(f.NotKnown, n) // not a batch profile: the controller's ProviderUnavailable
 			continue
 		}
 		part, err := v1alpha1.AllowedPartition(&provs[i], &profs[j])

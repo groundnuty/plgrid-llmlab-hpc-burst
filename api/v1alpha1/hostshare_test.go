@@ -50,16 +50,19 @@ func TestProviderSelectionAndPartition(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Name: "b", Labels: map[string]string{"site": "x"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "a"}},
 	}
-	got, err := SelectedProviderNames(ProviderSelection{Names: []string{"a"}, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"site": "x"}}}, all)
-	if err != nil || strings.Join(got, ",") != "a,b,c" {
-		t.Fatalf("%v %v", got, err)
+	// The names in their given order (c before a), then the selector's other match (b), never sorted together.
+	got, err := SelectedProviderNames(ProviderSelection{Names: []string{"c", "a"}, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"site": "x"}}}, all)
+	if err != nil || strings.Join(got, ",") != "c,a,b" {
+		t.Fatalf("%v %v, want c,a,b", got, err)
 	}
-	prof := &PlatformProfile{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: PlatformProfileSpec{Partitions: []PartitionProfile{{Name: "gpu", CPUsPerGPU: i32p(4)}}}}
-	prov := &Provider{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: ProviderSpec{AllowedPartitions: []string{"gpu"}}}
-	if part, err := AllowedPartition(prov, prof); err != nil || part.Name != "gpu" {
-		t.Fatalf("%v %v", part, err)
+	// The first allowed partition, found among the profile's however they are ordered.
+	prof := &PlatformProfile{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: PlatformProfileSpec{Partitions: []PartitionProfile{
+		{Name: "cpu", CPUsPerGPU: i32p(1)}, {Name: "gpu", CPUsPerGPU: i32p(4)}}}}
+	prov := &Provider{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: ProviderSpec{AllowedPartitions: []string{"gpu", "cpu"}}}
+	if part, err := AllowedPartition(prov, prof); err != nil || part.Name != "gpu" || *part.CPUsPerGPU != 4 {
+		t.Fatalf("%v %v, want gpu", part, err)
 	}
-	prov.Spec.AllowedPartitions = []string{"cpu"}
+	prov.Spec.AllowedPartitions = []string{"gh200"}
 	if _, err := AllowedPartition(prov, prof); err == nil {
 		t.Fatal("an undescribed partition was found")
 	}

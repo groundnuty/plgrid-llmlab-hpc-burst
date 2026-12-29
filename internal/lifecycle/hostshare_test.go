@@ -29,11 +29,14 @@ func memShare(cpus *int32, mem string) *v1alpha1.HostShare {
 // the parameters are exactly today's. The partition gives 16 CPUs and 120Gi per GPU (planProvider).
 func TestHostShareSizing(t *testing.T) {
 	t.Run("no share is today's sizing, exactly", func(t *testing.T) {
-		for _, gpus := range []int32{1, 2, 4} {
-			want, err1 := partitionSizing(planProvider(), gpus, nil)
-			got, err2 := partitionSizingShare(planProvider(), gpus, 1, nil, nil)
-			if err1 != nil || err2 != nil || got.CPUsPerTask != want.CPUsPerTask || got.Memory.Cmp(want.Memory) != 0 || got.GPUs != want.GPUs || got.TimeLimit != want.TimeLimit {
-				t.Fatalf("%d GPUs: %+v (%v), want %+v (%v)", gpus, got, err2, want, err1)
+		// Today's values, written out (TestPartitionSizing's): 16 CPUs and 120Gi per GPU, the partition's 48h.
+		for _, tc := range []struct {
+			gpus, cpus int32
+			mem        string
+		}{{1, 16, "120Gi"}, {2, 32, "240Gi"}, {4, 64, "480Gi"}} {
+			got, err := partitionSizingShare(planProvider(), tc.gpus, 1, nil, nil)
+			if err != nil || got.GPUs != tc.gpus || got.CPUsPerTask != tc.cpus || got.Memory.Cmp(resource.MustParse(tc.mem)) != 0 || got.TimeLimit != "48h0m0s" {
+				t.Fatalf("%d GPUs: %+v (%v), want %d CPUs, %s", tc.gpus, got, err, tc.cpus, tc.mem)
 			}
 		}
 	})
@@ -246,5 +249,40 @@ func TestHostShareOnTheRig(t *testing.T) {
 	rg.run(time.Minute, 10*time.Second)
 	if c := provisionDegraded(rg, "md"); c.Status == metav1.ConditionTrue && c.Reason == v1alpha1.ReasonSpecUnsupported {
 		t.Fatalf("after the profile was raised again: still %s (%s)", c.Reason, c.Message)
+	}
+}
+
+// The narrowed set holds only the deployments narrowed now: a recreated deployment (same name, another UID) starts
+// afresh, an entry goes when its Providers fit again, and a pass of a deployment that is gone, managed, unserved or
+// without a host share forgets it (the reconcile pass calls forget). It fails a set keyed by UID alone, which would
+// keep a deleted deployment's entry for ever.
+func TestNarrowedSetHoldsOnlyWhatIsNarrowedNow(t *testing.T) {
+	var n narrowedSet
+	key := types.NamespacedName{Namespace: "ns", Name: "md"}
+	if !n.mark(key, "uid-1", "a") || n.mark(key, "uid-1", "a") {
+		t.Fatal("a Provider marked twice reported new twice, or not at all")
+	}
+	if !n.mark(key, "uid-2", "a") {
+		t.Fatal("a recreated deployment (another UID) kept the old one's mark")
+	}
+	n.keepOnly(key, "uid-2", map[string]bool{})
+	if n.size() != 0 {
+		t.Fatalf("an entry whose Providers all fit again kept: %d", n.size())
+	}
+	n.mark(key, "uid-2", "a")
+	n.forget(key)
+	if n.size() != 0 {
+		t.Fatalf("forget kept %d", n.size())
+	}
+	p, _ := hostSharePass(memShare(i32(4), ""), []*providerView{shareProvider("a", 2), shareProvider("b", 8)}, "a")
+	p.key = key
+	p.checkHostShare()
+	if p.r.narrowed.size() != 1 {
+		t.Fatalf("a narrowed hosting Provider not remembered: %d", p.r.narrowed.size())
+	}
+	p.md.Spec.Resources = nil
+	p.checkHostShare()
+	if p.r.narrowed.size() != 0 {
+		t.Fatalf("a deployment without a host share kept its entry: %d", p.r.narrowed.size())
 	}
 }

@@ -248,6 +248,9 @@ func (p *pass) run() error {
 		return err
 	}
 	md := p.md
+	if md == nil || md.Spec.Source.Managed != nil {
+		p.r.narrowed.forget(p.key) // gone, or managed: no host share is judged (hostshare.go)
+	}
 	p.shutdown = p.shutsDown()
 	if md != nil && md.Spec.EndTime != nil {
 		p.at(md.Spec.EndTime.Time)
@@ -476,6 +479,8 @@ func (p *pass) prepareServed() error {
 	}
 	if p.specErr == "" {
 		p.checkHostShare()
+	} else {
+		p.r.narrowed.forget(p.key)
 	}
 	if !p.r.Config.FrontConfigured {
 		p.degrade(v1alpha1.ReasonFrontNotConfigured, "no front address and dial-home mode are configured, so no Allocation is submitted (HBEP-11, Single-user host); record one with hpcburst up --front-mode and --front-addr")

@@ -165,9 +165,10 @@ type DeploymentRow struct {
 	HostShare *HostShareFact `json:"hostShare,omitempty"`
 }
 
-// HostShareFact is a deployment's host share and the allowed Providers whose partitions fit it: Fits and FitsNot by
-// name, sorted, and NotKnown for an allowed Provider whose partition couldn't be read (it is missing, or its profile
-// is, or it allows no described partition), which the controller reports as ProviderUnavailable.
+// HostShareFact is a served deployment's host share and the allowed Providers whose partitions fit it: Fits and
+// FitsNot by name, sorted, and NotKnown for an allowed Provider whose partition couldn't be read (it is missing, or
+// its profile is, its profile isn't a batch one, or it allows no described partition), which the controller reports
+// as ProviderUnavailable. A managed Provider is left out, as the controller leaves it out of a served deployment.
 type HostShareFact struct {
 	CPUsPerGPU *int32   `json:"cpusPerGpu,omitempty"`
 	MemPerGPU  string   `json:"memPerGpu,omitempty"`
