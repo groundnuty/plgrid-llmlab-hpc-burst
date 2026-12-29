@@ -357,6 +357,46 @@ func TestCheckAnInstanceACheckNeverReachesIsUnknownForThatCheck(t *testing.T) {
 	}
 }
 
+// An Instance that no reply named at all, of any check, is unknown for every check of replies, and so are its attribution and the deployment ID its replies name: never
+// a pass, and never the "no response" failure of a run that recorded none. Its own objects are still judged (its KV check is ok).
+func TestCheckAnInstanceNoReplyNamedIsUnknownForAttributionAndItsReplyIDs(t *testing.T) {
+	w := spreadCheck(t, modelchecktest.Opts{Instances: handover()}, backend(instA, uidA))
+	code, r := w.spreadJSON()
+	if code != exitUnknown || r.Check.Verdict != "unknown" {
+		t.Fatalf("exit %d, verdict %s, reasons %q", code, r.Check.Verdict, r.Check.Reasons)
+	}
+	want := map[string]string{nIdentity: "unknown", nText: "unknown", nTool: "unknown", nImage: "notApplicable", nFingerprint: "unknown", nKV: "ok", nStream: "notApplicable", nAttribution: "unknown"}
+	if got := r.instanceResults()[nameB]; !mapsEqual(got, want) {
+		t.Errorf("B's results are %v, want %v", got, want)
+	}
+	for _, want := range []string{nameB + ": no reply named the Instance in 6 attempts of each check, so its attribution is unknown",
+		nameB + ": no reply named the Instance in 6 attempts of each check, so the deployment ID its replies name is unknown"} {
+		if !slices.Contains(r.Check.Reasons, want) {
+			t.Errorf("the reasons %q lack %q", r.Check.Reasons, want)
+		}
+	}
+}
+
+// A failure judged for one Instance wins over an unknown of another check, or of another Instance: FAIL, exit 1.
+func TestCheckAFailureWinsOverAnUnknownAcrossInstances(t *testing.T) {
+	w := spreadCheck(t, modelchecktest.Opts{Instances: handover()}, backend(instA, uidA), modelchecktest.Backend{Name: instB, UID: uidB, Fault: "text-wrong-answer", Kinds: []string{"text"}})
+	code, r := w.spreadJSON()
+	if code != exitFail || r.Check.Verdict != "fail" {
+		t.Fatalf("exit %d, verdict %s, reasons %q", code, r.Check.Verdict, r.Check.Reasons)
+	}
+	if got := r.instanceResults()[nameB]; got[nText] != "fail" || got[nTool] != "unknown" {
+		t.Errorf("B's results are %v", got)
+	}
+	if top := results(r.Check.Checks); top[nText] != "fail" || top[nTool] != "unknown" {
+		t.Errorf("over them: %v", top)
+	}
+	for _, reason := range r.Check.Reasons {
+		if strings.Contains(reason, "not reached") {
+			t.Errorf("a FAIL's reasons hold an unknown's: %q", reason)
+		}
+	}
+}
+
 // One Instance failing a check fails the run: a failure judged on B's real reply, or on B's own status or record, is FAIL (exit 1) and names B, while A's same check
 // is ok.
 func TestCheckOneInstanceFailingACheckFailsTheRun(t *testing.T) {
