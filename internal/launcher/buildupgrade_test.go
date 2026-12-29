@@ -20,6 +20,19 @@ type recordingUpgrade struct {
 	steps []string
 	// buildsErr is what the agent builds' check returns: nil, or an *AgentBuildsError, up's exit 4.
 	buildsErr error
+	// needed is the agent builds the stack needs; nil is x86_64's agent and frpc.
+	needed []string
+}
+
+func (r *recordingUpgrade) neededBuilds(context.Context, layout, *State) ([]string, error) {
+	return r.neededList(), nil
+}
+
+func (r *recordingUpgrade) neededList() []string {
+	if r.needed == nil {
+		return []string{"frpc-x86_64", "hb-agent-x86_64"}
+	}
+	return r.needed
 }
 
 func (r *recordingUpgrade) add(s string) { r.steps = append(r.steps, s) }

@@ -257,58 +257,59 @@ func restoreRanBuilds(l layout, restored bool) (string, error) {
 	return "removed the copy of the agent builds that ran, " + l.ranBuildsDir() + ": the next upgrade's backup copies the agent-builds directory, with its warning", nil
 }
 
-// restoreAgentBuilds puts the backup's agent builds in place of the agent-builds directory, as the store is put
-// back: the backup's files are copied, mode kept, into a new directory beside it, the current directory (a symbolic
-// link itself, if it is one) is moved into aside, and the copy takes its name. A failed copy changes nothing. It
-// returns what it did, in words.
+// restoreAgentBuilds puts back the backup's agent builds, keeping any live build the backup lacks: each build the
+// backup holds replaces the live one of its name, and a live build it lacks is left in place, so that a restore never
+// leaves the agent builds worse than it found them (a backup taken when fewer builds ran, or none, would otherwise
+// restore to builds missing). The current version of each build it replaces is copied into aside first, as the store
+// it replaces is moved there; copied, since the agent builds and the store need not share a file system. Each build is
+// copied beside its live name, mode kept, and renamed over it, so no build is ever half written. It returns what it
+// did, in words.
 func restoreAgentBuilds(l layout, backup string, files []string, aside string) (string, error) {
 	live := l.agentBuildsDir()
-	if _, err := os.Lstat(live); len(files) == 0 && errors.Is(err, os.ErrNotExist) {
-		return "the backup holds no agent builds, and there are none to replace", nil
+	if len(files) == 0 {
+		return "the backup holds no agent builds, so the agent builds in " + live + " are left as they are", nil
 	}
-	tmp, err := os.MkdirTemp(l.dir, "."+backupAgentBuildsDir+".restore-")
-	if err != nil {
+	if err := os.MkdirAll(live, 0o700); err != nil {
 		return "", err
 	}
+	keptAside := ""
 	for _, f := range files {
-		src := filepath.Join(backup, backupAgentBuildsDir, f)
+		src, dst := filepath.Join(backup, backupAgentBuildsDir, f), filepath.Join(live, f)
 		fi, err := os.Stat(src)
-		if err == nil {
-			err = copyFileSyncMode(src, filepath.Join(tmp, f), fi.Mode().Perm())
-		}
 		if err != nil {
-			_ = os.RemoveAll(tmp)
-			return "", fmt.Errorf("copy %s from the backup (the agent builds in %s are as they were): %w", f, live, err)
+			return "", fmt.Errorf("the backup's %s: %w", f, err)
 		}
-	}
-	if err := syncDir(tmp); err != nil {
-		_ = os.RemoveAll(tmp)
-		return "", err
-	}
-	moved := ""
-	if _, err := os.Lstat(live); err == nil {
-		if err := os.MkdirAll(aside, 0o700); err != nil {
-			_ = os.RemoveAll(tmp)
+		if cur, err := os.Stat(dst); err == nil && cur.Mode().IsRegular() {
+			saved := filepath.Join(aside, backupAgentBuildsDir)
+			if err := os.MkdirAll(saved, 0o700); err != nil {
+				return "", err
+			}
+			if err := copyFileSyncMode(dst, filepath.Join(saved, f), cur.Mode().Perm()); err != nil {
+				return "", fmt.Errorf("copy the current %s aside (it is as it was): %w", f, err)
+			}
+			keptAside = saved
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		moved = filepath.Join(aside, backupAgentBuildsDir)
-		if err := os.Rename(live, moved); err != nil {
-			_ = os.RemoveAll(tmp)
-			return "", fmt.Errorf("move the current agent builds aside (they are as they were in %s): %w", live, err)
+		tmp := filepath.Join(live, fmt.Sprintf(".%s.restore-%d", f, time.Now().UnixNano()))
+		if err := copyFileSyncMode(src, tmp, fi.Mode().Perm()); err != nil {
+			_ = os.Remove(tmp)
+			return "", fmt.Errorf("copy %s from the backup (it is as it was in %s): %w", f, live, err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		_ = os.RemoveAll(tmp)
-		return "", err
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
+			return "", fmt.Errorf("put the backup's %s in place (it is as it was in %s): %w", f, live, err)
+		}
 	}
-	if err := os.Rename(tmp, live); err != nil {
-		return "", fmt.Errorf("put the backup's agent builds in place: they are in %s, and the ones they replace in %s; move the first to %s by hand: %w", tmp, moved, live, err)
-	}
-	if err := syncDir(l.dir); err != nil {
+	if err := syncDir(live); err != nil {
 		return "", err
 	}
 	what := fmt.Sprintf("restored %d agent builds to %s from the backup", len(files), live)
-	if moved != "" {
-		what += "; the ones they replaced are in " + moved
+	if after, err := agentBuildFiles(live); err == nil && len(after) > len(files) {
+		what += fmt.Sprintf(", keeping the %d live builds the backup lacks", len(after)-len(files))
+	}
+	if keptAside != "" {
+		what += "; the ones they replaced are in " + keptAside
 	}
 	return what, nil
 }

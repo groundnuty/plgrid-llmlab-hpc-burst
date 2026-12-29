@@ -579,3 +579,135 @@ func TestRollbackFullCycle(t *testing.T) {
 		}
 	})
 }
+
+// neededPresent is the next start's builds check, as far as the restore can fail it: every build the stack needs is a
+// file in the agent-builds directory (the check's MISSING). The real check also reads each file's ELF machine and the
+// frpc pin, which the fixture's builds are not made for.
+func neededPresent(t *testing.T, l layout, needed []string) {
+	t.Helper()
+	for _, n := range needed {
+		if fi, err := os.Stat(filepath.Join(l.agentBuildsDir(), n)); err != nil || !fi.Mode().IsRegular() {
+			t.Errorf("after the restore the next start's builds check would find %s MISSING: %v", n, err)
+		}
+	}
+}
+
+// A restore never leaves the live agent builds worse than it found them: it puts back the backup's builds and keeps
+// any live build the backup lacks. The first row is the keeper rehearsal's sequence, where CI found builds MISSING
+// after a restore: the stack starts with no agent builds, so the copy of the agent builds that ran is empty; the
+// harness writes the builds in place with os.WriteFile, with no restart; then a k3s step with --manifests, down and
+// restore. Two fixes cover it, the empty copy counting as no usable copy and the restore keeping live builds, so
+// either alone passes it. The second row tells the restore's apart: the copy is whole, a build the stack does not
+// need is placed after the start, and the backup, from the copy, lacks it.
+func TestRestoreKeepsTheLiveBuildsTheBackupLacks(t *testing.T) {
+	t.Run("the keeper rehearsal's sequence", func(t *testing.T) {
+		r := newUpgradeRig(t)
+		for _, p := range []string{r.agent, r.frpc} {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		upTail(t, r, nil)
+		checkRanCopy(t, r.l, map[string]string{})
+		writeBuildFile(t, r.agent, "agent build 1") // os.WriteFile, as PlaceAgentBuild
+		writeBuildFile(t, r.frpc, "frpc build 1")
+		rep, err := r.upgrade(t, "1.36.5", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.l.clearRecord(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Restore(RestoreOptions{StateDir: r.l.dir, Backup: rep.Backup}); err != nil {
+			t.Fatal(err)
+		}
+		neededPresent(t, r.l, r.ops.neededList())
+		for p, want := range map[string]string{r.agent: "agent build 1", r.frpc: "frpc build 1"} {
+			if got := fileText(t, p); got != want {
+				t.Errorf("%s holds %q after the restore, want %q", p, got, want)
+			}
+		}
+	})
+	t.Run("a live build the backup lacks", func(t *testing.T) {
+		r := newUpgradeRig(t)
+		upTail(t, r, nil)
+		extra := filepath.Join(r.l.agentBuildsDir(), "hb-agent-aarch64")
+		writeBuildFile(t, extra, "agent build 1 for aarch64")
+		rep, err := r.upgrade(t, "1.36.5", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info := readBackupJSON(t, rep.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "ran" || slices.Contains(info.AgentBuilds.Files, "hb-agent-aarch64") {
+			t.Fatalf("the backup's agent builds: %+v; want the copy's, which lacks hb-agent-aarch64", info.AgentBuilds)
+		}
+		if err := r.l.clearRecord(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Restore(RestoreOptions{StateDir: r.l.dir, Backup: rep.Backup}); err != nil {
+			t.Fatal(err)
+		}
+		neededPresent(t, r.l, r.ops.neededList())
+		if got, err := os.ReadFile(extra); err != nil || string(got) != "agent build 1 for aarch64" {
+			t.Errorf("the live build the backup lacks after the restore: %q, %v; want it kept", got, err)
+		}
+	})
+}
+
+// A copy of the agent builds that ran that is empty, or lacks a build the stack needs, is no usable copy (team-lead's
+// ruling of 29 Dec 2026): its backup could restore to builds missing. The upgrade's backup takes the live builds,
+// with its warning naming why.
+func TestAnEmptyOrPartialCopyIsNoUsableCopy(t *testing.T) {
+	t.Run("an empty copy", func(t *testing.T) {
+		r := newUpgradeRig(t)
+		for _, p := range []string{r.agent, r.frpc} {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		upTail(t, r, nil)
+		writeBuildFile(t, r.agent, "agent build 1")
+		writeBuildFile(t, r.frpc, "frpc build 1")
+		rep, err := r.upgrade(t, "", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkBackupAgents(t, rep.Backup, "live", "1")
+		if !slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "can't be used (it holds no agent builds)") }) {
+			t.Errorf("the upgrade does not warn that the copy is empty: %q", rep.Warnings)
+		}
+	})
+	t.Run("a copy that lacks an architecture's builds", func(t *testing.T) {
+		r := newUpgradeRig(t)
+		upTail(t, r, nil) // x86_64's builds; a profile with aarch64 partitions comes after
+		r.ops.needed = []string{"frpc-aarch64", "frpc-x86_64", "hb-agent-aarch64", "hb-agent-x86_64"}
+		writeBuildFile(t, filepath.Join(r.l.agentBuildsDir(), "hb-agent-aarch64"), "agent build 1 for aarch64")
+		writeBuildFile(t, filepath.Join(r.l.agentBuildsDir(), "frpc-aarch64"), "frpc build 1 for aarch64")
+		rep, err := r.upgrade(t, "", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info := readBackupJSON(t, rep.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "live" || !slices.Contains(info.AgentBuilds.Files, "hb-agent-aarch64") {
+			t.Errorf("the backup's agent builds: %+v; want the live ones, aarch64's among them", info.AgentBuilds)
+		}
+		if !slices.ContainsFunc(rep.Warnings, func(w string) bool {
+			return strings.Contains(w, "it lacks frpc-aarch64, hb-agent-aarch64, which the stack needs")
+		}) {
+			t.Errorf("the upgrade does not warn that the copy lacks aarch64's builds: %q", rep.Warnings)
+		}
+	})
+}
+
+// The builds a stack needs are its partitions' cpuArchs' agent and frpc builds, each once, and their Envoy builds
+// with a router: the set the builds check reads.
+func TestNeededBuildNames(t *testing.T) {
+	refs := []partitionArch{{"helios", "gpu", "aarch64"}, {"athena", "a100", "x86_64"}, {"helios", "cpu", "x86_64"}}
+	if got, want := neededBuildNames(refs, false), []string{"frpc-aarch64", "frpc-x86_64", "hb-agent-aarch64", "hb-agent-x86_64"}; !slices.Equal(got, want) {
+		t.Errorf("without a router: %v, want %v", got, want)
+	}
+	if got, want := neededBuildNames(refs, true), []string{"envoy-aarch64", "envoy-x86_64", "frpc-aarch64", "frpc-x86_64", "hb-agent-aarch64", "hb-agent-x86_64"}; !slices.Equal(got, want) {
+		t.Errorf("with a router: %v, want %v", got, want)
+	}
+	if got := neededBuildNames(nil, true); len(got) != 0 {
+		t.Errorf("no profiles: %v, want none", got)
+	}
+}

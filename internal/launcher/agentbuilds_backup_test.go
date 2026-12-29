@@ -93,9 +93,9 @@ func TestBackupCopiesTheAgentBuilds(t *testing.T) {
 	}
 }
 
-// restore puts the backup's agent builds back, as the store is put back: the old bytes and mode, no build the
-// backup lacks, and the builds they replace moved aside, not deleted. The new builds are written both ways a writer
-// writes.
+// restore puts the backup's agent builds back: the old bytes and mode, and the current version of each build they
+// replace copied aside with the store, not deleted; a live build the backup lacks is kept, so a restore never leaves
+// the agent builds worse than it found them. The new builds are written both ways a writer writes.
 func TestRestorePutsTheBackupsAgentBuildsBack(t *testing.T) {
 	f := newBuildFixture(t)
 	putStore(t, f.l, "v1", "tok1", "")
@@ -127,8 +127,11 @@ func TestRestorePutsTheBackupsAgentBuildsBack(t *testing.T) {
 	for _, e := range ents {
 		names = append(names, e.Name())
 	}
-	if !slices.Equal(names, []string{"frpc-x86_64", "hb-agent-x86_64"}) {
-		t.Errorf("after the restore the agent-builds directory holds %v, want the backup's frpc-x86_64 and hb-agent-x86_64", names)
+	if !slices.Equal(names, []string{"envoy-x86_64", "frpc-x86_64", "hb-agent-x86_64"}) {
+		t.Errorf("after the restore the agent-builds directory holds %v, want the backup's frpc-x86_64 and hb-agent-x86_64, and the live envoy-x86_64 it lacks", names)
+	}
+	if got := fileText(t, envoy); got != "envoy build 2" {
+		t.Errorf("the live build the backup lacks holds %q after the restore, want it kept", got)
 	}
 	for p, want := range map[string]string{f.agent: "agent build 1", f.frpc: "frpc build 1"} {
 		if got := fileText(t, p); got != want {
@@ -139,15 +142,19 @@ func TestRestorePutsTheBackupsAgentBuildsBack(t *testing.T) {
 		}
 	}
 	aside := filepath.Join(rep.Replaced, backupAgentBuildsDir)
-	for name, want := range map[string]string{"hb-agent-x86_64": "agent build 2", "frpc-x86_64": "frpc build 2", "envoy-x86_64": "envoy build 2"} {
+	for name, want := range map[string]string{"hb-agent-x86_64": "agent build 2", "frpc-x86_64": "frpc build 2"} {
 		if got := fileText(t, filepath.Join(aside, name)); got != want {
 			t.Errorf("the replaced %s holds %q, want %q", name, got, want)
 		}
 	}
-	if !strings.Contains(rep.AgentBuilds, "restored 2 agent builds") || !strings.Contains(rep.AgentBuilds, aside) {
+	if _, err := os.Stat(filepath.Join(aside, "envoy-x86_64")); !os.IsNotExist(err) {
+		t.Errorf("the build the backup lacks went aside: %v", err)
+	}
+	if !strings.Contains(rep.AgentBuilds, "restored 2 agent builds") || !strings.Contains(rep.AgentBuilds, "keeping the 1 live builds the backup lacks") ||
+		!strings.Contains(rep.AgentBuilds, aside) {
 		t.Errorf("the report says %q", rep.AgentBuilds)
 	}
-	left, _ := filepath.Glob(filepath.Join(f.l.dir, "."+backupAgentBuildsDir+".restore-*"))
+	left, _ := filepath.Glob(filepath.Join(f.l.agentBuildsDir(), ".*.restore-*"))
 	if len(left) != 0 {
 		t.Errorf("the restore left %v", left)
 	}

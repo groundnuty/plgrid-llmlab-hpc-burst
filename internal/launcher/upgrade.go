@@ -149,11 +149,35 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	}
 	prev, prevErr := l.readLastUp()
 	changed := buildChange(prev, prevErr, now)
+	if err := checkUpgradePath(from, to, len(changed) > 0); err != nil {
+		return nil, err
+	}
+	if len(changed) > 0 && o.ManifestsDir == "" {
+		return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: the build changed since the last successful start (%s), and an upgrade that changes the build takes --manifests DIR, the new build's CRDs (config/crd), which it applies once k3s is back and before the controllers start, as up does; re-applying unchanged CRDs is harmless", strings.Join(changed, ", "))
+	}
+	// A manifests directory that does not decode refuses the upgrade here, not once the new host runs without its
+	// controllers.
+	if o.ManifestsDir != "" {
+		if _, err := readManifests(o.ManifestsDir); err != nil {
+			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: --manifests: %w", err)
+		}
+	}
 	// The backup copies the agent builds that ran, the copy the last successful start kept (ranbuilds.go), so that a
 	// restore puts back the agents the running controllers started with, though new ones are in place by now. With no
-	// copy (a host started before it was kept, or one whose copy is damaged), it copies the live builds instead, which
-	// are the new ones when they changed: said, not left to be found after a rollback.
+	// usable copy (a host started before it was kept, a damaged copy, or one that lacks a build the stack needs), it
+	// copies the live builds instead, which are the new ones when they changed: said, not left to be found after a
+	// rollback.
 	ran, ranErr := l.readRanBuilds()
+	// A copy that holds no builds, or lacks one the stack needs, is no usable copy (team-lead's ruling of 29 Dec
+	// 2026): its backup could restore to builds missing. It is removed before the host stops, below, so that the
+	// backup copies the live builds instead.
+	dropRan := false
+	if ran != nil {
+		needed, neededErr := ops.neededBuilds(ctx, l, st)
+		if why := ranCopyUnusable(ran, needed, neededErr); why != "" {
+			ran, ranErr, dropRan = nil, errors.New(why), true
+		}
+	}
 	backupSrc, refresh := l.ranBuildsDir(), true
 	var agentWarning string
 	if ran == nil {
@@ -167,19 +191,6 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 		}
 	} else {
 		refresh = !maps.Equal(ran.AgentBuilds, now.AgentBuilds)
-	}
-	if err := checkUpgradePath(from, to, len(changed) > 0); err != nil {
-		return nil, err
-	}
-	if len(changed) > 0 && o.ManifestsDir == "" {
-		return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: the build changed since the last successful start (%s), and an upgrade that changes the build takes --manifests DIR, the new build's CRDs (config/crd), which it applies once k3s is back and before the controllers start, as up does; re-applying unchanged CRDs is harmless", strings.Join(changed, ", "))
-	}
-	// A manifests directory that does not decode refuses the upgrade here, not once the new host runs without its
-	// controllers.
-	if o.ManifestsDir != "" {
-		if _, err := readManifests(o.ManifestsDir); err != nil {
-			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: --manifests: %w", err)
-		}
 	}
 	bin, err := ops.resolveBinary(o.BinDir, to.String())
 	if err != nil {
@@ -237,6 +248,11 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 		logf(o.Log, "upgrading %s to %s: %d objects recorded", st.Version, bin.Version, len(before))
 	}
 
+	if dropRan {
+		if _, err := l.dropRanBuilds(); err != nil {
+			return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: the copy of the agent builds that ran can't be used (%v), and could not be removed: %w", ranErr, err)
+		}
+	}
 	nst, backup, stopDur, readyAt, err := replaceHost(ctx, l, st, bin, ops, o.Grace, o.ReadyTimeout, o.Log)
 	if err != nil {
 		return nil, err
@@ -416,6 +432,8 @@ type upgradeOps interface {
 	ensureApprovalPolicy(ctx context.Context, l layout, ports Ports, log io.Writer) (string, error)
 	checkControllerCRDs(ctx context.Context, l layout, ports Ports, ctrlBin string) error
 	checkBuilds(ctx context.Context, l layout, ports Ports) (*AgentBuilds, error)
+	// neededBuilds is the agent builds the stack needs: the set the builds check reads (neededBuildNames).
+	neededBuilds(ctx context.Context, l layout, st *State) ([]string, error)
 }
 
 // realUpgradeOps runs each step against the host's k3s, with the functions up runs.
@@ -489,6 +507,18 @@ func (realUpgradeOps) checkControllerCRDs(ctx context.Context, l layout, ports P
 
 func (realUpgradeOps) checkBuilds(ctx context.Context, l layout, ports Ports) (*AgentBuilds, error) {
 	return checkBuilds(ctx, l, ports)
+}
+
+func (realUpgradeOps) neededBuilds(ctx context.Context, l layout, st *State) ([]string, error) {
+	cfg, err := restConfig(l.kubeconfig(), st.Ports, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	_, refs, err := listPartitionArchs(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return neededBuildNames(refs, st.InstanceRouter != ""), nil
 }
 
 // replaceHost is the part of an upgrade that touches the store, in this order: stop the old host,

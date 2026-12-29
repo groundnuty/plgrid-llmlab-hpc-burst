@@ -18,9 +18,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
 
 const (
@@ -62,6 +66,43 @@ func (l layout) readRanBuilds() (*ranBuildsRecord, error) {
 		}
 	}
 	return &rec, nil
+}
+
+// neededBuildNames is the agent builds a stack needs, by name, sorted: for each cpuArch a partition of some
+// PlatformProfile has, its agent and frpc builds, and its Envoy build when the host runs Instances behind a router;
+// the set the builds check reads (CheckAgentBuildsFor).
+func neededBuildNames(refs []partitionArch, router bool) []string {
+	set := map[string]bool{}
+	for _, r := range refs {
+		set[agentapi.AgentBuildName(r.CPUArch)] = true
+		set[agentapi.FrpcBuildName(r.CPUArch)] = true
+		if router {
+			set[agentapi.EnvoyBuildName(r.CPUArch)] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
+}
+
+// ranCopyUnusable says why a copy of the agent builds that ran can't be the upgrade's backup, "" when it can: it holds
+// no builds, or lacks one the stack needs (needed), or what the stack needs can't be read (neededErr). Such a backup
+// could restore to builds missing (team-lead's ruling of 29 Dec 2026).
+func ranCopyUnusable(rec *ranBuildsRecord, needed []string, neededErr error) string {
+	if len(rec.AgentBuilds) == 0 {
+		return "it holds no agent builds"
+	}
+	if neededErr != nil {
+		return fmt.Sprintf("the agent builds the stack needs can't be read (%v)", neededErr)
+	}
+	var lacks []string
+	for _, n := range needed {
+		if _, ok := rec.AgentBuilds[n]; !ok {
+			lacks = append(lacks, n)
+		}
+	}
+	if len(lacks) > 0 {
+		return fmt.Sprintf("it lacks %s, which the stack needs", strings.Join(lacks, ", "))
+	}
+	return ""
 }
 
 // liveAgentBuilds is the digests of the builds in the agent-builds directory, none when it is missing.
