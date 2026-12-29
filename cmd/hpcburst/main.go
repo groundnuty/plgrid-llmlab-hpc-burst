@@ -595,7 +595,7 @@ func frontClientListen(config string, stderr io.Writer) string {
 	}
 	c, err := front.LoadConfig(config)
 	if err != nil {
-		fmt.Fprintf(stderr, "warning: the front's configuration could not be read, so neither its client address nor its client keys file was checked before the start: %v\n", err)
+		fmt.Fprintf(stderr, "warning: the front's configuration could not be read, so its client address was not checked before the start, nor its client keys file: %v\n", err)
 		return ""
 	}
 	return c.ClientListen
