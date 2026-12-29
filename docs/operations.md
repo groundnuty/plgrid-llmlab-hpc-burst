@@ -77,6 +77,7 @@ The first line is the verdict: `healthy`, `unhealthy` or `stopped`. Below it, on
 | `apiserver /readyz:`, `controller manager /healthz:`, `write probe:`, `garbage-collector probe:` | the four API checks, `true` or `false` (absent under `hpcburst status --no-api`). The write probe writes an object; the garbage-collector probe makes an owner and a dependent and waits up to a minute for the dependent to go |
 | `supervisor pid <n>: running=` | the process that keeps the controllers, the front and frps running and restarts any that exits |
 | `supervised controller:`, `supervised front:`, `supervised frps:` | one line per supervised process: whether it runs, its PID, its state (`starting`, `running`, `backoff` after an exit, `stopped`), its restart count, its `/healthz`, the controller's readiness, for frps and the front their open files ([below](#the-tunnel-processes-open-files)), and its last exit with code and time. `supervised frps: absent (no frps was found at up: …)` when the controllers run, a front mode is set and no frps is recorded: no Instance can open its dial-home tunnel, and the host is unhealthy |
+| `front client keys:`, `front client <addr>:` | below the `supervised front:` line (beta): the client keys the front holds, from its `/healthz` (the generation, how many are in force, the loaded file's sha256 and the reloads tried, with the last refusal's reason), and a request with no key to its client address, which must answer `keyless 401` ([below](#the-fronts-line)) |
 | `supervised eventlog:` | with `hpcburst up --event-log` (beta), the durable log's line: whether it runs, its PID, its state (`gated` while it is held back for space), its `/healthz` on base+17, each stream's messages and bytes against its cap, and what is degraded ([below](#the-event-logs-lines-beta)) |
 | `agent builds (<dir>):` | one line per CPU architecture that an applied PlatformProfile's partitions have, with the agent and frpc builds (below) |
 | `CRD deletion guard:` | `present (hpcburst-protect-crds)` when the admission policy exists and a binding names it with a denying action, or `ABSENT (<what is missing>)` with the warning that nothing then stops a delete of a framework CRD, which would delete every resource of its kind. Absent is a state, not a fault: the host stays healthy, as with an absent front, and the next `hpcburst up` installs the guard, so a host that an earlier release started shows it absent until then. `status` asks only a host that every other check found healthy, so `hpcburst status --no-api` and an unhealthy host print no such line; a failure to ask adds a reason and makes the host unhealthy. `hpcburst status --json` has it as `crd_guard` ([What never to do](#what-never-to-do) says how to remove the guard) |
@@ -113,6 +114,10 @@ hbk get lease lifecycle -n hpcburst-system -o yaml
 With `hpcburst up --event-log` (beta) the line also says `degraded: usage log behind` while the front's copy of its usage records in the durable log is behind: its `/healthz` states `usage.log` as `down`, or `usage.behindSince` is five minutes old or more, which is how long the records not yet in the log have stayed above none ([HBEP-8](../hbep/0008-observability-and-events/README.md), The durable log, When it is down; `internal/launcher/status_controllers.go`). It is a line like the failing sink's: the host stays `healthy`, `status` still exits 0, and a front with both says `degraded: usage writes failing; usage log behind`. Nothing is lost, since the usage files keep every record and the front copies what the log lacks as soon as it answers; the [event log's section](#the-event-log-beta) says what the copy is and where to look. A front started without `--event-log` says `log: down` in its `/healthz` too, and `status` says nothing about it: the host's recorded choice is what tells the two apart.
 
 The last line, `front:`, is about the dial-home mode and address, not the process. `front: absent` means no front runs under this host, which is a state, not a fault. A front that was configured and is not running is listed as a supervised process that does not run, and makes the host unhealthy. So does a stack that needs a frps and records none: a stack started with a front mode before `up` refused to start with no frps found prints `supervised frps: absent (…)` and is unhealthy, until you stop it and start it again with `--frps-bin` or `frp-0.71.1/frps` in the binary directory. A frps that was recorded and then dies is a supervised process that does not run.
+
+Two lines follow the `supervised front:` line (beta; [HBEP-11](../hbep/0011-kubernetes-control-plane/README.md), the launcher). `front client keys: generation <n>, <n> in force (sha256 <prefix>), <n> reloads tried` is the front's own record of its client keys, read from its `/healthz`. `front client <addr>: keyless 401` is a request with no key to the client address in the front's configuration (an address with no host, `0.0.0.0` or `::`, is asked on loopback), made once with a 5 s limit, under `hpcburst status --no-api` too. A 401 means the keys are enforced. Any other answer, or none, makes the host unhealthy, a 200 most of all, since it means requests are served with no key; so do a `/healthz` with no keys member or with none in force. Neither line is printed while the front does not answer its `/healthz`, whose own reason stands, nor on a host with no front. The probe may write one usage record with no key id.
+
+`degraded: the keys file on disk was rejected; the front serves its last good set; a restart would fail until it is fixed` is added to the `supervised front:` line when the front's last reload refused the keys file and kept the keys it had. It is not a fault (`status` still exits 0, and the clients are served), but the file on disk is one the front would refuse at its start: `hpcburst restart front`, `hpcburst up` and `hpcburst upgrade` check the file first and refuse, but the supervisor's own restart of a front that crashed cannot, and that front would not come back. Fix the file, by `hpcburst keys` or an edit, and run `hpcburst keys reload` ([The front's client keys](#the-fronts-client-keys-beta)); the `front client keys:` line names the reason.
 
 ### The event log's lines (beta)
 
@@ -805,6 +810,44 @@ hbk get leases -n hpcburst-system
 ```
 
 A `restarts` count that keeps rising is a crash loop: `logs/controller.log` in the state directory says why.
+
+### The front's client keys (beta)
+
+The front's client keys are in the mode-600 file its configuration names (`clientKeysFile`), one entry per client with an id that usage records carry. `hpcburst keys` changes them without a restart: each command edits the file and has the running front read it again, so no stream is cut and no tunnel drops ([HBEP-10](../hbep/0010-agent-primitives/README.md), Client keys and the front's restart; [HBEP-5](../hbep/0005-llmlab-compatible-front/README.md), Request path):
+
+```
+bin/hpcburst keys issue alice --out ~/.config/hpcburst/alice.key --state-dir "$STATE"
+bin/hpcburst keys list --state-dir "$STATE"
+bin/hpcburst keys revoke alice --state-dir "$STATE"
+bin/hpcburst keys reload --state-dir "$STATE"
+```
+
+- **`issue`** adds a key under a new id. `--out FILE` writes a new key, 64 hex digits from the system's random source, to FILE, which it creates with mode 600 and never overwrites; give that file to the client. `--key-file FILE` imports a key you chose instead, such as your LLMLab key, so that a client switches with its base URL alone: one line of printable ASCII with no space, in a mode-600 file of yours. An id or a key already present is refused. `issue` creates the keys file when there is none, so the first key needs no hand-made file.
+- **`list`** prints the ids. **`revoke`** removes a key, and refuses the last one, since the front refuses a file with no key. A revoked id may be issued again. A request already in flight when its key is revoked finishes; the next one with that key gets 401.
+- **`reload`** is for a hand edit of the file: the front reads it again.
+- **Which file.** The commands find the front's configuration from `--front-config`, else the record of the host running from `--state-dir`, else that host's last start (`last-up.json`, which `down` keeps). A relative `clientKeysFile` is under the state directory, where the supervisor runs the front. Without a configuration that names a keys file, the command exits 2.
+- **Every read and write is the front's own.** The file is read with the front's loader (no symlink, a regular file of yours, mode 600, at most 1 MiB, every entry checked) before an edit and after it. An edit writes a mode-600 temporary file beside the file, checks it with that loader, renames it over the file and syncs the directory. A lock beside the file, `<file>.lock`, keeps two commands from interleaving; a command waits up to 30 s for another's, then gives up with exit 1 and nothing changed. No command prints a key, and none takes one on its command line.
+
+The reload waits up to 30 s for the front's `/healthz` to answer with its keys (`status` prints them as `front client keys:`), sends it SIGHUP through a pidfd checked to be the supervised front, and waits for the front's own attempt that read the file as the command holds it. The exit codes:
+
+| Exit | Meaning | What to do |
+|---|---|---|
+| 0 | the front loaded the file: its generation went up and its sha256 is the file's | nothing |
+| 1 | the front refused the file and keeps the keys it had; the message carries its reason, in the front's own words, and `logs/front.log` the full error. Or the command refused: a file the loader refuses, an id or a key already present, the last key | fix the file and run `hpcburst keys reload` |
+| 3 | the outcome is unknown, and the change stands: no front runs (it takes effect at the front's next start); the front did not answer within 30 s; the front runs with another configuration than the one given with `--front-config`; or no attempt read the file, as after a change of `clientKeysFile` without a restart | run `hpcburst keys reload` once the front answers; a changed path needs `hpcburst restart front` |
+| 2 | a usage error, or no configuration that names a keys file | |
+
+The front logs each reload with its generation, and raises no event. A key changed with an edit and no reload is not in force: the front reads the file at its start and on each reload only.
+
+### Restarting the front alone (beta)
+
+```
+bin/hpcburst restart front --state-dir "$STATE"
+```
+
+`restart front` is for a change to the front's configuration, such as its `clientKeysFile` path, or for a front that misbehaves. **It cuts the clients' streams and drops every Instance's frpc tunnel until each registers again**, so a change to the keys uses `hpcburst keys reload`, never a restart. It first runs the front's own start-time checks of its configuration, short of binding its ports, and reads the keys file with the front's loader, and refuses to stop the front when one fails (exit 1, naming it): a front stopped on a file it would refuse would not come back. It then sends the supervised front SIGTERM through a checked pidfd; the front stops as on `down`, cutting what is still in flight after its grace, and a front that has not exited 30 s later is killed. The supervisor starts it again after its backoff, and the command waits up to 2 minutes for a new process, its `/healthz` healthy and a request with no key answering 401.
+
+It exits 0 when the front is back; 1 when it came back but its `/healthz` or the request with no key says otherwise, or when the supervisor's record shows the new front exited again (it crashes at start: the message names its last exit, and `logs/front.log` says why); 2 when no front is configured; 3 when no host runs, when the supervisor holds the front in its backoff with no process to stop, or when the wait ends with nothing known.
 
 ### Down and up across an upgrade
 

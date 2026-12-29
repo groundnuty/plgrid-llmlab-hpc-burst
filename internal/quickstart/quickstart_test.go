@@ -1,6 +1,7 @@
 package quickstart
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,22 +113,14 @@ func TestManagedCredentialsSampleParses(t *testing.T) {
 }
 
 // The shell snippets that create the front's files really produce files the front accepts, in the
-// mode it demands. They run in a home of their own, and the key never leaves it.
+// mode it demands, with the real hpcburst keys issue: front.json, then the keys file and the key,
+// then the header file. They run in a home of their own, and the key never leaves it, nor is printed.
 func TestFrontFileSnippetsProduceWhatTheFrontReads(t *testing.T) {
-	keys := only(t, "block that generates the client key", func(b block) bool { return strings.Contains(b.text, "openssl rand") })
-	cfgBlock := only(t, "block that writes front.json", func(b block) bool { return strings.Contains(b.text, "front.json") && strings.Contains(b.text, "cat >") })
-	if _, err := exec.LookPath("openssl"); err != nil {
-		t.Fatalf("the quickstart generates the client key with openssl, and this machine has none: %v", err)
-	}
-	home := t.TempDir()
+	// A short home: the state directory under it must stay below the launcher's length limit.
+	_, home := testDirs(t)
 	// STATE comes from the guide's own lines, under a home without XDG variables, so the snippets run
 	// with the directory the guide defines and not one this test chose.
-	script := "set -eu\n" + dirsBlock(t).text + "\ninstall -d -m 700 \"$STATE\" ~/.config/hpcburst\n" + keys.text + "\n" + cfgBlock.text
-	cmd := exec.Command("bash", "-c", script)
-	cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("the snippets fail: %v\n%s", err, out)
-	}
+	out := runFrontSnippets(t, home, "")
 	dir := filepath.Join(home, ".config", "hpcburst")
 
 	ck, err := front.ReadClientKeys(filepath.Join(dir, "client-keys.json"))
@@ -140,6 +133,9 @@ func TestFrontFileSnippetsProduceWhatTheFrontReads(t *testing.T) {
 	}
 	if id, ok := ck.Match(strings.TrimSpace(string(secret))); !ok || id != "me" {
 		t.Errorf("the generated key does not match its entry: id %q, found %v", id, ok)
+	}
+	if strings.Contains(out, strings.TrimSpace(string(secret))) {
+		t.Error("the snippets printed the key")
 	}
 	hdr, err := os.ReadFile(filepath.Join(dir, "client.hdr"))
 	if err != nil {
@@ -156,6 +152,59 @@ func TestFrontFileSnippetsProduceWhatTheFrontReads(t *testing.T) {
 	if _, err := front.LoadConfig(filepath.Join(dir, "front.json")); err != nil {
 		t.Errorf("the front refuses front.json: %v", err)
 	}
+}
+
+// runFrontSnippets runs step 3's snippets for the front in home: the block that writes front.json,
+// the block with hpcburst keys issue, run by the built binary as bin/hpcburst, and the block that
+// writes the header file. With state empty, STATE is the guide's own. The keys block must exit 3,
+// as the page says: no front runs yet. It returns what the snippets printed.
+func runFrontSnippets(t *testing.T, home, state string) string {
+	t.Helper()
+	cfgBlock := only(t, "block that writes front.json", func(b block) bool { return strings.Contains(b.text, "front.json") && strings.Contains(b.text, "cat >") })
+	keys := only(t, "block that issues the client key", func(b block) bool { return strings.Contains(b.text, "keys issue") })
+	hdr := only(t, "block that writes the header file", func(b block) bool { return strings.Contains(b.text, "> ~/.config/hpcburst/client.hdr") })
+	work := t.TempDir()
+	if err := os.Mkdir(filepath.Join(work, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(hpcburst(t), filepath.Join(work, "bin", "hpcburst")); err != nil {
+		t.Fatal(err)
+	}
+	pre := "set -eu\n" + dirsBlock(t).text + "\n"
+	env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+	if state != "" {
+		pre += "STATE=" + state + "\n"
+	}
+	sh := func(what, script string) (string, int) {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", pre+script)
+		cmd.Dir, cmd.Env = work, env
+		out, err := cmd.CombinedOutput()
+		var ee *exec.ExitError
+		switch {
+		case err == nil:
+			return string(out), 0
+		case errors.As(err, &ee):
+			return string(out), ee.ExitCode()
+		}
+		t.Fatalf("%s: %v", what, err)
+		return "", -1
+	}
+	var all strings.Builder
+	if out, code := sh("front.json", "install -d -m 700 \"$STATE\" ~/.config/hpcburst\n"+cfgBlock.text); code != 0 {
+		t.Fatalf("the front.json snippet fails (exit %d):\n%s", code, out)
+	}
+	out, code := sh("keys issue", keys.text)
+	all.WriteString(out)
+	if code != 3 || !strings.Contains(out, "takes effect at the front's next start") {
+		t.Fatalf("hpcburst keys issue exits %d, want 3 with no front running, as the page says:\n%s", code, out)
+	}
+	out, code = sh("client.hdr", hdr.text)
+	all.WriteString(out)
+	if code != 0 {
+		t.Fatalf("the header file's snippet fails (exit %d):\n%s", code, out)
+	}
+	return all.String()
 }
 
 // Every path the quickstart links or names exists, so a rename in the repository shows here.

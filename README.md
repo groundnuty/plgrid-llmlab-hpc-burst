@@ -68,7 +68,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - **You know which model answered:** every answer names the exact deployment that produced it, so results can be traced.
 - **It looks after itself:** a failed engine restarts, a model that won't start is held until it's fixed, and an ended deployment stays ended.
 - **It can be a good neighbour on shared clusters:** if you opt in, it caps its GPUs while other users wait, and gives back GPUs it can't use (new in alpha.5, tested on our test rig so far).
-- **Commands for day-to-day running:** `hpcburst check` (is the model healthy?), `hpcburst can-submit` (could anything still start or hold a GPU job?), `hpcburst end --now` and `hpcburst up --resume`.
+- **Commands for day-to-day running:** `hpcburst check` (is the model healthy?), `hpcburst can-submit` (could anything still start or hold a GPU job?), `hpcburst end --now`, `hpcburst up --resume`, and `hpcburst keys` (add or revoke a client's key, no restart).
 - **No inbound network needed:** in `host-dialed` mode, the one the quickstart uses, your machine reaches the jobs through the cluster's login node, so no compute node has to reach you.
 
 The [full feature list](docs/features.md) gives each feature's maturity and where it's specified.
