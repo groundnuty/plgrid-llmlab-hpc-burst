@@ -442,8 +442,9 @@ type stagedExit struct{ code int }
 func (e *stagedExit) Error() string { return fmt.Sprintf("exit %d", e.code) }
 
 // underLock runs line under the lock file with flock -w, after comparing the item's stamp (its staged-at time as
-// ListStaged printed it) with its entry's time read under the same lock: a copy staged again since, in the seconds
-// since checkStagedCopy too, is never removed. A wait that runs out is ErrStagedLocked, a file system without flock
+// ListStaged printed it) and its disk use with what the same lock reads: a copy staged again since, in the seconds
+// since checkStagedCopy too, is never removed. The disk use is read while the agent's lock is held, so an agent that
+// wants the item waits for it; the prune touches only items no deployment names. A wait that runs out is ErrStagedLocked, a file system without flock
 // support ErrStagedNoLock, and a stamp that differs, or an entry gone, ErrStagedChanged. The line is run by sh -c,
 // its words in the safe characters.
 func (b *Batch) underLock(ctx context.Context, staging string, it provider.StagedItem, lock, line string) error {
@@ -451,7 +452,13 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 	if err != nil {
 		return err
 	}
-	check := fmt.Sprintf(`test "$(find %s -maxdepth 0 -printf %%T@)" = %s`, stampAbs, it.Stamp)
+	if it.SizeKiB < 0 {
+		return fmt.Errorf("%w: the item's size was not read", provider.ErrInvalidRequest)
+	}
+	abs := staging + "/" + it.Path
+	// Its time as listed, and its disk use as listed (du's own line: the KiB, a tab, the path as named).
+	check := fmt.Sprintf(`test "$(find %s -maxdepth 0 -printf %%T@)" = %s && test "$(du -sk %s)" = "%d`+"\t"+`%s"`,
+		stampAbs, it.Stamp, abs, it.SizeKiB, abs)
 	cmd := fmt.Sprintf("flock -E %d -w %d %s sh -c '%s && %s'", stagedLockBusy, stagedLockWait, lock, check, line)
 	res, err := b.runStaging(ctx, cmd)
 	if err != nil {
@@ -467,6 +474,9 @@ func (b *Batch) underLock(ctx context.Context, staging string, it provider.Stage
 	}
 	if t, found, err := b.stagedStamp(ctx, stampAbs); err == nil && (!found || t != it.Stamp) {
 		return fmt.Errorf("%w: its time under the lock is not the one listed", provider.ErrStagedChanged)
+	}
+	if res, err := b.runStaging(ctx, "du -sk "+abs); err == nil && (res.ExitCode != 0 || !strings.HasPrefix(string(res.Stdout), strconv.FormatInt(it.SizeKiB, 10)+"\t")) {
+		return fmt.Errorf("%w: its disk use under the lock is not the one listed", provider.ErrStagedChanged)
 	}
 	return &stagedExit{code: res.ExitCode}
 }

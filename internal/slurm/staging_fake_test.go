@@ -321,3 +321,27 @@ func TestRemoveStagedComparesTheCopyUnderTheLock(t *testing.T) {
 		}
 	}
 }
+
+// The disk use is compared under the lock too: a file replaced in the checkpoint by one of another size, its
+// directory's time kept, is not removed.
+func TestRemoveStagedComparesTheSizeUnderTheLock(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	it := listed(t, r, rel)
+	gate := r.plat.Gate("flock")
+	done := make(chan error, 1)
+	go func() { done <- r.batch.RemoveStaged(context.Background(), it) }()
+	gate.Wait()
+	at := it.StagedAt
+	if err := r.plat.WriteFile(stRoot+"/"+rel+"/model.safetensors", make([]byte, 9000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.plat.SetModTime(stRoot+"/"+rel, at) // the directory's time as listed: only the size tells
+	gate.Release()
+	if err := <-done; !errors.Is(err, provider.ErrStagedChanged) {
+		t.Fatalf("a copy of another size under the lock: %v, want ErrStagedChanged", err)
+	}
+	if _, ok := r.plat.Files()[stRoot+"/"+rel+"/model.safetensors"]; !ok {
+		t.Error("the copy of another size lost its file")
+	}
+}
