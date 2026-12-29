@@ -237,8 +237,15 @@ func hoWantTime(t *testing.T, what string, got *metav1.Time, want time.Time) {
 // item of Handover: the replacement is created at its planned time, never
 // before the primary's Allocation starts, and never twice for one primary.
 //
-//   - No wait observed: the replacement is created at the primary's start,
-//     08:00:20 (the Provider's status loses the primary's own wait of 0 s).
+//   - No wait observed: the Provider's status loses the primary's own wait of
+//     0 s after recording it, so no wait is known (a recorded wait no longer
+//     held has aged out, and isn't counted again) and the plan uses the 1 h
+//     default (HBEP-7, Handover, amended 2026-12-29). In the pass that sees the
+//     primary's job start, the start-to-ready time is still the 30 min default:
+//     09:50:20 - (1 h + 30 min + 30 min) = 07:50:20, before the primary's
+//     start, so the replacement is created at 08:00:20. Before the amendment
+//     it was created there as the fallback itself; the own wait's plan is
+//     TestAFreshProviderPlansFromThePrimarysOwnWait's.
 //   - 14 waits preloaded (12 of 5 min, one of 10, one of 40) and the primary's
 //     own 0 s make 15, fewer than 20: the largest, 40 min, is used (nearest
 //     rank would be the 14th smallest, 10 min). Before the primary is ready

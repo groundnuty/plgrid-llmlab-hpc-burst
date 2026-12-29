@@ -630,10 +630,10 @@ func TestStandInOperations(t *testing.T) {
 	rehearsal.RequireTools(t)
 	// The world is quiet while the Operations run, so that no Operation's plan is turned stale between its plan and its commit by
 	// an Instance that changes meanwhile. What changes Instances on a lease this short is the handover. The replacement of a
-	// primary is created at its planned time (HBEP-7, Test plan): "With no wait observed on the Provider, that is the primary's
-	// start. With observed waits, it is the drain start minus the p90 wait (the largest wait while fewer than 20 are observed),
-	// the class's start-to-ready time and the margin." And Operational readiness 6: "Before any wait is observed, or on a long
-	// queue, the replacement is submitted at the predecessor's start and can overlap it for most of the lease." While a class's
+	// primary is created at its planned time (HBEP-7, Test plan, as amended 2026-12-29): the drain start minus the planning wait
+	// (the p90 of the Provider's waits, the largest while fewer than 20, the primary's own wait while the status doesn't yet hold
+	// it, or a 1 h default with none known), the class's start-to-ready time and the margin, clamped to the primary's start
+	// (before, with no wait observed, it was the primary's start). While a class's
 	// start-to-ready time is unmeasured it is 30 minutes (defaultStartToReady), longer than a 20-minute lease's drain start, so
 	// the plan is clamped to the primary's start too: that is why the first hosted run had 2 primaries plus 2 replacements from
 	// the first minute, a test-world effect of a lease of minutes (production leases are hours), and why "one live and one ready
@@ -641,8 +641,8 @@ func TestStandInOperations(t *testing.T) {
 	// profile's 10 minutes and the maximum request 60 s plus the drain margin 30 s: 90 s). A lease of 60 minutes puts the first
 	// drain start 58 minutes after the jobs start, past the run's whole length (its -timeout is 40 minutes), puts a replacement
 	// planned from observed waits (the drain start minus the wait, the start-to-ready time and the margin) after it too, and no
-	// job can run out its time limit during the run. A replacement planned from the primary's start (no wait observed) is made
-	// and turns ready during the setup. Either way nothing changes while the Operations run, and each Operation is requested
+	// job can run out its time limit during the run. A replacement whose plan clamps to the primary's start (the start-to-ready
+	// time still unmeasured) is made and turns ready during the setup. Either way nothing changes while the Operations run, and each Operation is requested
 	// only after a settle wait (settle): the instance lines at each settle show which of the two happened. The lease reaches the
 	// deployments only (spec.leaseLimit); the partition's maxTime, 30 minutes in the shared profile, is raised below to let it.
 	stm := stack.Timing{Lease: "60m", MaxRequest: "60s", DrainMargin: "30s", DrainWindow: "10m", HandoverMargin: "30s", StopGrace: "5s", AgentTimeout: "20s", StartTimeout: "4m"}

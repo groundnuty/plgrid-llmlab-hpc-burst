@@ -132,11 +132,9 @@ func (e *external) observeRecorded(ctx context.Context, a *v1alpha1.Allocation, 
 	// events).
 	e.transitions(a, prior, *rec, job, drained)
 	if job.StartTime != nil && !prior.QueueWaitRecorded {
-		if a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "" {
-			// A queued-path successor pended behind its own predecessor's per-user cap, not in the
-			// scheduler's queue: that is no queue wait, and recording it would inflate the Provider's
-			// waits for every plan that reads them (HBEP-7, No-overlap mode; issue #195). The wait
-			// counts as settled, so the job can be final.
+		if noQueueWait(a, job) != "" {
+			// Not a queue wait (noQueueWait): recording it would skew the Provider's waits for every plan that
+			// reads them. The wait counts as settled, so the job can be final.
 			o.QueueWaitRecorded = true
 		} else if err := e.recordQueueWait(ctx, rec.jobID, job); err != nil {
 			errs = append(errs, err)
@@ -209,6 +207,27 @@ func (e *external) observeFinal(ctx context.Context, a *v1alpha1.Allocation, rec
 		}
 	}
 	return exists, e.duplicates(ctx, a, name, rec.jobID)
+}
+
+// noQueueWait says why a started job's submission-to-start time is not a queue wait, "" when it is one:
+//   - a queued-path successor pended behind its own predecessor's per-user cap, not in the scheduler's queue
+//     (HBEP-7, No-overlap mode; issue #195);
+//   - a requeued or restarted job's start is a later execution's, so the time holds an earlier execution's runtime;
+//   - a job with no submission time, or one that starts before it, would read as a wait of centuries, or a negative
+//     one.
+//
+// The last two are HBEP-4's (Test plan, Queue waits, amended 2026-12-29: "except a marked one, a requeued or
+// restarted one, and one with no submission time or a start before it").
+func noQueueWait(a *v1alpha1.Allocation, job provider.Job) string {
+	switch {
+	case a.Annotations[v1alpha1.AnnotationQueuedSuccessor] != "":
+		return "a queued successor's pend"
+	case job.Requeued || job.RestartCount > 0:
+		return "a requeued job"
+	case job.SubmitTime.IsZero() || job.StartTime == nil || job.StartTime.Before(job.SubmitTime):
+		return "no submission time, or a start before it"
+	}
+	return ""
 }
 
 // recordQueueWait adds the job's queue wait, its own submit and start times,

@@ -83,15 +83,16 @@ func windowStartOf(t *testing.T, rg *rig) time.Time {
 	return s.Start.Time
 }
 
-// No successor with a short lease on a fresh Provider: with no recorded waits a replacement would be planned at the
-// job's start (plan.go), but from apply until the window's end exactly one Allocation is created. It fails an
+// No successor where the plan clamps at the job's start: with recorded waits over the lease a replacement would be
+// planned at the job's start (plan.go), but from apply until the window's end exactly one Allocation is created. It fails an
 // implementation that only sets an effective end: before the first ready there is no end, so step 8 would plan the
 // replacement at the job's start.
 func TestWindowNoSuccessorWithAShortLease(t *testing.T) {
 	rg, w := windowRig(t, "2h", nil, withMaxTime(8*time.Hour))
-	// A fresh Provider: its status holds no queue wait at any pass, so step 8 would plan a primary's replacement at its
-	// job's start (plan.go, replacementTime).
-	w.before = func() { hoSetWaits(rg) }
+	// Recorded waits longer than the lease (10 h against 8 h), so step 8 would plan a primary's replacement clamped at
+	// its job's start (plan.go, replacementTime). Before 2026-12-29 a Provider with no recorded wait did this; now that
+	// plans from the primary's own wait or the 1 h default (HBEP-7, Test plan, the serving window's row as amended).
+	w.before = func() { hoSetWaits(rg, 10*time.Hour) }
 	w.until(4*time.Hour, 30*time.Second, "the window's end", func() bool { return windowEnded(rg) != nil })
 	if rec := windowEnded(rg); rec.Reason != v1alpha1.EndRecordServingWindow {
 		t.Fatalf("status.ended %+v, want reason ServingWindow", rec)
