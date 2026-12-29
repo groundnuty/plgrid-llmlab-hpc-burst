@@ -247,3 +247,23 @@ func skipOrFail(t *testing.T, why string) {
 	}
 	t.Skip(msg)
 }
+
+// down reads the Allocations before it stops anything; a read that fails (here no kubeconfig: no API server to ask) is
+// said, and down still stops everything and removes the record.
+func TestDownNotesAnUnreadableAPIAndStopsAnyway(t *testing.T) {
+	cmd := startBystander(t, "sleep", "300")
+	rec, _ := newRec("k3s", cmd.Process.Pid)
+	killAndWaitExited(t, rec)
+	l := downFixture(t, rec)
+	var log strings.Builder
+	rep, err := Down(context.Background(), DownOptions{StateDir: l.dir, Grace: time.Second, Log: &log})
+	if err != nil || rep == nil || rep.PendingDeletions != 0 {
+		t.Fatalf("%+v, %v", rep, err)
+	}
+	if !strings.Contains(log.String(), "could not read the Allocations to see whether deletions are pending") {
+		t.Errorf("down did not say it could not read the Allocations:\n%s", log.String())
+	}
+	if _, err := os.Stat(l.stateFile()); !os.IsNotExist(err) {
+		t.Error("record survived")
+	}
+}

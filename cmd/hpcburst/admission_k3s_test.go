@@ -374,8 +374,17 @@ func TestUpClosesTheWindowAndThePoliciesBoundTheAgentsOnARealK3s(t *testing.T) {
 	if code != exitOK {
 		t.Errorf("status after the restart exited %d", code)
 	}
-	if d := cli(t, h.args("down")...); d.code != exitOK {
+
+	// ---- an Allocation whose deletion is pending when down runs: down warns, naming the count, and still stops
+	// everything (#834; HBEP-11, The launcher) ----
+	h.pendingAllocation("held-delete")
+	d := cli(t, h.args("down")...)
+	if d.code != exitOK {
 		t.Fatalf("down exited %d: %s", d.code, d.err)
+	}
+	if !strings.Contains(d.err, "warning: 1 Allocation deletion is pending: a later `hpcburst up` finishes them") ||
+		!strings.Contains(d.err, "credentials included, at the provider") {
+		t.Errorf("down with a pending deletion said:\n%s\nwant the warning naming 1", d.err)
 	}
 	if l := listeningInRange(t, base, base+19); len(l) != 0 {
 		t.Errorf("after down something still listens in 28460-28479: %v", l)
