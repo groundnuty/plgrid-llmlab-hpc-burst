@@ -702,3 +702,22 @@ func TestCheckTheOutputOfAHandover(t *testing.T) {
 		t.Errorf("the text does not give A's lines, then B's, then the lines over them:\n%s", out)
 	}
 }
+
+// Decided before any request with more than one Instance, a leg of the deployment ID check that the API settles as failed is still a failure, naming its Instance, and wins
+// over the UNKNOWN: A serves a spec the deployment no longer holds (UNKNOWN before any request), and B names an identity record that is not its ID's.
+func TestCheckALegThatFailsBeforeAnyRequestWinsWithMoreThanOneInstance(t *testing.T) {
+	a := modelchecktest.Stale.Instance(instA, types.UID(uidA), v1alpha1.InstanceReady)
+	b := modelchecktest.Stale.Instance(instB, types.UID(uidB), v1alpha1.InstanceReady)
+	b.Spec.IdentityRecord = "id-" + modelchecktest.OtherDisplay
+	w := spreadCheck(t, modelchecktest.Opts{Variant: &modelchecktest.Stale, Instances: []*v1alpha1.Instance{a, b}}, backend(instA, uidA), backend(instB, uidB))
+	code, r := w.spreadJSON()
+	if code != exitFail || r.Check.Verdict != "fail" {
+		t.Fatalf("exit %d, verdict %s, reasons %q", code, r.Check.Verdict, r.Check.Reasons)
+	}
+	if !slices.Contains(r.Check.Reasons, nameB+": the Instance's deployment-ID label or identity record is not its ID's display form") {
+		t.Errorf("the reasons %q do not name B's failed leg", r.Check.Reasons)
+	}
+	if n := len(w.rig.Front.Requests()); n != 0 {
+		t.Errorf("the front took %d requests", n)
+	}
+}
