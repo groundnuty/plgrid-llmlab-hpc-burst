@@ -820,22 +820,22 @@ func TestTheTimeoutIsTheRunTimePlusTheWaitInTheQueue(t *testing.T) {
 // slot); an explicit LIVE_PENDING_MAX_SECONDS overrides either, longer or shorter. The bound reaches the test as its
 // first clock and the script's timeout is the row's run time (the shape's timeout column) plus the bound for each of the
 // row's jobs (review of PR 284, B5), plus one. The values are worked out by hand from the issue and the shapes:
-// 213 + 2 * 30 + 1 = 274, 166 + 30 + 1 = 197, 150 + 2 * 120 + 1 = 391, 166 + 120 + 1 = 287, 213 + 2 * 10 + 1 = 234,
-// 166 + 90 + 1 = 257, 166 + 10 + 1 = 177. They are not read from the script's table or its constants.
+// 217 + 2 * 30 + 1 = 278, 170 + 30 + 1 = 201, 150 + 2 * 120 + 1 = 391, 170 + 120 + 1 = 291, 217 + 2 * 10 + 1 = 238,
+// 170 + 90 + 1 = 261, 170 + 10 + 1 = 181. They are not read from the script's table or its constants.
 func TestThePendingBoundDefaultsAndOverrides(t *testing.T) {
 	for _, c := range []struct {
 		name, row, test, setting, wantEnv, wantTimeout string
 	}{
-		{"no-overlap, default", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "274m"},
-		{"the hour on Helios, default", "tunnel-hour-helios", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "197m"},
+		{"no-overlap, default", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "278m"},
+		{"the hour on Helios, default", "tunnel-hour-helios", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=1800", "201m"},
 		{"the handover, default", "alpha-athena-handover", "TestAlphaAthenaHandover", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=7200", "391m"},
-		{"the hour on Athena, default", "tunnel-hour-athena", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=7200", "287m"},
-		{"no-overlap, a shorter wait asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "234m"},
-		{"the hour on Helios, a longer wait asked for", "tunnel-hour-helios", "TestTunnelHour", "5400", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=5400", "257m"},
-		{"the hour on Athena, a shorter wait asked for", "tunnel-hour-athena", "TestTunnelHour", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "177m"},
-		// A part of a minute rounds each wait up, so a wait never eats the run's time: 213 + 2 * 1 + 1 = 216, 213 + 2 * 2 + 1 = 218.
-		{"no-overlap, 59 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "59", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=59", "216m"},
-		{"no-overlap, 90 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "90", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=90", "218m"},
+		{"the hour on Athena, default", "tunnel-hour-athena", "TestTunnelHour", "", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=7200", "291m"},
+		{"no-overlap, a shorter wait asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "238m"},
+		{"the hour on Helios, a longer wait asked for", "tunnel-hour-helios", "TestTunnelHour", "5400", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=5400", "261m"},
+		{"the hour on Athena, a shorter wait asked for", "tunnel-hour-athena", "TestTunnelHour", "600", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=600", "181m"},
+		// A part of a minute rounds each wait up, so a wait never eats the run's time: 217 + 2 * 1 + 1 = 220, 217 + 2 * 2 + 1 = 222.
+		{"no-overlap, 59 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "59", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=59", "220m"},
+		{"no-overlap, 90 seconds asked for", "alpha-helios-nooverlap", "TestAlphaHeliosNoOverlap", "90", "HPCBURST_ALPHA_PENDING_MAX_SECONDS=90", "222m"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := newAlphaWorld(t)
