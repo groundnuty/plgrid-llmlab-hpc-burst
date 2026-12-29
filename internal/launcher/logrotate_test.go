@@ -214,9 +214,18 @@ func TestRotationKeepsEveryLineOfAContinuousWriter(t *testing.T) {
 	const testCap = 256 << 10
 	waitFor(t, "the log to pass the cap", func() bool { fi, err := os.Stat(path); return err == nil && fi.Size() > testCap })
 
-	var atLastSize, atTruncate int64
+	// From the second pass on, each pass waits until the writer has written more lines since the first pass
+	// read the size, so the writer is known to write during the rotation however the goroutines are scheduled.
+	var atFirstSize, atLastSize, atTruncate int64
 	r := logRotator{cap: testCap, space: plenty(), now: fixedClock(rotationT0),
-		beforeSize:    func(int) { atLastSize = written.Load() },
+		beforeSize: func(pass int) {
+			if pass == 1 {
+				atFirstSize = written.Load()
+			} else {
+				waitFor(t, "the writer to write during the rotation", func() bool { return written.Load() > atFirstSize+100 })
+			}
+			atLastSize = written.Load()
+		},
 		afterTruncate: func() { atTruncate = written.Load() }}.filled(io.Discard)
 	atStart := written.Load()
 	rot, err := r.rotate(context.Background(), path, false)

@@ -67,6 +67,17 @@ var (
 	auditRotated = regexp.MustCompile(`^audit-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3})\.log\.gz$`)
 )
 
+// AuditRotatedTime is the time in the name of one of the API server's rotated audit files,
+// audit-<UTC 2006-01-02T15-04-05.000>.log.gz, and whether name is of that form: the files --audit acts on.
+func AuditRotatedTime(name string) (time.Time, bool) {
+	m := auditRotated.FindStringSubmatch(name)
+	if m == nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(auditTime, m[1])
+	return t, err == nil
+}
+
 // processRotated matches a rotated process log of one of the process logs' names, <name>.log.<time>.gz or
 // <name>.log.<time>-<n>.gz with n of 2 or more.
 var processRotated = func() *regexp.Regexp {
@@ -289,14 +300,13 @@ func auditFiles(dir string, cutoff, end time.Time) (listed []File, notListed []F
 		return nil, nil, err
 	}
 	for _, e := range ents {
-		m := auditRotated.FindStringSubmatch(e.Name())
-		if m == nil {
+		at, ok := AuditRotatedTime(e.Name())
+		if !ok {
 			continue
 		}
-		at, perr := time.Parse(auditTime, m[1])
 		path := filepath.Join(dir, e.Name())
 		fi, lerr := os.Lstat(path)
-		if perr != nil || lerr != nil || !fi.Mode().IsRegular() || !at.Before(cutoff) || !fi.ModTime().Before(cutoff) {
+		if lerr != nil || !fi.Mode().IsRegular() || !at.Before(cutoff) || !fi.ModTime().Before(cutoff) {
 			continue
 		}
 		if _, err := os.Lstat(strings.TrimSuffix(path, ".gz")); !errors.Is(err, fs.ErrNotExist) {
