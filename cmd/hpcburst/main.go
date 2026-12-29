@@ -439,6 +439,10 @@ func printStatus(w io.Writer, r *launcher.StatusReport) {
 		}
 	}
 	printSupervision(w, r)
+	// The logs directory, and each process log whose rotation is overdue (HBEP-11, #834): information, never a reason.
+	for _, l := range r.Logs.Lines() {
+		fmt.Fprintln(w, l)
+	}
 	printAgentBuilds(w, r.AgentBuilds)
 	printCRDGuard(w, r.CRDGuard)
 	printAdmission(w, r.AdmissionPolicies)

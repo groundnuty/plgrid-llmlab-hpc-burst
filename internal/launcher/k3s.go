@@ -4,6 +4,7 @@ package launcher
 // set and the isolation that S3 proved on a machine that also runs a system k3s.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -193,6 +194,14 @@ func launch(s launchSpec) (*procHandle, error) {
 			return nil, err
 		}
 	}
+	// The logs, before k3s starts (HBEP-11, Single-user host): every process log's temporary file left
+	// by a rotation that failed or was killed is removed, and k3s's log, which nothing writes now, is
+	// rotated when it is larger than the cap, copied whole. A skipped rotation never stops the start: it
+	// is recorded in supervisor.log, and status names the log overdue. The supervisor's logs are rotated
+	// before the supervisor starts (startSupervisor).
+	rot := startRotator(s.l)
+	rot.removeStaleTemps(s.l.logDir(), processLogs)
+	rot.rotateLogs(context.Background(), s.l.logDir(), []string{filepath.Base(s.l.logFile())}, true)
 	lf, err := os.OpenFile(s.l.logFile(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
