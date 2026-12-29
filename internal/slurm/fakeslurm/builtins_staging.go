@@ -230,3 +230,54 @@ func (sh *shell) shC(args []string) int {
 func (sh *shell) runWords(words []string) int {
 	return sh.run(simpleCmd{words: words})
 }
+
+// expandWords runs each command substitution a word holds ("$(...)" in double quotes, as the tokenizer marked it):
+// its line, in this shell's file system and session, with its standard output, less trailing newlines, in its place.
+// Its standard error is the shell's; its exit is not.
+func (sh *shell) expandWords(words []string) []string {
+	out := words
+	for i, w := range words {
+		if !strings.ContainsRune(w, substOpen) {
+			continue
+		}
+		if &out[0] == &words[0] {
+			out = append([]string(nil), words...)
+		}
+		var b strings.Builder
+		for {
+			open := strings.IndexRune(w, substOpen)
+			if open < 0 {
+				b.WriteString(w)
+				break
+			}
+			end := strings.IndexRune(w[open:], substClose)
+			if end < 0 {
+				b.WriteString(w)
+				break
+			}
+			b.WriteString(w[:open])
+			b.WriteString(strings.TrimRight(sh.substitute(w[open+1:open+end]), "\n"))
+			w = w[open+end+1:]
+		}
+		out[i] = b.String()
+	}
+	return out
+}
+
+// substitute runs a substitution's line in a shell of its own that shares this one's platform and session, and
+// returns its standard output.
+func (sh *shell) substitute(line string) string {
+	sub := &shell{p: sh.p, s: sh.s, ctx: sh.ctx, timeout: sh.timeout, now: sh.now, umask: sh.umask}
+	cmds, err := parseLine(line)
+	if err != nil {
+		sh.fail(2, "bash: command substitution: %v", err)
+		return ""
+	}
+	for _, c := range cmds {
+		if sub.run(c) != 0 || sub.runErr != nil {
+			break
+		}
+	}
+	sh.stderr.Write(sub.stderr.Bytes())
+	return sub.stdout.String()
+}

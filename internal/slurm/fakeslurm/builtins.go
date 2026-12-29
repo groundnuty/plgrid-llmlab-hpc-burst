@@ -256,8 +256,15 @@ func (sh *shell) rm(args []string) int {
 }
 
 // test is "test [!] -f|-d|-e <path>": exit 0 when the path is a file, a directory, or either (! inverts), 1
-// otherwise.
+// otherwise; or "test <a> = <b>": exit 0 when the two strings are equal.
 func (sh *shell) test(args []string) int {
+	if len(args) == 3 && args[1] == "=" {
+		// "test <a> = <b>": string equality (the staging prune compares an item's time under its lock).
+		if args[0] == args[2] {
+			return 0
+		}
+		return 1
+	}
 	not := len(args) == 3 && args[0] == "!"
 	if not {
 		args = args[1:]

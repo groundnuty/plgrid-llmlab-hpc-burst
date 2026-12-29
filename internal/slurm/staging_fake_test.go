@@ -295,3 +295,29 @@ func TestRemoveStagedSidecarsAsidesAndRefusals(t *testing.T) {
 		t.Fatalf("remove with a path that isn't the key's: %v, want ErrInvalidRequest", err)
 	}
 }
+
+// The copy is compared again under the agent's lock: an agent that stages the checkpoint again after RemoveStaged's
+// first read, and before its locked command runs, keeps its fresh copy. The flock command is held at a gate while the
+// agent writes a file into the directory (its time moves). It fails a comparison made only before the lock.
+func TestRemoveStagedComparesTheCopyUnderTheLock(t *testing.T) {
+	r := stagedTreeRig(t)
+	rel := "checkpoints/org/model/" + stRev
+	it := listed(t, r, rel)
+	gate := r.plat.Gate("flock")
+	done := make(chan error, 1)
+	go func() { done <- r.batch.RemoveStaged(context.Background(), it) }()
+	gate.Wait()
+	r.clock.Advance(time.Second)
+	if err := r.plat.WriteFile(stRoot+"/"+rel+"/tokenizer.json", make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gate.Release()
+	if err := <-done; !errors.Is(err, provider.ErrStagedChanged) {
+		t.Fatalf("a copy staged again before the lock: %v, want ErrStagedChanged", err)
+	}
+	for _, f := range []string{"model.safetensors", "tokenizer.json"} {
+		if _, ok := r.plat.Files()[stRoot+"/"+rel+"/"+f]; !ok {
+			t.Errorf("the fresh copy lost %s", f)
+		}
+	}
+}

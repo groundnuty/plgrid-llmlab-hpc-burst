@@ -97,8 +97,9 @@ func (p *Platform) execLine(ctx context.Context, s *Session, cmds []simpleCmd, c
 	return slurm.Result{Stdout: sh.stdout.Bytes(), Stderr: sh.stderr.Bytes(), ExitCode: code}, nil
 }
 
-// run dispatches one simple command.
+// run dispatches one simple command, its command substitutions run first (expandWords).
 func (sh *shell) run(c simpleCmd) int {
+	c.words = sh.expandWords(c.words)
 	if c.redirected {
 		return sh.cat(c)
 	}

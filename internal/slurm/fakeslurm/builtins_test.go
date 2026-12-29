@@ -374,3 +374,25 @@ func TestStagingCommands(t *testing.T) {
 		}
 	}
 }
+
+// A command substitution runs in the platform's file system: the staging prune's comparison of an item's time
+// passes for the time listed and fails for another, under flock and sh -c as RemoveStaged sends it.
+func TestSubstitutionComparesATime(t *testing.T) {
+	r := newRig(t, Config{})
+	r.p.WriteFile("/s/f", []byte("x"), 0o600)
+	r.p.SetModTime("/s/f", time.Unix(1700000000, 250000000))
+	ok := `flock -E 75 -w 30 /s/lk sh -c 'test "$(find /s/f -maxdepth 0 -printf %T@)" = 1700000000.2500000000 && rm -f /s/f'`
+	bad := `flock -E 75 -w 30 /s/lk sh -c 'test "$(find /s/f -maxdepth 0 -printf %T@)" = 1700000000.0000000000 && rm -f /s/f'`
+	if _, _, code := r.run(bad); code != 1 {
+		t.Errorf("another time: exit %d, want 1", code)
+	}
+	if _, ok := r.p.Files()["/s/f"]; !ok {
+		t.Fatal("removed on another time")
+	}
+	if _, errOut, code := r.run(ok); code != 0 {
+		t.Errorf("the time listed: exit %d, %q", code, errOut)
+	}
+	if _, ok := r.p.Files()["/s/f"]; ok {
+		t.Error("not removed on the time listed")
+	}
+}

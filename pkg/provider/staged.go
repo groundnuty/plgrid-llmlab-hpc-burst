@@ -62,6 +62,10 @@ type StagedItem struct {
 	// StagedAt is when the item was staged: an image's integrity record's modification time when it has one, else
 	// the item's own. With SizeKiB it identifies the copy: an item staged again since has another.
 	StagedAt time.Time
+	// Stamp is StagedAt as the platform printed it, and StampPath (relative to stagingDir) the entry it is the
+	// modification time of. RemoveStaged compares it exactly, under the agent's lock, before it removes anything.
+	Stamp     string
+	StampPath string
 }
 
 // Errors of RemoveStaged. A caller tells them apart with errors.Is.

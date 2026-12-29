@@ -77,6 +77,15 @@ func tokenize(line string) ([]token, error) {
 			}
 		case c == '\'':
 			inQuote, inWord = true, true
+		case c == '"':
+			// A double-quoted part: its characters as they are, and a command substitution "$(...)" kept as a
+			// marked part that the shell runs when the command runs (expandWords). The staging prune compares an
+			// item's time under its lock with it (HBEP-4, RemoveStaged).
+			end, err := doubleQuoted(line, i+1, &cur)
+			if err != nil {
+				return nil, err
+			}
+			i, inWord = end, true
 		case c == ' ':
 			flush()
 		case isPlain(c):
@@ -96,6 +105,51 @@ func tokenize(line string) ([]token, error) {
 	}
 	flush()
 	return toks, nil
+}
+
+// substOpen and substClose mark a command substitution inside a word, as the tokenizer keeps it.
+const (
+	substOpen  = '\x01'
+	substClose = '\x02'
+)
+
+// doubleQuoted reads a double-quoted part from line[i:], up to its closing quote, into cur: plain characters as they
+// are, and "$(...)" (its parentheses balanced, single quotes in it kept) between substOpen and substClose. It returns
+// the index of the closing quote.
+func doubleQuoted(line string, i int, cur *strings.Builder) (int, error) {
+	for ; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '"':
+			return i, nil
+		case c == '$' && i+1 < len(line) && line[i+1] == '(':
+			depth, j, inSingle := 1, i+2, false
+			for ; j < len(line) && depth > 0; j++ {
+				switch {
+				case inSingle:
+					inSingle = line[j] != '\''
+				case line[j] == '\'':
+					inSingle = true
+				case line[j] == '(':
+					depth++
+				case line[j] == ')':
+					depth--
+				}
+			}
+			if depth != 0 {
+				return 0, fmt.Errorf("unexpected EOF while looking for matching `)'")
+			}
+			cur.WriteByte(substOpen)
+			cur.WriteString(line[i+2 : j-1])
+			cur.WriteByte(substClose)
+			i = j - 1
+		case c == '$' || c == '`' || c == '\\':
+			return 0, fmt.Errorf("the fake supports only plain characters and $(...) in double quotes, not `%c'", c)
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	return 0, fmt.Errorf("unexpected EOF while looking for matching `\"'")
 }
 
 // parseLine reads a line into simple commands. An empty line is no commands.

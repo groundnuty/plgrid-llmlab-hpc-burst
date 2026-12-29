@@ -48,6 +48,7 @@ type foundEntry struct {
 	dir   bool
 	size  int64
 	mtime time.Time
+	stamp string // the modification time as find printed it
 	rel   string
 }
 
@@ -73,7 +74,7 @@ func parseFound(out []byte) ([]foundEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		es = append(es, foundEntry{dir: f[0] == "d", size: size, mtime: t, rel: f[3]})
+		es = append(es, foundEntry{dir: f[0] == "d", size: size, mtime: t, stamp: f[2], rel: f[3]})
 	}
 	return es, sc.Err()
 }
@@ -158,11 +159,12 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 			if m[2] == "sandbox" {
 				format, sidecar = agentapi.ImageFormatSandbox, e.rel+".manifest"
 			}
-			at := e.mtime
+			at, stamp, stampPath := e.mtime, e.stamp, rel
 			if sc, ok := sidecars[sidecar]; ok {
-				at = sc.mtime
+				at, stamp, stampPath = sc.mtime, sc.stamp, agentapi.ImagesDir+"/"+sidecar
 			}
-			add(provider.StagedItem{Kind: provider.StagedImage, Path: rel, Key: "sha256:" + m[1], ImageFormat: format, Digest: "sha256:" + m[1], StagedAt: at})
+			add(provider.StagedItem{Kind: provider.StagedImage, Path: rel, Key: "sha256:" + m[1], ImageFormat: format, Digest: "sha256:" + m[1],
+				StagedAt: at, Stamp: stamp, StampPath: stampPath})
 		case stagedSidecar.MatchString(e.rel) && !e.dir:
 			m := stagedSidecar.FindStringSubmatch(e.rel)
 			if images[m[1]] {
@@ -172,7 +174,8 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 			if strings.HasPrefix(m[2], "sandbox") {
 				format = agentapi.ImageFormatSandbox
 			}
-			add(provider.StagedItem{Kind: provider.StagedSidecar, Path: rel, Key: rel, ImageFormat: format, Digest: "sha256:" + m[1], StagedAt: e.mtime})
+			add(provider.StagedItem{Kind: provider.StagedSidecar, Path: rel, Key: rel, ImageFormat: format, Digest: "sha256:" + m[1],
+				StagedAt: e.mtime, Stamp: e.stamp, StampPath: rel})
 		case stagedImageLock.MatchString(e.rel) && !e.dir:
 			// The agent's lock: never an item, never removed.
 		case stagedAsideName.MatchString(e.rel):
@@ -215,7 +218,8 @@ func (b *Batch) ListStaged(ctx context.Context) ([]provider.StagedItem, error) {
 		case files[r] == 0:
 			// Only its lock: a pruned checkpoint whose directory the agent's lock keeps. No item.
 		default:
-			add(provider.StagedItem{Kind: provider.StagedCheckpoint, Path: rel, Key: repo + "@" + rev, Repository: repo, Revision: rev, StagedAt: e.mtime})
+			add(provider.StagedItem{Kind: provider.StagedCheckpoint, Path: rel, Key: repo + "@" + rev, Repository: repo, Revision: rev,
+				StagedAt: e.mtime, Stamp: e.stamp, StampPath: rel})
 		}
 	}
 
@@ -377,7 +381,7 @@ func (b *Batch) RemoveStaged(ctx context.Context, it provider.StagedItem) error 
 			sidecar = abs + ".manifest"
 		}
 		aside := s + "/" + agentapi.ImagesDir + "/.pruned-" + strings.TrimPrefix(it.Digest, "sha256:") + "-" + nonce()
-		if err := b.underLock(ctx, s+"/"+agentapi.StagedImageLockPath(it.Digest), "mv -fT "+abs+" "+aside+" && rm -f "+sidecar); err != nil {
+		if err := b.underLock(ctx, s, it, s+"/"+agentapi.StagedImageLockPath(it.Digest), "mv -fT "+abs+" "+aside+" && rm -f "+sidecar); err != nil {
 			return err
 		}
 		return b.removeAside(ctx, aside)
@@ -406,13 +410,15 @@ func (b *Batch) RemoveStaged(ctx context.Context, it provider.StagedItem) error 
 		if len(victims) == 0 {
 			return nil
 		}
-		return b.underLock(ctx, abs+"/"+agentapi.CheckpointLockName, "rm -rf "+strings.Join(victims, " "))
+		return b.underLock(ctx, s, it, abs+"/"+agentapi.CheckpointLockName, "rm -rf "+strings.Join(victims, " "))
 	case provider.StagedSidecar:
 		img := s + "/" + agentapi.StagedImagePath(it.Digest, it.ImageFormat)
-		err := b.underLock(ctx, s+"/"+agentapi.StagedImageLockPath(it.Digest), "test ! -e "+img+" && rm -f "+abs)
+		err := b.underLock(ctx, s, it, s+"/"+agentapi.StagedImageLockPath(it.Digest), "test ! -e "+img+" && rm -f "+abs)
 		var exit *stagedExit
 		if errors.As(err, &exit) && exit.code == 1 {
-			return fmt.Errorf("%w: its image is there now", provider.ErrStagedChanged)
+			if t, err := b.runStaging(ctx, "test -e "+img); err == nil && t.ExitCode == 0 {
+				return fmt.Errorf("%w: its image is there now", provider.ErrStagedChanged)
+			}
 		}
 		return err
 	case provider.StagedAside:
@@ -435,10 +441,18 @@ type stagedExit struct{ code int }
 
 func (e *stagedExit) Error() string { return fmt.Sprintf("exit %d", e.code) }
 
-// underLock runs line under the lock file with flock -w; a wait that runs out is ErrStagedLocked, and a file system
-// without flock support is ErrStagedNoLock. The line is run by sh -c, its words in the safe characters.
-func (b *Batch) underLock(ctx context.Context, lock, line string) error {
-	cmd := fmt.Sprintf("flock -E %d -w %d %s sh -c '%s'", stagedLockBusy, stagedLockWait, lock, line)
+// underLock runs line under the lock file with flock -w, after comparing the item's stamp (its staged-at time as
+// ListStaged printed it) with its entry's time read under the same lock: a copy staged again since, in the seconds
+// since checkStagedCopy too, is never removed. A wait that runs out is ErrStagedLocked, a file system without flock
+// support ErrStagedNoLock, and a stamp that differs, or an entry gone, ErrStagedChanged. The line is run by sh -c,
+// its words in the safe characters.
+func (b *Batch) underLock(ctx context.Context, staging string, it provider.StagedItem, lock, line string) error {
+	stampAbs, err := stampPath(staging, it)
+	if err != nil {
+		return err
+	}
+	check := fmt.Sprintf(`test "$(find %s -maxdepth 0 -printf %%T@)" = %s`, stampAbs, it.Stamp)
+	cmd := fmt.Sprintf("flock -E %d -w %d %s sh -c '%s && %s'", stagedLockBusy, stagedLockWait, lock, check, line)
 	res, err := b.runStaging(ctx, cmd)
 	if err != nil {
 		return fmt.Errorf("remove under the agent's lock: %w", err)
@@ -451,7 +465,44 @@ func (b *Batch) underLock(ctx context.Context, lock, line string) error {
 	case bytes.Contains(res.Stderr, []byte("Function not implemented")), bytes.Contains(res.Stderr, []byte("Operation not supported")):
 		return provider.ErrStagedNoLock
 	}
+	if t, found, err := b.stagedStamp(ctx, stampAbs); err == nil && (!found || t != it.Stamp) {
+		return fmt.Errorf("%w: its time under the lock is not the one listed", provider.ErrStagedChanged)
+	}
 	return &stagedExit{code: res.ExitCode}
+}
+
+// stampForm is find's %T@: seconds since the epoch, with a fraction.
+var stampForm = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+
+// stampPath is the absolute path of the entry an item's stamp is the time of: the item itself, or an image's record.
+func stampPath(staging string, it provider.StagedItem) (string, error) {
+	if !stampForm.MatchString(it.Stamp) {
+		return "", fmt.Errorf("%w: the item's stamp", provider.ErrInvalidRequest)
+	}
+	ok := it.StampPath == it.Path
+	if it.Kind == provider.StagedImage {
+		ok = ok || it.StampPath == it.Path+".sha256" || it.StampPath == it.Path+".manifest"
+	}
+	if !ok {
+		return "", fmt.Errorf("%w: the item's stamp is not of the item or its record", provider.ErrInvalidRequest)
+	}
+	return staging + "/" + it.StampPath, nil
+}
+
+// stagedStamp is one entry's modification time as find prints it; found is false when it isn't there.
+func (b *Batch) stagedStamp(ctx context.Context, abs string) (string, bool, error) {
+	res, err := b.runStaging(ctx, findLine(abs, 0, 0))
+	if err != nil {
+		return "", false, err
+	}
+	if res.ExitCode != 0 {
+		return "", false, nil
+	}
+	es, err := parseFound(res.Stdout)
+	if err != nil || len(es) != 1 {
+		return "", false, fmt.Errorf("read the item again: %d entries", len(es))
+	}
+	return es[0].stamp, true, nil
 }
 
 // removeAside makes an aside copy writable and removes it.
