@@ -20,14 +20,16 @@
 #   agent-builds/hb-agent-x86_64, hb-agent-aarch64     hack/build-agents.sh --version VERSION, so that
 #                                           each agent reports the version its host binaries do
 #   agent-builds/frpc-x86_64, frpc-aarch64             hack/fetch-frp.sh --agent-builds
-#   config/crd/, profiles/, examples/       from the commit, as git archive gives them: the CRDs, the shipped
-#                                           PlatformProfiles and the quickstart's example manifests, so an
-#                                           archive user needs no clone (issue #479)
+#   config/crd/, config/systemd/, profiles/, examples/
+#                                           from the commit, as git archive gives them: the CRDs, the example
+#                                           systemd user unit (#834), the shipped PlatformProfiles and the
+#                                           quickstart's example manifests, so an archive user needs no clone
+#                                           (issue #479)
 #
 # What it refuses (each before an archive is written):
 #   - a dirty checkout, one whose .git is a file (a worktree: Go 1.26 stamps nothing there), or OUT inside
 #     the checkout;
-#   - a commit without any file under one of COMMIT_DIRS (config/crd/, profiles/, examples/);
+#   - a commit without any file under one of COMMIT_DIRS (config/crd/, config/systemd/, profiles/, examples/);
 #   - a Go other than the pinned one;
 #   - with --tag, a tag that is missing, or that does not name this commit, or whose notes file
 #     docs/releases/TAG.md is missing or empty;
@@ -64,7 +66,7 @@ K3S_PIN_VERSION=v1.36.5+k3s1     # its line in internal/launcher/k3s-pins.txt
 FRP_VERSION=0.71.1
 HOST_BINARIES=(hpcburst hpcburst-controller hpcburst-front)
 # The commit's own directories the archive carries, each as git archive gives it, and each required.
-COMMIT_DIRS=(config/crd profiles examples)
+COMMIT_DIRS=(config/crd config/systemd profiles examples)
 
 die() { echo "release-archive.sh: $*" >&2; exit 1; }
 
