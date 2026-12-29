@@ -89,6 +89,8 @@ func TestTheServiceStackCoversTheOperatorsGaps(t *testing.T) {
 		"A stack started before `last-up.json` was kept has no record for the unit to resume",
 		"Write it with `hpcburst upgrade --manifests config/crd` on the current build, which backs up", // a backup first, and the build's CRDs
 		"with `hpcburst up`, every option and `--manifests config/crd` instead",                        // the fallback still applies the CRDs
+		"Both paths restart the front, cutting the streams in flight",                                  // so the record is written in an idle window
+		"so do it in an idle window",
 		"beta and rig-tested only",
 		"wait until its Instances and Allocations are gone",        // else the new one adopts the old Allocation
 		"`spec.endTime` later or removed, and `instances` above 0", // the same YAML ends it again at once
