@@ -14,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
+	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
+
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
@@ -57,7 +59,7 @@ func identityRecord(t *testing.T, ns, id, hex, repo, rev string) appsv1.Controll
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, _ := json.Marshal(map[string]any{"scheme": "v1", "canonical": map[string]any{"kind": "served",
+	data, _ := json.Marshal(map[string]any{"scheme": "v1", "sha256": id, "canonical": map[string]any{"kind": "served",
 		"checkpoint": map[string]string{"repository": repo, "revision": rev}, "engine": map[string]string{"image_digest": "sha256:" + hex}}})
 	return appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Data: runtime.RawExtension{Raw: data}}
 }
@@ -296,5 +298,59 @@ func TestPlan(t *testing.T) {
 	it.Item.SizeKiB = -1
 	if _, err := NewPlan([]string{"/s/a"}, nil, []PlanItem{it}); err == nil {
 		t.Error("an unsized item was planned")
+	}
+}
+
+// A live Instance's identity record is read whole: one whose hash isn't the Instance's ID, or a served one naming no
+// image, is not read; a managed one stages nothing (no not-read); one in another namespace is found.
+func TestIdentityRecordsReadWhole(t *testing.T) {
+	in := v1alpha1.Instance{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "in"}}
+	in.Spec.DeploymentID, in.Status.Phase = v1alpha1.FullDeploymentID(idOld), v1alpha1.InstanceReady
+	rec := identityRecord(t, "ns", idOld, hexOld, "org/m", revOld)
+	classify := func(r appsv1.ControllerRevision) Verdict {
+		return Classify([]Stack{{Name: "a", Instances: []v1alpha1.Instance{in}, IdentityRecords: []appsv1.ControllerRevision{r}, CurrentBuilds: map[string]bool{}}},
+			Directory{Name: "d", Items: []provider.StagedItem{checkpoint("org/m", revOld, t0)}})
+	}
+	if v := classify(rec); !v.Prunable() || v.Items[0].State != ItemInUse {
+		t.Fatalf("a good record: %v, %s", v.States, v.Items[0].State)
+	}
+	other := rec.DeepCopy()
+	other.Namespace = "hpcburst-system"
+	if v := classify(*other); !v.Prunable() || v.Items[0].State != ItemInUse {
+		t.Errorf("a record in another namespace: %v, %s; want found", v.States, v.Items[0].State)
+	}
+	bad := rec.DeepCopy()
+	bad.Data.Raw = []byte(strings.Replace(string(bad.Data.Raw), idOld, hexOld, 1))
+	if v := classify(*bad); v.Prunable() {
+		t.Error("a record whose hash isn't the Instance's ID was taken")
+	}
+	empty := rec.DeepCopy()
+	empty.Data.Raw = []byte(strings.Replace(string(empty.Data.Raw), "sha256:"+hexOld, "", 1))
+	if v := classify(*empty); v.Prunable() {
+		t.Error("a served record naming no image was taken")
+	}
+	managed := rec.DeepCopy()
+	managed.Data.Raw = []byte(strings.Replace(string(managed.Data.Raw), `"served"`, `"managed"`, 1))
+	if v := classify(*managed); !v.Prunable() {
+		t.Errorf("a managed record: %v %v, want read (a managed entry stages nothing)", v.States, v.Why)
+	}
+}
+
+// An Allocation is on a directory by its spec.providerConfigRef, the reference the Provider's controller reconciles
+// on, never by its label: a running one whose label names another Provider but whose reference names this one blocks
+// the prune; one whose reference names another Provider doesn't. It fails a rule that reads the label.
+func TestAllocationProviderByReference(t *testing.T) {
+	ref := func(a v1alpha1.Allocation, prov string) v1alpha1.Allocation {
+		a.Spec.ProviderConfigReference = &xpv2.ProviderConfigReference{Kind: v1alpha1.ProviderConfigKind, Name: prov}
+		return a
+	}
+	d := Directory{Name: "d", Providers: []ProviderRef{{Stack: 0, Provider: "p"}}, Items: []provider.StagedItem{checkpoint("org/nobody", revNew, t0)}}
+	here := ref(alloc("ns", "a-here", "u-1", "wrong-label", v1alpha1.AllocationRunning), "p")
+	if v := Classify([]Stack{{Name: "a", Allocations: []v1alpha1.Allocation{here}, CurrentBuilds: map[string]bool{}}}, d); v.Prunable() {
+		t.Errorf("a warm Allocation referencing this directory's Provider (label elsewhere): %v, want beside a fast path", v.States)
+	}
+	there := ref(alloc("ns", "a-there", "u-2", "p", v1alpha1.AllocationRunning), "other")
+	if v := Classify([]Stack{{Name: "a", Allocations: []v1alpha1.Allocation{there}, CurrentBuilds: map[string]bool{}}}, d); !v.Prunable() {
+		t.Errorf("a warm Allocation referencing another Provider (label here): %v, want read", v.States)
 	}
 }

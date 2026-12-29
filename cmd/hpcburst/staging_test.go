@@ -25,11 +25,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
+
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm/fakeslurm"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/staging"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 	pfake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider/fake"
 )
 
@@ -170,6 +173,9 @@ func stTree(w *stWorld) {
 	w.put("images/"+stHexOff+".sif.sha256", 100, recent)
 	w.put("checkpoints/org/off/"+stRevOff+"/model.safetensors", 3000, recent)
 	w.put("checkpoints/org/off/"+stRevOff+"/.hpcburst-stage.lock", 0, recent)
+	// The revision directories' own times, which a file written into them moved: the in-use one older.
+	w.plat.SetModTime(stRoot+"/checkpoints/org/use/"+stRevUse, old)
+	w.plat.SetModTime(stRoot+"/checkpoints/org/off/"+stRevOff, recent)
 	w.objs = append(w.objs, w.served("md", stHexUse, "org/use", stRevUse))
 }
 
@@ -249,6 +255,9 @@ func TestStagingConfirmReReads(t *testing.T) {
 	}
 	if !w.exists("images/" + stHexOff + ".sif") {
 		t.Error("an item that came into use was removed")
+	}
+	if code, _ := w.run(true, rep.PlanID); code != exitUsage {
+		t.Errorf("the plan whose items came into use, confirmed again: exit %d, want %d (consumed: it never removes them later)", code, exitUsage)
 	}
 }
 
@@ -347,5 +356,174 @@ func TestStagingClientSchemeRecognizes(t *testing.T) {
 	}
 	if !s.Recognizes(appsv1.SchemeGroupVersion.WithKind("ControllerRevisionList")) {
 		t.Error("the scheme doesn't recognize ControllerRevisionList")
+	}
+}
+
+// An item kept in use only by a live Instance's old deployment ID (its ModelDeployment names only the new one), read
+// through the identity record, is not removed; the item of no one is. It fails a rule that reads only the
+// ModelDeployments, and a command that drops the Instances or identity records from its read.
+func TestStagingALiveInstancesOldID(t *testing.T) {
+	w := newSTWorld(t)
+	stTree(w)
+	const oldID = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
+	in := &v1alpha1.Instance{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "in-old"}}
+	in.Spec.DeploymentID, in.Status.Phase = v1alpha1.FullDeploymentID(oldID), v1alpha1.InstanceReady
+	name, _ := v1alpha1.IdentityRecordName(oldID)
+	data, _ := json.Marshal(map[string]any{"scheme": "v1", "sha256": oldID, "canonical": map[string]any{"kind": "served",
+		"checkpoint": map[string]string{"repository": "org/off", "revision": stRevOff}, "engine": map[string]string{"image_digest": "sha256:" + stHexOff}}})
+	w.objs = append(w.objs, in, &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name,
+		Labels: map[string]string{v1alpha1.LabelRecord: v1alpha1.RecordIdentity}}, Data: k8sruntime.RawExtension{Raw: data}})
+	w.put("checkpoints/org/nobody/"+stRevUse+"/model.safetensors", 10, csNow.Add(-2*time.Hour))
+	_, rep := w.run(true, "")
+	items := dirItems(rep)
+	if items["org/off@"+stRevOff].State != "in use" || items["sha256:"+stHexOff].State != "in use" || items["org/nobody@"+stRevUse].State != "prunable" {
+		t.Fatalf("items: %+v", items)
+	}
+	code, rep2 := w.run(true, rep.PlanID)
+	if code != exitOK || len(rep2.Removed) != 1 || !w.exists("checkpoints/org/off/"+stRevOff+"/model.safetensors") || w.exists("checkpoints/org/nobody/"+stRevUse+"/model.safetensors") {
+		t.Fatalf("confirm: exit %d, removed %v", code, rep2.Removed)
+	}
+}
+
+// A Provider on the same login whose staging directory can't be resolved makes the directory not read; one on
+// another login doesn't touch it. No path outside the staging directory is printed (the state directory's path
+// included). It fails a check that refuses only on an unreadable credentials file, and one that leaks paths.
+func TestStagingUnresolvedSameLoginAndPaths(t *testing.T) {
+	w := newSTWorld(t)
+	stTree(w)
+	w.objs = append(w.objs, &v1alpha1.PlatformProfile{ObjectMeta: metav1.ObjectMeta{Name: "prof-bad"}, Spec: func() v1alpha1.PlatformProfileSpec {
+		for _, o := range w.objs {
+			if p, ok := o.(*v1alpha1.PlatformProfile); ok && p.Name == "prof-batch" {
+				s := *p.Spec.DeepCopy()
+				s.StagingDir = "$NOPE/stage"
+				return s
+			}
+		}
+		return v1alpha1.PlatformProfileSpec{}
+	}()})
+	other := filepath.Join(t.TempDir(), "creds-other")
+	b, _ := os.ReadFile(w.creds)
+	os.WriteFile(other, bytes.Replace(b, []byte("login.example.org"), []byte("other.example.org"), 1), 0o600)
+	bad := func(name, creds string) *v1alpha1.Provider {
+		return &v1alpha1.Provider{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1alpha1.ProviderSpec{
+			PlatformProfileRef: v1alpha1.ObjectReference{Name: "prof-bad"}, AllowedPartitions: []string{csPart},
+			CredentialsRef: &v1alpha1.CredentialsReference{File: creds}}}
+	}
+	w.objs = append(w.objs, bad("p-elsewhere", other))
+	code, rep := w.run(true, "")
+	if len(rep.Directories) != 1 || rep.Directories[0].States[0] != "read" || rep.PlanID == "" || code != exitStopped {
+		t.Fatalf("an unresolved Provider on another login: exit %d, %+v; want the directory read and planned, exit 3 for the unresolved one", code, rep.Directories)
+	}
+	w.objs = append(w.objs, bad("p-same", w.creds))
+	code, rep = w.run(true, "")
+	if code != exitStopped || rep.PlanID != "" || rep.Directories[0].States[0] != "not read" {
+		t.Fatalf("an unresolved Provider on the same login: exit %d, %+v", code, rep.Directories)
+	}
+	var out, errOut bytes.Buffer
+	runStaging(context.Background(), w.input(false, ""), false, &out, &errOut)
+	for _, leak := range []string{w.stateDir, w.creds, stRoot} {
+		if strings.Contains(out.String(), leak) || strings.Contains(errOut.String(), leak) {
+			t.Errorf("the output prints %s", leak)
+		}
+	}
+}
+
+// One login however its credentials file writes it: an omitted Port is ssh's 22, and a host name's case doesn't
+// matter. It fails a grouping that splits one directory into two.
+func TestStagingLoginOf(t *testing.T) {
+	a := loginOf(slurm.SSHConfig{HostName: "Login.Example.org", User: "u"})
+	b := loginOf(slurm.SSHConfig{HostName: "login.example.org", User: "u", Port: 22})
+	if a != b {
+		t.Errorf("%q and %q: one login, two keys", a, b)
+	}
+	if loginOf(slurm.SSHConfig{HostName: "login.example.org", User: "u", Port: 2222}) == b {
+		t.Error("another port is the same login")
+	}
+}
+
+// removalWatch is a batch that says when its first removal succeeded.
+type removalWatch struct {
+	stagingBatch
+	removed *bool
+}
+
+func (r removalWatch) RemoveStaged(ctx context.Context, it provider.StagedItem) error {
+	err := r.stagingBatch.RemoveStaged(ctx, it)
+	if err == nil {
+		*r.removed = true
+	}
+	return err
+}
+
+// lateClient is the stack's API, to which a Provider on the same directory and its warm Allocation are added once the
+// first removal is done: in the middle of a confirmed prune.
+type lateClient struct {
+	client.Client
+	late    []client.Object
+	removed *bool
+}
+
+func (c lateClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if p, ok := obj.(*v1alpha1.Provider); ok && *c.removed {
+		for _, o := range c.late {
+			if lp, ok := o.(*v1alpha1.Provider); ok && lp.Name == key.Name {
+				lp.DeepCopyInto(p)
+				return nil
+			}
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c lateClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if !*c.removed {
+		return nil
+	}
+	switch l := list.(type) {
+	case *v1alpha1.ProviderList:
+		for _, o := range c.late {
+			if p, ok := o.(*v1alpha1.Provider); ok {
+				l.Items = append(l.Items, *p)
+			}
+		}
+	case *v1alpha1.AllocationList:
+		for _, o := range c.late {
+			if a, ok := o.(*v1alpha1.Allocation); ok {
+				l.Items = append(l.Items, *a)
+			}
+		}
+	}
+	return nil
+}
+
+// A Provider added during a confirmed prune, on the same directory, with a warm Allocation referencing it, stops the
+// rest of the prune: the re-read before each item resolves the stack's Providers again. It fails a confirm that keeps
+// the Providers it resolved at its start.
+func TestStagingConfirmResolvesProvidersAgain(t *testing.T) {
+	w := newSTWorld(t)
+	stTree(w)
+	_, rep := w.run(true, "")
+	removed := false
+	in := w.input(true, rep.PlanID)
+	warm := w.alloc("a-warm", "u-9", "p-b", v1alpha1.AllocationRunning)
+	warm.Spec.ProviderConfigReference = &xpv2.ProviderConfigReference{Kind: v1alpha1.ProviderConfigKind, Name: "p-b"}
+	pb := &v1alpha1.Provider{ObjectMeta: metav1.ObjectMeta{Name: "p-b"}, Spec: v1alpha1.ProviderSpec{
+		PlatformProfileRef: v1alpha1.ObjectReference{Name: "prof-batch"}, AllowedPartitions: []string{csPart},
+		CredentialsRef: &v1alpha1.CredentialsReference{File: w.creds}}}
+	in.Stacks[0].Client = lateClient{Client: in.Stacks[0].Client.(client.Client), late: []client.Object{pb, warm}, removed: &removed}
+	open := in.Open
+	in.Open = func(v slurm.Validated) (stagingBatch, io.Closer, error) {
+		b, c, err := open(v)
+		return removalWatch{stagingBatch: b, removed: &removed}, c, err
+	}
+	var out, errOut bytes.Buffer
+	code := runStaging(context.Background(), in, true, &out, &errOut)
+	var rep2 stagingReport
+	json.Unmarshal(out.Bytes(), &rep2)
+	if code != exitStopped || len(rep2.Removed) != 1 || !strings.Contains(strings.Join(rep2.Skipped, " "), "ns/a-warm") {
+		t.Fatalf("a warm Allocation on a Provider added mid-prune: exit %d, removed %v, skipped %v", code, rep2.Removed, rep2.Skipped)
 	}
 }

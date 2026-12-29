@@ -109,8 +109,9 @@ func (u uses) add(key, by string) {
 	u[key] = append(u[key], by)
 }
 
-// identity is the part of an identity record's canonical object the inventory reads.
+// identity is the part of an identity record the inventory reads: its full hash and its canonical object.
 type identity struct {
+	SHA256    string `json:"sha256"`
 	Canonical struct {
 		Kind       string `json:"kind"`
 		Checkpoint struct {
@@ -158,22 +159,23 @@ func Classify(stacks []Stack, d Directory) Verdict {
 	// The live Instances, by their deployment ID's identity record: an old ID still serving after a spec change too.
 	// A live Instance whose record can't be read is a part not read: nothing can be pruned on the guess.
 	for _, st := range stacks {
-		records := map[string]*appsv1.ControllerRevision{}
+		records := map[string][]*appsv1.ControllerRevision{} // by name, in any namespace: a managed ID's is in the system's
 		for i := range st.IdentityRecords {
 			r := &st.IdentityRecords[i]
-			records[r.Namespace+"/"+r.Name] = r
+			records[r.Name] = append(records[r.Name], r)
 		}
 		for i := range st.Instances {
 			in := &st.Instances[i]
 			if in.Status.Phase == v1alpha1.InstanceEnded {
 				continue
 			}
-			name, err := v1alpha1.IdentityRecordName(string(in.Spec.DeploymentID))
-			rec := records[in.Namespace+"/"+name]
-			var id identity
-			if err != nil || rec == nil || json.Unmarshal(rec.Data.Raw, &id) != nil {
+			id, ok := identityOf(records, in)
+			switch {
+			case !ok:
 				state(StateNotRead, fmt.Sprintf("stack %s: the identity record of live Instance %s/%s was not read", st.Name, in.Namespace, in.Name))
 				continue
+			case id.Canonical.Kind == "managed":
+				continue // a managed catalog entry stages nothing on a batch platform
 			}
 			by := fmt.Sprintf("Instance %s/%s, deployment ID %s (stack %s)", in.Namespace, in.Name, displayID(string(in.Spec.DeploymentID)), st.Name)
 			images.add(id.Canonical.Engine.ImageDigest, by)
@@ -206,7 +208,9 @@ func Classify(stacks []Stack, d Directory) Verdict {
 			a := &st.Allocations[i]
 			tag := v1alpha1.JobTag(a.Namespace, a.Name, a.UID)
 			allocs.add(tag, fmt.Sprintf("Allocation %s/%s (stack %s)", a.Namespace, a.Name, st.Name))
-			if !onDir[fmt.Sprint(si)+"/"+a.Labels[v1alpha1.LabelProvider]] {
+			// Its Provider by the reference the Provider's controller reconciles on, never a label; one with no
+			// reference counts on every directory.
+			if ref := a.Spec.ProviderConfigReference; ref != nil && !onDir[fmt.Sprint(si)+"/"+ref.Name] {
 				continue
 			}
 			allocOnDir = true
@@ -318,4 +322,34 @@ func displayID(id string) string {
 		return id[:v1alpha1.DisplayIDLength]
 	}
 	return id
+}
+
+// identityOf is a live Instance's identity record, read whole: the record named for its deployment ID (in its
+// namespace, else the one other namespace that has it), whose full hash is the Instance's ID, of a known kind, and,
+// for a served ID, naming an image digest and a checkpoint. Anything else is not read: nothing is pruned on a guess.
+func identityOf(records map[string][]*appsv1.ControllerRevision, in *v1alpha1.Instance) (identity, bool) {
+	name, err := v1alpha1.IdentityRecordName(string(in.Spec.DeploymentID))
+	if err != nil {
+		return identity{}, false
+	}
+	var rec *appsv1.ControllerRevision
+	for _, r := range records[name] {
+		if r.Namespace == in.Namespace {
+			rec = r
+		}
+	}
+	if rec == nil && len(records[name]) == 1 {
+		rec = records[name][0]
+	}
+	var id identity
+	if rec == nil || json.Unmarshal(rec.Data.Raw, &id) != nil || id.SHA256 != string(in.Spec.DeploymentID) {
+		return identity{}, false
+	}
+	switch c := id.Canonical; c.Kind {
+	case "managed":
+		return id, true
+	case "served":
+		return id, c.Engine.ImageDigest != "" && c.Checkpoint.Repository != "" && c.Checkpoint.Revision != ""
+	}
+	return identity{}, false
 }

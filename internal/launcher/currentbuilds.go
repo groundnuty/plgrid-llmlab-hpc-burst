@@ -24,7 +24,12 @@ func CurrentBuilds(stateDir string) (map[string]bool, error) {
 	if st == nil {
 		return nil, errors.New("no launcher record: no host runs from this state directory")
 	}
-	dir := l.host(st.Ports).AgentBuildsDir()
+	return currentBuildsIn(l.host(st.Ports).AgentBuildsDir())
+}
+
+// currentBuildsIn hashes the builds in an agent-builds directory, a symbolic link followed as the controllers follow
+// it when they stage the build.
+func currentBuildsIn(dir string) (map[string]bool, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("the agent-builds directory: %w", err)
@@ -42,7 +47,11 @@ func CurrentBuilds(stateDir string) (map[string]bool, error) {
 		default:
 			continue
 		}
-		if !e.Type().IsRegular() {
+		fi, err := os.Stat(dir + "/" + e.Name())
+		if err != nil {
+			return nil, fmt.Errorf("build %s: %w", e.Name(), err)
+		}
+		if !fi.Mode().IsRegular() {
 			continue
 		}
 		sum, err := sha256Of(dir + "/" + e.Name())

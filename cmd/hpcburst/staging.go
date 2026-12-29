@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -146,6 +147,9 @@ func cmdStaging(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	seen := map[string]bool{}
 	for _, d := range dirs {
 		dir, err := stateDir(d)
+		if err == nil {
+			dir, err = filepath.Abs(dir) // one state directory, however it was written
+		}
 		st := stagingStack{StateDir: dir, ClientErr: err}
 		if err == nil {
 			if seen[dir] {
@@ -175,7 +179,7 @@ func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
 type stagingProvider struct {
 	stack   int
 	name    string
-	shared  bool
+	managed bool   // a managed Provider: no staging directory, kept only so a re-read knows it
 	login   string // HostName, User and Port of its credentials file; "" when its profile wasn't read
 	dir     string // login and the resolved stagingDir; "" when it wasn't resolved
 	batch   stagingBatch
@@ -187,14 +191,16 @@ type stagingProvider struct {
 func readStacks(ctx context.Context, in stagingInput) []staging.Stack {
 	out := make([]staging.Stack, len(in.Stacks))
 	for i, s := range in.Stacks {
-		st := staging.Stack{Name: s.StateDir}
+		// A stack is named by its place among the --state-dir flags, never by its path: no path outside the staging
+		// directory is printed.
+		st := staging.Stack{Name: fmt.Sprintf("#%d", i+1)}
 		out[i] = st
 		if s.ClientErr != nil || s.Client == nil {
 			err := s.ClientErr
 			if err == nil {
 				err = errors.New("no API client")
 			}
-			out[i].Err = fmt.Errorf("the API was not read: %w", err)
+			out[i].Err = fmt.Errorf("the API was not read: %s", withoutPaths(err.Error()))
 			continue
 		}
 		c := s.Client
@@ -215,15 +221,15 @@ func readStacks(ctx context.Context, in stagingInput) []staging.Stack {
 			{"accounting records", c.List(ctx, &accts, client.MatchingLabels{v1alpha1.LabelRecord: v1alpha1.RecordAccounting})},
 		} {
 			if l.err != nil && out[i].Err == nil {
-				out[i].Err = fmt.Errorf("the %s were not read: %w", l.what, l.err)
+				out[i].Err = fmt.Errorf("the %s were not read: %s", l.what, withoutPaths(l.err.Error()))
 			}
 		}
 		out[i].ModelDeployments, out[i].Instances, out[i].Allocations = mds.Items, ins.Items, as.Items
 		out[i].Providers, out[i].IdentityRecords, out[i].AccountingRecords = ps.Items, ids.Items, accts.Items
 		if s.Builds == nil {
 			out[i].CurrentBuildsError = errors.New("no state directory")
-		} else {
-			out[i].CurrentBuilds, out[i].CurrentBuildsError = s.Builds()
+		} else if out[i].CurrentBuilds, out[i].CurrentBuildsError = s.Builds(); out[i].CurrentBuildsError != nil {
+			out[i].CurrentBuildsError = errors.New(withoutPaths(out[i].CurrentBuildsError.Error()))
 		}
 	}
 	return out
@@ -231,7 +237,13 @@ func readStacks(ctx context.Context, in stagingInput) []staging.Stack {
 
 // loginOf is a Provider's login: its credentials file's HostName, User and Port. Two names of one login node, or two
 // login nodes onto one file system, are two logins (a stated limit).
-func loginOf(c slurm.SSHConfig) string { return fmt.Sprintf("%s@%s:%d", c.User, c.HostName, c.Port) }
+func loginOf(c slurm.SSHConfig) string {
+	port := c.Port
+	if port == 0 {
+		port = 22 // ssh's default, so an omitted Port and Port 22 are one login
+	}
+	return fmt.Sprintf("%s@%s:%d", c.User, strings.ToLower(c.HostName), port)
+}
 
 // resolveProviders reads each given stack's cluster Providers and resolves each to its directory: its login and its
 // resolved stagingDir. A Provider whose profile or credentials can't be read, or whose stagingDir can't be resolved,
@@ -252,13 +264,14 @@ func resolveProviders(ctx context.Context, in stagingInput, stacks []staging.Sta
 		for i := range st.Providers {
 			p := &st.Providers[i]
 			if profErr == nil && kinds[p.Spec.PlatformProfileRef.Name] == v1alpha1.PlatformManaged {
-				continue // a managed Provider has no staging directory
+				out = append(out, &stagingProvider{stack: si, name: p.Name, managed: true}) // no staging directory
+				continue
 			}
-			sp := &stagingProvider{stack: si, name: p.Name, shared: p.Spec.StagingShared}
+			sp := &stagingProvider{stack: si, name: p.Name}
 			out = append(out, sp)
 			v, err := (&slurm.ProfileReader{Reader: c}).Read(ctx, p.Name)
 			if err != nil {
-				sp.readErr = fmt.Errorf("Provider %s: its profile and credentials: %w", p.Name, err)
+				sp.readErr = fmt.Errorf("Provider %s: its profile and credentials: %s", p.Name, withoutPaths(err.Error()))
 				continue
 			}
 			sp.login = loginOf(v.SSH)
@@ -268,13 +281,13 @@ func resolveProviders(ctx context.Context, in stagingInput, stacks []staging.Sta
 			}
 			b, closer, err := in.Open(v)
 			if err != nil {
-				sp.readErr = fmt.Errorf("Provider %s: %w", p.Name, err)
+				sp.readErr = fmt.Errorf("Provider %s: %s", p.Name, withoutPaths(err.Error()))
 				continue
 			}
 			sp.batch, sp.closer = b, closer
 			paths, err := b.Paths(ctx)
 			if err != nil {
-				sp.readErr = fmt.Errorf("Provider %s: its staging directory wasn't resolved: %w", p.Name, err)
+				sp.readErr = fmt.Errorf("Provider %s: its staging directory wasn't resolved: %s", p.Name, withoutPaths(err.Error()))
 				continue
 			}
 			sp.dir = sp.login + "\x00" + paths.Staging
@@ -341,7 +354,7 @@ func directoryRead(ctx context.Context, stacks []staging.Stack, provs []*staging
 	// A Provider of a given stack that wasn't resolved may be on this directory: on its login, or on any login when
 	// its own login isn't known.
 	for _, p := range provs {
-		if p.dir == "" && (p.login == "" || p.login == d.login) {
+		if !p.managed && p.dir == "" && (p.login == "" || p.login == d.login) {
 			sd.ReadErr = fmt.Errorf("%v: it may share this directory", p.readErr)
 		}
 	}
@@ -353,12 +366,12 @@ func directoryRead(ctx context.Context, stacks []staging.Stack, provs []*staging
 		sd.Items, err = b.ListStaged(ctx)
 	}
 	if err != nil && sd.ReadErr == nil {
-		sd.ReadErr = fmt.Errorf("the listing: %w", err)
+		sd.ReadErr = fmt.Errorf("the listing: %s", withoutPaths(err.Error()))
 	}
 	jobs, err := b.QueueStates(ctx)
 	if err != nil {
 		if sd.ReadErr == nil {
-			sd.ReadErr = fmt.Errorf("the queue listing: %w", err)
+			sd.ReadErr = fmt.Errorf("the queue listing: %s", withoutPaths(err.Error()))
 		}
 	} else {
 		sd.LiveTags = map[string]bool{}
@@ -439,25 +452,29 @@ func runStaging(ctx context.Context, in stagingInput, asJSON bool, stdout, stder
 	}()
 	rep := &stagingReport{SchemaVersion: 1, Directories: []stagingDirReport{}}
 	refused := false
-	for i, st := range stacks {
+	for _, st := range stacks {
 		if st.Err != nil {
-			rep.StacksNotRead = append(rep.StacksNotRead, fmt.Sprintf("%s: %v", in.Stacks[i].StateDir, st.Err))
+			rep.StacksNotRead = append(rep.StacksNotRead, fmt.Sprintf("stack %s: %v", st.Name, st.Err))
 			refused = true
 		}
 	}
 	for _, p := range provs {
-		if p.dir == "" {
+		if !p.managed && p.dir == "" {
 			rep.Unresolved = append(rep.Unresolved, p.readErr.Error())
 			refused = true
 		}
 	}
 	if in.Provider != "" && !providerGiven(provs, in.Provider) {
+		if len(rep.StacksNotRead) > 0 {
+			printStaging(stdout, rep, asJSON, in.Prune)
+			return exitStopped // a stack not read may have it
+		}
 		fmt.Fprintf(stderr, "hpcburst staging: no given stack has a cluster Provider %q\n", in.Provider)
 		return exitUsage
 	}
 	dirs := directoriesOf(in, stacks, provs)
 	if in.Prune && in.Confirm != "" {
-		return confirmPrune(ctx, in, stacks, provs, dirs, rep, asJSON, stdout, stderr)
+		return confirmPrune(ctx, in, stacks, provs, rep, refused, asJSON, stdout, stderr)
 	}
 	var planItems []staging.PlanItem
 	for _, d := range dirs {
@@ -506,7 +523,7 @@ func onlyFastPath(v staging.Verdict) bool {
 
 func providerGiven(provs []*stagingProvider, name string) bool {
 	for _, p := range provs {
-		if p.name == name {
+		if p.name == name && !p.managed {
 			return true
 		}
 	}
@@ -524,28 +541,31 @@ func stateDirs(in stagingInput) []string {
 func providerNames(stacks []staging.Stack, provs []*stagingProvider) []string {
 	var out []string
 	for _, p := range provs {
-		out = append(out, providerRef(stacks, p))
+		if !p.managed {
+			out = append(out, providerRef(stacks, p))
+		}
 	}
 	return out
 }
 
 // confirmPrune removes the kept plan's items: leftover Allocation directories first, each item after a re-read of
-// every given stack's API, of alloc/ and of the queue, and only when it is still prunable; each removal under the
-// agent's lock, on the plan's copy. Each item done is recorded; a completed plan is consumed.
-func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, provs []*stagingProvider, dirs []*stagingDirectory,
-	rep *stagingReport, asJSON bool, stdout, stderr io.Writer) int {
+// every given stack's API, its Providers (a Provider added or changed since is resolved again), of alloc/ and of the
+// queue, and only when it is still prunable; each removal under the agent's lock, on the plan's copy. Each item done
+// is recorded; an item now in use is done for this plan, which never removes it later; a completed plan is consumed.
+func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, provs []*stagingProvider,
+	rep *stagingReport, refused, asJSON bool, stdout, stderr io.Writer) int {
 	p, err := staging.Load(in.Stacks[0].StateDir, in.Confirm)
 	if err != nil {
 		fmt.Fprintf(stderr, "hpcburst staging prune: --confirm %s: %v\n", in.Confirm, err)
 		return exitUsage
 	}
 	if !p.Matches(stateDirs(in), providerNames(stacks, provs)) {
+		if len(rep.StacksNotRead) > 0 {
+			printStaging(stdout, rep, asJSON, true)
+			return exitStopped // a stack not read: its Providers can't be compared
+		}
 		fmt.Fprintf(stderr, "hpcburst staging prune: plan %s was made for other state directories or Providers\n", in.Confirm)
 		return exitUsage
-	}
-	byKey := map[string]*stagingDirectory{}
-	for _, d := range dirs {
-		byKey[d.key] = d
 	}
 	order := make([]int, len(p.Items))
 	for i := range order {
@@ -554,21 +574,27 @@ func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, 
 	sort.SliceStable(order, func(a, b int) bool {
 		return p.Items[order[a]].Item.Kind == provider.StagedAllocation && p.Items[order[b]].Item.Kind != provider.StagedAllocation
 	})
-	failed, stopped := false, false
+	failed, stopped := false, refused
 	stoppedDir := map[string]bool{}
 	for _, i := range order {
 		pi := &p.Items[i]
 		if pi.Done || stoppedDir[pi.Directory] {
 			continue
 		}
-		d := byKey[pi.Directory]
+		// The re-read before each item: every stack's API and its Providers, alloc/ and the queue.
+		fresh := readStacks(ctx, in)
+		provs = refreshProviders(ctx, in, fresh, provs)
+		var d *stagingDirectory
+		for _, x := range directoriesOf(stagingInput{}, fresh, provs) {
+			if x.key == pi.Directory {
+				d = x
+			}
+		}
 		if d == nil {
 			rep.Skipped = append(rep.Skipped, pi.Item.Key+": its directory wasn't resolved now")
 			stopped, stoppedDir[pi.Directory] = true, true
 			continue
 		}
-		// The re-read before each item: every stack's API, alloc/ and the queue, and the item still prunable.
-		fresh := readStacks(ctx, in)
 		sd, _ := directoryRead(ctx, fresh, provs, d, true)
 		sd.Items = append(sd.Items, pi.Item)
 		v := staging.Classify(fresh, sd)
@@ -578,26 +604,27 @@ func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, 
 			continue
 		}
 		if st := v.Items[len(v.Items)-1]; st.State != staging.ItemPrunable {
+			pi.Done = true // in use now: this plan never removes it, a later one decides again
 			rep.Skipped = append(rep.Skipped, fmt.Sprintf("%s: %s now (%s)", pi.Item.Key, st.State, strings.Join(st.UsedBy, "; ")))
-			continue
-		}
-		err := d.providers[0].batch.RemoveStaged(ctx, pi.Item)
-		switch {
-		case err == nil:
-			pi.Done = true
-			rep.Removed = append(rep.Removed, pi.Item.Key)
-		case errors.Is(err, provider.ErrStagedChanged):
-			pi.Done = true // the plan's copy is gone or another: nothing of the plan's is left to remove
-			rep.Skipped = append(rep.Skipped, pi.Item.Key+": "+err.Error())
-		case errors.Is(err, provider.ErrStagedLocked):
-			rep.Skipped = append(rep.Skipped, pi.Item.Key+": an agent holds its lock (staging it now)")
-			stopped = true
-		case errors.Is(err, provider.ErrStagedNoLock):
-			rep.Skipped = append(rep.Skipped, pi.Item.Key+": the directory has no flock support, so the agent stages there without a lock: refused")
-			stopped, stoppedDir[pi.Directory] = true, true
-		default:
-			rep.Failed = append(rep.Failed, pi.Item.Key+": "+err.Error())
-			failed = true
+		} else {
+			err := d.providers[0].batch.RemoveStaged(ctx, pi.Item)
+			switch {
+			case err == nil:
+				pi.Done = true
+				rep.Removed = append(rep.Removed, pi.Item.Key)
+			case errors.Is(err, provider.ErrStagedChanged):
+				pi.Done = true // the plan's copy is gone or another: nothing of the plan's is left to remove
+				rep.Skipped = append(rep.Skipped, pi.Item.Key+": "+withoutPaths(err.Error()))
+			case errors.Is(err, provider.ErrStagedLocked):
+				rep.Skipped = append(rep.Skipped, pi.Item.Key+": an agent holds its lock (staging it now)")
+				stopped = true
+			case errors.Is(err, provider.ErrStagedNoLock):
+				rep.Skipped = append(rep.Skipped, pi.Item.Key+": the directory has no flock support, so the agent stages there without a lock: refused")
+				stopped, stoppedDir[pi.Directory] = true, true
+			default:
+				rep.Failed = append(rep.Failed, pi.Item.Key+": "+withoutPaths(err.Error()))
+				failed = true
+			}
 		}
 		if err := staging.Save(in.Stacks[0].StateDir, p); err != nil {
 			fmt.Fprintf(stderr, "hpcburst staging prune: record the plan's progress: %v\n", err)
@@ -620,6 +647,42 @@ func confirmPrune(ctx context.Context, in stagingInput, stacks []staging.Stack, 
 	}
 	return exitOK
 }
+
+// refreshProviders resolves the fresh stacks' cluster Providers again, keeping the open connection of one already
+// resolved with the same stack and name, and resolving one added since.
+func refreshProviders(ctx context.Context, in stagingInput, fresh []staging.Stack, old []*stagingProvider) []*stagingProvider {
+	byName := map[string]*stagingProvider{}
+	for _, p := range old {
+		byName[fmt.Sprint(p.stack)+"/"+p.name] = p
+	}
+	var keep []*stagingProvider
+	added := false
+	for si, st := range fresh {
+		for i := range st.Providers {
+			if p := byName[fmt.Sprint(si)+"/"+st.Providers[i].Name]; p != nil && (p.dir != "" || p.managed) {
+				keep = append(keep, p)
+			} else {
+				added = true
+			}
+		}
+	}
+	if !added {
+		return keep
+	}
+	// A Provider added or unresolved: resolve them all again (managed ones are skipped there), reusing nothing.
+	for _, p := range old {
+		if p.closer != nil {
+			_ = p.closer.Close()
+		}
+	}
+	return resolveProviders(ctx, in, fresh)
+}
+
+// absPath is an absolute path in an error's text, which the report never prints (HBEP-11, What is staged, Output).
+var absPath = regexp.MustCompile(`(^|[\s'"(=:])/[^\s'"():,]+`)
+
+// withoutPaths is an error's text with every absolute path replaced by <path>.
+func withoutPaths(s string) string { return absPath.ReplaceAllString(s, "${1}<path>") }
 
 func joinStates(ss []staging.State) string {
 	var out []string
