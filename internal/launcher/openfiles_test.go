@@ -842,3 +842,19 @@ func TestUpStartsTheControllersAndWarnsOnALowHardLimit(t *testing.T) {
 		})
 	}
 }
+
+// A rejected keys file is one more degraded cause: named after the others, whole, and the usage sink's own words
+// survive beside it, since a cause never holds the separator "; ".
+func TestTheRejectedKeysFileIsADegradedCauseOfItsOwn(t *testing.T) {
+	var e EntryHealth
+	e.addDegraded(DegradedKeysRejected)
+	e.addDegraded(DegradedUsage)
+	if want := DegradedUsage + "; " + DegradedKeysRejected; e.Degraded != want {
+		t.Errorf("degraded %q, want %q", e.Degraded, want)
+	}
+	for _, c := range degradedOrder {
+		if strings.Contains(c, "; ") {
+			t.Errorf("the cause %q holds the separator", c)
+		}
+	}
+}
