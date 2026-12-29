@@ -66,12 +66,14 @@ func (r *liveRun) ServingWindow(ctx context.Context, p Plan) (ServingWindowObs, 
 	})
 	seen := time.Now()
 	// The record is a status write of its own, before the pass sets its conditions and status.servingWindow: both are read once that pass has
-	// written them, or after two passes, whatever they say then.
+	// written them, or after two passes, whatever they say then. Each read replaces all three values, so they always come from one object: an end
+	// read before the ending pass is never paired with that pass's WindowEnded (the Gemini Carbon round's major).
 	r.swUntil(ServingWindowEndSlack, func() bool {
 		md, err := r.opDeployment()
 		if err != nil {
 			return false
 		}
+		o.ProgressingStatus, o.ProgressingReason, o.EndAfter = "", "", time.Time{}
 		if c := apimeta.FindStatusCondition(md.Status.Conditions, v1alpha1.ConditionProgressing); c != nil {
 			o.ProgressingStatus, o.ProgressingReason = string(c.Status), c.Reason
 		}

@@ -179,7 +179,7 @@ var operatorCommandsFaults = []string{"check-fails", "check-not-run", "serving-s
 // servingWindowFaults are the serving-window row's failing faults (#834; internal/alpha, servingwindow_dry_test.go's swDryCases): a fault per wrong
 // result of the window and per forbidden verification.
 var servingWindowFaults = []string{"no-window", "end-time-set", "not-ready", "chat-at-ready-fails", "late-chat-unanswered", "late-chat-early", "late-chat-after-end",
-	"no-start", "start-not-ready", "end-not-window", "no-latest-end", "ended-by-lease", "end-moved", "not-ended", "ended-reason-endtime", "ended-early", "ended-late",
+	"no-start", "start-not-ready", "end-not-window", "no-latest-end", "ended-by-lease", "end-moved", "end-not-kept", "not-ended", "ended-reason-endtime", "ended-early", "ended-late",
 	"progressing-ended", "second-instance", "second-allocation", "job-lingers", "kubeconfig", "after-unsafe", "after-unmatched", "reopen-not-applied", "reopen-unnamed",
 	"few-passes", "allocation-after-reopen", "instance-after-reopen", "job-after-reopen", "end-dropped", "reopened", "refused-none", "refused-twice", "refused-no-object",
 	"raised-unread", "raised-fell", "unsafe-after-reopen", "untagged"}

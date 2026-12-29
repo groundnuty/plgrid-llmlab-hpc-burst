@@ -28,6 +28,7 @@ var swDryCases = []dryCase{
 	{"no-latest-end", "status.servingWindow.latestEnd was not written while the Instance served"},
 	{"ended-by-lease", "the window's end is not before its latestEnd (the drain start)"},
 	{"end-moved", "the end the ending pass wrote is 1m0s off the end written while the Instance served"},
+	{"end-not-kept", "status.servingWindow.end was not kept after the window's end"},
 	{"not-ended", "status.ended was not recorded after the window's end"},
 	{"ended-reason-endtime", `status.ended's reason is "EndTime", want ServingWindow`},
 	{"ended-early", "the end was recorded 1s before the window's end"},
@@ -122,6 +123,8 @@ func (d *drySteps) ServingWindow(_ context.Context, p Plan) (ServingWindowObs, e
 		o.Serving.LatestEnd = end // the lease's drain start, not the window, is the end
 	case d.fault("end-moved"):
 		o.EndAfter = end.Add(time.Minute)
+	case d.fault("end-not-kept"):
+		o.EndAfter = time.Time{}
 	case d.fault("not-ended"):
 		o.EndedAt, o.EndedReason = time.Time{}, ""
 	case d.fault("ended-reason-endtime"):
