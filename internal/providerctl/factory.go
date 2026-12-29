@@ -26,6 +26,9 @@ type SSHPlatformOptions struct {
 	// Clock and the listing's poll intervals.
 	Clock                      slurm.Clock
 	PollInterval, BusyInterval time.Duration
+	// StackID is the stack's id, which every submission carries in --comment (stable; slurm.Options.StackID); ""
+	// sends none.
+	StackID string
 }
 
 // SSHPlatform returns a PlatformFactory that makes, per Provider, one ssh
@@ -42,7 +45,7 @@ func SSHPlatform(o SSHPlatformOptions) PlatformFactory {
 		}
 		// Login is the user the ssh configuration names: the pending-queue read compares each job's login with it, in
 		// memory only (slurm.Batch.ReadWaiting).
-		b := slurm.NewBatch(t, v.Profile, v.Settings, slurm.Options{Clock: o.Clock, PollInterval: o.PollInterval, BusyInterval: o.BusyInterval, Login: v.SSH.User})
+		b := slurm.NewBatch(t, v.Profile, v.Settings, slurm.Options{Clock: o.Clock, PollInterval: o.PollInterval, BusyInterval: o.BusyInterval, Login: v.SSH.User, StackID: o.StackID})
 		return b, t, nil
 	}
 }

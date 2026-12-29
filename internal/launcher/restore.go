@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/relaykeeper"
 )
 
@@ -93,6 +94,16 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The stack id, checked before anything changes (stackid.go): an unreadable or malformed one refuses, and so does
+	// a backup that recorded another stack's id. A backup that recorded none (taken before the marker) changes nothing.
+	localID, err := l.readStackID()
+	if err != nil {
+		return nil, fmt.Errorf("nothing was restored: %w", err)
+	}
+	if info.StackID != "" && localID != "" && info.StackID != localID {
+		return nil, fmt.Errorf("nothing was restored: the backup %s is of the stack %s, and %s is the stack %s; restore into an empty state directory instead",
+			src, info.StackID, l.dir, localID)
+	}
 
 	// Move the current store aside rather than copy over it: a write-ahead log the later release
 	// left next to state.db would otherwise be replayed onto the restored file.
@@ -150,8 +161,20 @@ func Restore(o RestoreOptions) (*RestoreReport, error) {
 	if o.Now != nil {
 		now = o.Now
 	}
-	if err := writeRestoreRecord(l.dir, RestoreRecord{RestoredAt: now().UTC(), Backup: src}); err != nil {
+	// A recovery into a state directory without a stack id keeps the backup's, written before the record says so, so
+	// the record never claims an id the state directory lacks; a failed write is recorded as none.
+	recorded := info.StackID != ""
+	var idErr error
+	if recorded && localID == "" {
+		if idErr = l.writeStackID(info.StackID); idErr != nil {
+			recorded = false
+		}
+	}
+	if err := writeRestoreRecord(l.dir, RestoreRecord{RestoredAt: now().UTC(), Backup: src, StackIDRecorded: recorded}); err != nil {
 		return rep, fmt.Errorf("the API store is restored, but the restore record was not written, so hpcburst can-submit cannot know of the restore: %w", err)
+	}
+	if idErr != nil {
+		return rep, fmt.Errorf("the API store is restored, but the backup's stack id was not written (the restore record says none was recorded): %w", idErr)
 	}
 	logf(o.Log, "restored the store of k3s %s from %s", info.Version, src)
 	if rep.Replaced != "" {
@@ -177,6 +200,9 @@ func readBackupInfo(dir string) (backupInfo, error) {
 	}
 	if err := json.Unmarshal(b, &info); err != nil {
 		return info, fmt.Errorf("%s: %w", filepath.Join(dir, backupInfoFile), err)
+	}
+	if info.StackID != "" && !v1alpha1.ValidStackID(info.StackID) {
+		return info, fmt.Errorf("%s: its stack_id %q is not 12 lowercase hex characters", filepath.Join(dir, backupInfoFile), info.StackID)
 	}
 	if _, err := ParseVersion(info.Version); err != nil {
 		return info, fmt.Errorf("%s: %w", filepath.Join(dir, backupInfoFile), err)

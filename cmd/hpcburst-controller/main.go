@@ -80,6 +80,7 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/eventcount"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/hostdial"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/lifecycle"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 )
@@ -296,12 +297,19 @@ func run(ctx context.Context, f flags, d deps) error {
 			return fmt.Errorf("%s: %w", hubEndpointEnv, err)
 		}
 	}
+	// The stack id, which every submission carries (stable; HBEP-11, The launcher): an unreadable or malformed one
+	// refuses the start, naming the file and the fix; none at all (a controller started by hand) submits unmarked jobs.
+	stackID, err := launcher.ReadStackID(f.host.StateDir)
+	if err != nil {
+		return err
+	}
 	mgr, backend, err := lifecycle.NewManager(opts)
 	if err != nil {
 		return err
 	}
 	w := wiring{cfg: cfg, providerCfg: providerCfg, host: f.host, scheme: scheme, front: front, hubEndpoint: opts.HubEndpoint, newPlatform: d.newPlatform, listen: ls.Listen, events: events, eventLog: logPub, log: ctrl.Log.WithName("hpcburst-controller").WithValues("portBase", f.host.PortBase)}
 	w.keeperSocket = f.relayKeeperSocket
+	w.stackID = stackID
 	if err := mount(mgr, w, backend); err != nil {
 		return err
 	}

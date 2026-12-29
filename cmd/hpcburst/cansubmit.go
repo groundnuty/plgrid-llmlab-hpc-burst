@@ -57,6 +57,12 @@ is another stack's, listed and not counted, when its Allocation name fits no Pro
 job whose Allocation is gone. After a restore (<state-dir>/restored.json), such a job submitted before it, or
 with no submit time, stays UNKNOWN while live; with --kubeconfig no state directory is read, so a restore cannot be
 ruled out and no job is called another stack's.
+In stable, every job the framework submits carries its stack's marker, --comment=hpcburst:<stack id> (the id in
+<state-dir>/stack-id), and a live job that matches none of the stack's Allocations is judged by it first, whatever
+its name: marked with this stack's id, it is a live job of the stack that nothing will end (UNSAFE); marked with
+another id, another stack's, listed and not counted, unless it may be from before a restore whose backup recorded no
+stack id (UNKNOWN). With this stack's id unknown (--kubeconfig, or no stack-id in the state directory), a marked job
+stays UNKNOWN; a stack-id that cannot be read is a part not read. A job with no marker follows the rules above.
 Any other name is not the framework's and is not counted.
 
 Exit codes: 0 SAFE (every deployment shut down, nothing live, every part read), 1 UNSAFE (something can submit
@@ -146,6 +152,13 @@ type canSubmitInput struct {
 	// unmatched tag-shaped job that a restore could have orphaned UNKNOWN.
 	Restore    *launcher.RestoreRecord
 	RestoreErr error
+	// StackID is the state directory's stack id (stable; launcher.ReadStackID): "" with --kubeconfig, which reads no
+	// state directory, and when the state directory has none. StackIDErr says why it could not be read: a part not
+	// read. With no id, a live job marked with any stack id stays UNKNOWN.
+	StackID    string
+	StackIDErr error
+	// NoStateDir says no state directory was read (--kubeconfig), so the stack's id is unknown.
+	NoStateDir bool
 }
 
 // restoreOf is the restore record of the state directory dir, or why whether a restore happened cannot be told. An
@@ -209,9 +222,11 @@ func cmdCanSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		} else {
 			kubeconfig = filepath.Join(dir, "kubeconfig")
 			in.Restore, in.RestoreErr = restoreOf(dir)
+			in.StackID, in.StackIDErr = launcher.ReadStackID(dir)
 		}
 	} else {
 		in.Restore, in.RestoreErr = restoreOf("")
+		in.NoStateDir = true
 	}
 	if in.ClientErr == nil {
 		in.Client, in.ClientErr = canSubmitClient(kubeconfig)
@@ -305,6 +320,10 @@ type canSubmitReport struct {
 	Records canSubmitRecords `json:"records"`
 	// Restore is the store's last restore, when the state directory records one, or why that cannot be told.
 	Restore *canSubmitRestore `json:"restore,omitempty"`
+	// StackID is this stack's id, which its jobs' comments carry as hpcburst:<id> (stable); "" when it is unknown.
+	// StackIDError says why it could not be read.
+	StackID      string `json:"stackId,omitempty"`
+	StackIDError string `json:"stackIdError,omitempty"`
 }
 
 // canSubmitRestore is what the restore record says: a job submitted before RestoredAt may be an orphan of a Provider
@@ -396,9 +415,14 @@ type canSubmitProvider struct {
 	// Unmatched are the live jobs with a name of the shape of a tag that match none of the stack's Allocations and
 	// may be this stack's: each makes the verdict UNKNOWN.
 	Unmatched []canSubmitJob `json:"unmatched,omitempty"`
-	// Foreign are the live jobs with a name of the shape of a tag that match none of the stack's Allocations and whose
-	// Allocation-name part fits no Provider this stack has or has had: another stack's, listed and not counted.
+	// Foreign are the live jobs that match none of the stack's Allocations and are another stack's, listed and not
+	// counted: marked with another stack's id, or, unmarked, with a name of the shape of a tag whose Allocation-name part
+	// fits no Provider this stack has or has had.
 	Foreign []canSubmitJob `json:"foreign,omitempty"`
+	// Orphans are the live jobs marked with this stack's id that match none of its Allocations, whatever their name:
+	// live jobs of the stack that nothing will end, or whose Allocation could not be read. Each makes the verdict
+	// UNSAFE (stable).
+	Orphans []canSubmitJob `json:"orphans,omitempty"`
 	// Ignored counts the listed jobs that are neither: another name, or a tag-shaped name no longer live.
 	Ignored int `json:"ignored,omitempty"`
 }
@@ -413,6 +437,8 @@ type canSubmitJob struct {
 	ProviderPrefix string `json:"providerPrefix,omitempty"`
 	// SubmitTime is when the scheduler says the job was submitted, when the listing gives it.
 	SubmitTime *time.Time `json:"submitTime,omitempty"`
+	// Stack is the stack id the job's comment names (hpcburst:<id>), "" for a job with no marker.
+	Stack string `json:"stack,omitempty"`
 	// Allocation is the matched Allocation, namespace/name.
 	Allocation string `json:"allocation,omitempty"`
 }
@@ -702,6 +728,21 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 		at := in.Restore.RestoredAt.UTC()
 		r.Restore = &canSubmitRestore{RestoredAt: &at}
 	}
+	r.StackID = in.StackID
+	if in.StackIDErr != nil {
+		r.StackIDError = in.StackIDErr.Error()
+		notRead("the stack id could not be read: %v", in.StackIDErr)
+	}
+	// ownIDUnknown says why this stack's id is unknown, "" when it is known: a job marked with any id then stays UNKNOWN.
+	ownIDUnknown := ""
+	switch {
+	case in.StackIDErr != nil:
+		ownIDUnknown = "the stack id could not be read"
+	case in.NoStateDir:
+		ownIDUnknown = "no state directory was read (--kubeconfig)"
+	case in.StackID == "":
+		ownIDUnknown = "the state directory has no stack id"
+	}
 	// fitting is the first of this stack's Providers that a name part fits, current ones before recorded ones.
 	fitting := func(n string) (string, string) {
 		names := make([]string, 0, len(known))
@@ -745,6 +786,32 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 				cp.Jobs = append(cp.Jobs, cj)
 				if cj.Live {
 					unsafe("job %s %s of Allocation %s is live on Provider %s (state %s)", j.ID, j.Name, a, p.Name, strings.Join(cj.State, ","))
+				}
+				continue
+			}
+			// The stack's marker first, whatever the job's name and whether or not the Allocations were read (stable;
+			// HBEP-11, Can anything still submit, The stack's marker).
+			if id, marked := v1alpha1.StackIDOfComment(j.Comment); marked && cj.Live {
+				cj.Stack = id
+				switch {
+				case ownIDUnknown != "":
+					cp.Unmatched = append(cp.Unmatched, cj)
+					notRead("job %s %s on Provider %s is live, marked with the stack id %s, and matches none of the stack's Allocations; this stack's own id is unknown (%s), so whose it is cannot be told",
+						j.ID, j.Name, p.Name, id, ownIDUnknown)
+				case id == in.StackID:
+					cp.Orphans = append(cp.Orphans, cj)
+					unsafe("job %s %s on Provider %s is live, marked as this stack's (%s), and matches none of the stack's Allocations: a live job of the stack that nothing will end, or one whose Allocation could not be read (state %s)",
+						j.ID, j.Name, p.Name, id, strings.Join(cj.State, ","))
+				case in.RestoreErr != nil:
+					cp.Unmatched = append(cp.Unmatched, cj)
+					notRead("job %s %s on Provider %s is live, marked with another stack's id (%s), and whether a restore could have left it to this stack cannot be told: %v",
+						j.ID, j.Name, p.Name, id, in.RestoreErr)
+				case in.Restore != nil && !in.Restore.StackIDRecorded && submittedBeforeRestore(j, in.Restore):
+					cp.Unmatched = append(cp.Unmatched, cj)
+					notRead("job %s %s on Provider %s is live, marked with another stack's id (%s): the store was restored at %s from a backup that recorded no stack id, and the job is from before it, so it may be this stack's",
+						j.ID, j.Name, p.Name, id, in.Restore.RestoredAt.UTC().Format(time.RFC3339))
+				default:
+					cp.Foreign = append(cp.Foreign, cj)
 				}
 				continue
 			}
@@ -792,6 +859,7 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 		sortJobs(cp.Jobs)
 		sortJobs(cp.Unmatched)
 		sortJobs(cp.Foreign)
+		sortJobs(cp.Orphans)
 		r.Providers = append(r.Providers, cp)
 	}
 	return finishCanSubmit(r, unknown)
@@ -907,15 +975,22 @@ func printCanSubmit(w io.Writer, r *canSubmitReport) {
 					live++
 				}
 			}
-			fmt.Fprintf(w, "  %s (cluster): queue read, %d job(s) listed, %d of the stack (%d live), %d tag-shaped live and unmatched, %d of another stack, %d ignored\n",
-				p.Name, p.Listed, len(p.Jobs), live, len(p.Unmatched), len(p.Foreign), p.Ignored)
+			fmt.Fprintf(w, "  %s (cluster): queue read, %d job(s) listed, %d of the stack (%d live), %d live marked as the stack's and unmatched, %d live and unmatched of unknown stack, %d of another stack, %d ignored\n",
+				p.Name, p.Listed, len(p.Jobs), live, len(p.Orphans), len(p.Unmatched), len(p.Foreign), p.Ignored)
 			for _, j := range p.Jobs {
 				fmt.Fprintf(w, "    job %s %s: %s, %s (Allocation %s)\n", j.ID, j.Name, strings.Join(j.State, ","), liveText(j.Live), j.Allocation)
+			}
+			for _, j := range p.Orphans {
+				fmt.Fprintf(w, "    ORPHAN job %s %s: %s (marked as this stack's, matches no Allocation)\n", j.ID, j.Name, strings.Join(j.State, ","))
 			}
 			for _, j := range p.Unmatched {
 				fmt.Fprintf(w, "    UNMATCHED job %s %s: %s\n", j.ID, j.Name, strings.Join(j.State, ","))
 			}
 			for _, j := range p.Foreign {
+				if j.Stack != "" {
+					fmt.Fprintf(w, "    another stack's job %s %s: %s (marked as the stack %s, not counted)\n", j.ID, j.Name, strings.Join(j.State, ","), j.Stack)
+					continue
+				}
 				fmt.Fprintf(w, "    another stack's job %s %s: %s (its Allocation name fits no Provider of this stack: Provider %s…, not counted)\n", j.ID, j.Name, strings.Join(j.State, ","), j.ProviderPrefix)
 			}
 		}

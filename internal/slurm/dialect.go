@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
@@ -30,6 +31,9 @@ func checkJobID(id string) error {
 // submission is one sbatch call, after the request has been checked.
 type submission struct {
 	tag, partition, account string
+	// stackID is the stack's id (Options.StackID): sent as --comment=hpcburst:<id> when set, and no flag at all when
+	// "" (stable; HBEP-4, The Slurm dialect).
+	stackID string
 	// qos is the job's QOS, sent as --qos: the Provider's qos, or the one the
 	// partition's qosByGpus chooses for the GPU count (v1alpha1.QOSForGPUs); ""
 	// sends no flag at all.
@@ -115,7 +119,11 @@ func submitLine(s submission) (string, error) {
 // submitWords are submitLine's words, before they are quoted into a line;
 // estimateLine builds on them.
 func submitWords(s submission) []string {
-	w := []string{"sbatch", "--parsable", "--job-name=" + s.tag, "--no-requeue"}
+	w := []string{"sbatch", "--parsable", "--job-name=" + s.tag}
+	if s.stackID != "" {
+		w = append(w, "--comment="+v1alpha1.StackMarker(s.stackID))
+	}
+	w = append(w, "--no-requeue")
 	if s.hold {
 		w = append(w, "--hold")
 	}

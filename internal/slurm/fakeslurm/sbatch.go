@@ -31,6 +31,9 @@ var sbatchDefs = []optDef{
 	{name: "error", value: valRequired},
 	{name: "wrap", value: valRequired},
 	{name: "constraint", value: valRequired},
+	// The stack's marker, hpcburst:<stack id> (stable; HBEP-4, The Slurm dialect): kept on the job, and given back by
+	// squeue's comment, as Slurm's queue listing gives a job's --comment.
+	{name: "comment", value: valRequired},
 }
 
 // Definite refusals, each "Batch job submission failed: <reason>". None holds a
@@ -44,6 +47,7 @@ const (
 
 type sbatchSpec struct {
 	name, partition, account, output, errPath, wrap string
+	comment                                         string
 	constraint, qos                                 string
 	minutes, cpus, nodes, gpus                      int
 	memMiB                                          int64
@@ -69,6 +73,7 @@ func parseSbatch(args []string) (sbatchSpec, error) {
 	s := sbatchSpec{nodes: 1, cpus: 1, parsable: p.has("parsable"), hold: p.has("hold"), testOnly: p.has("test-only")}
 	s.requeue = !p.has("no-requeue") // sbatch's default is the cluster's; the plugin always says
 	s.name, _ = p.get("job-name")
+	s.comment, _ = p.get("comment")
 	s.partition, _ = p.get("partition")
 	s.account, _ = p.get("account")
 	s.output, _ = p.get("output")
@@ -264,7 +269,7 @@ func (p *Platform) liveJobs(user, partition string) int {
 // register adds the job, applying the scripted step's changes.
 func (p *Platform) register(sess *Session, s sbatchSpec, now time.Time, step SubmitStep) *job {
 	j := &job{
-		id: p.nextID, name: s.name, user: sess.user, partition: s.partition, account: s.account,
+		id: p.nextID, name: s.name, comment: s.comment, user: sess.user, partition: s.partition, account: s.account,
 		timeLimit: s.minutes, cpus: s.cpus, nodes: s.nodes, gpus: s.gpus, memMiB: s.memMiB,
 		requeue: s.requeue, output: s.output, errPath: s.errPath, wrap: s.wrap,
 		constraint: s.constraint, env: sess.env,

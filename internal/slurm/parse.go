@@ -189,6 +189,20 @@ func (n noVal) minutes() time.Duration {
 }
 
 // stateList is a list of state words; a single string reads as a list of one.
+// lenientString reads a JSON string as itself and anything else (null, a number, an object) as "": a field the plugin
+// reads only to tell the framework's jobs apart, which must never fail a listing that is otherwise read.
+type lenientString string
+
+func (s *lenientString) UnmarshalJSON(b []byte) error {
+	var v string
+	if json.Unmarshal(b, &v) != nil {
+		*s = ""
+		return nil
+	}
+	*s = lenientString(v)
+	return nil
+}
+
 type stateList []string
 
 func (s *stateList) UnmarshalJSON(b []byte) error {
@@ -235,6 +249,9 @@ type queueRecord struct {
 	RawID *int64 `json:"job_id"`
 	JobID int64  `json:"-"`
 	Name  string `json:"name"`
+	// Comment is the job's comment (stable; the stack's marker). It is read leniently (lenientString), so an
+	// unexpected type gives "" and never fails the listing.
+	Comment lenientString `json:"comment"`
 	// UserName is the job's login. Only the pending-queue read uses it, compared with the Provider's own in memory
 	// (provider.WaitingOf); it is never kept.
 	UserName    string    `json:"user_name"`
