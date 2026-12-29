@@ -58,7 +58,7 @@ A service stack is a host meant to serve for weeks: started once by hand, starte
     2. Run `hpcburst can-submit` until it exits 0, SAFE ([Can anything still submit](#can-anything-still-submit-beta)). UNKNOWN, exit 3, is never SAFE.
     3. Wait until `hbk get allocations` lists none. SAFE allows an Allocation that has ended but still exists, and an Allocation's directory at the cluster, its credential included, goes only when the Allocation is gone.
     4. Run `hpcburst staging prune`, giving `--state-dir` once for every stack on that login, then `--confirm` its plan, with your human's go ([What is staged](#what-is-staged-beta)). Exit 3 means an item was refused, not read or skipped: look before you go on.
-    5. Stop the host for good: stop its unit and disable it with systemctl (its stop runs `hpcburst down`), since a unit left enabled starts the host again at the next boot; a host with no unit stops with `hpcburst down`. If `down` warns that Allocation deletions are pending (the unit's journal holds its output), run `hpcburst up --resume`, wait for them, and stop again: a state directory discarded while they are pending leaves their files at the cluster.
+    5. Stop the host for good: stop its unit and disable it, as its header says (its stop runs `hpcburst down`), since a unit left enabled starts the host again at the next boot; a host with no unit stops with `hpcburst down`. If `down` warns that Allocation deletions are pending (the unit's journal holds its output), run `hpcburst up --resume`, wait for them, and stop again: a state directory discarded while they are pending leaves their files at the cluster.
 
 ## Reading `hpcburst status`
 
