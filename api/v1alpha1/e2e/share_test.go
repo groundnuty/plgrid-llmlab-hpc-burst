@@ -1,0 +1,298 @@
+package e2e
+
+// HBEP-259's phase 1 declaration at admission (Phase 1, The declaration, Validation at admission; amended
+// 2026-12-29): a deployment with spec.share sets spec.resources with both values; neither gpu-memory-utilization nor
+// kv-cache-memory-bytes in its flags; one GPU per Instance; workersPerInstance 1 and instances at most 1;
+// overAllocation 0 and hedgeWidth 1 written explicitly ("their schema defaults, 1 and the hedge width's, are applied
+// before CEL, so a spec that omits them is refused, never silently hedged"); no servingWindow and no
+// releaseWhenUnusable. Every fixture is a user's YAML sent as written (unstructured), so the API server applies the
+// schema defaults exactly as for kubectl: a case that omits overAllocation or hedgeWidth really omits it. Each refusal
+// breaks one rule of a valid shared deployment and names that rule's message, written out here; each acceptance is a
+// value the rule must let through. That a deployment without a share is untouched by every rule is
+// unshared_golden_test.go's.
+
+import (
+	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+// sharedMDYAML is a valid deployment with a share, as a user writes it for phase 1.
+const sharedMDYAML = `
+apiVersion: hpcburst.groundnuty.github.io/v1alpha1
+kind: ModelDeployment
+metadata:
+  name: placeholder
+spec:
+  model: example-3b
+  source:
+    served:
+      checkpoint:
+        repository: example-org/example-3b
+        revision: "0123456789abcdef0123456789abcdef01234567"
+      engine:
+        name: vllm
+        version: "0.35.0"
+        imageDigest: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        image: docker.io/vllm/vllm-openai
+      flags:
+      - name: max-model-len
+        value: "32768"
+  instances: 1
+  overAllocation: 0
+  hedgeWidth: 1
+  providers:
+    names: [example-provider]
+  resources:
+    cpusPerGpu: 4
+    memPerGpu: 60Gi
+  share:
+    gpuMemory: 24Gi
+    with: [example-other]
+  workload:
+    contextTokens:
+      typical: 4096
+    outputTokens:
+      typical: 512
+    targetSessions: 4
+`
+
+// The messages of phase 1's rules, as the API server returns them.
+const (
+	msgShareServed       = "spec.share is for a served source only"
+	msgShareResources    = "a deployment with spec.share sets spec.resources with both cpusPerGpu and memPerGpu"
+	msgShareCap          = "a deployment with spec.share sets neither gpu-memory-utilization nor kv-cache-memory-bytes in its flags"
+	msgShareOneGPU       = "a deployment with spec.share has one GPU per Instance"
+	msgShareWorkers      = "a deployment with spec.share has workersPerInstance 1"
+	msgShareInstances    = "a deployment with spec.share has instances 0 or 1"
+	msgShareOverAlloc    = "a deployment with spec.share writes overAllocation: 0"
+	msgShareHedge        = "a deployment with spec.share writes hedgeWidth: 1"
+	msgShareWindow       = "a deployment with spec.share sets no servingWindow"
+	msgShareUnusable     = "a deployment with spec.share sets no retentionPolicy.releaseWhenUnusable"
+	msgShareGPUMemory    = "share.gpuMemory must be positive"
+	msgRefShareQuantity  = "share is a positive quantity of GPU memory"
+	msgUniqueWithSharing = "and share and coTenancy where set"
+)
+
+// shareCase is one edit of sharedMDYAML; want is the refusal's message, empty for an acceptance.
+type shareCase struct {
+	name string
+	edit func(t *testing.T, u *unstructured.Unstructured)
+	want string
+}
+
+// runShareCases creates sharedMDYAML with each case's edit and expects the case's verdict.
+func runShareCases(t *testing.T, cases []shareCase) {
+	t.Helper()
+	ns := newNamespace(t)
+	for _, tc := range cases {
+		verdict := "accept "
+		if tc.want != "" {
+			verdict = "refuse "
+		}
+		t.Run(verdict+tc.name, func(t *testing.T) {
+			u := fromYAML(t, sharedMDYAML, ns, uniq("shared"))
+			tc.edit(t, u)
+			err := c.Create(bg(), u)
+			if tc.want == "" {
+				must(t, err, "create a shared deployment with "+tc.name)
+				return
+			}
+			requireRefused(t, err, tc.want)
+		})
+	}
+}
+
+// unset removes a field of a manifest, by its path.
+func unset(u *unstructured.Unstructured, path ...string) {
+	unstructured.RemoveNestedField(u.Object, path...)
+}
+
+// asWritten accepts the valid shared deployment itself.
+var asWritten = shareCase{"the valid shared deployment as written", func(*testing.T, *unstructured.Unstructured) {}, ""}
+
+// Rule modeldeployments:$.spec#4: a share is for a served source.
+func TestShareIsForAServedSource(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"a share on a managed catalog entry", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, map[string]any{"managed": map[string]any{"platform": "example-managed", "catalogName": "example-3b"}}, "spec", "source")
+			unset(u, "spec", "workload")
+		}, msgShareServed},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec#5: spec.resources with both cpusPerGpu and memPerGpu.
+func TestShareNeedsResourcesWithBothValues(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"no resources", func(t *testing.T, u *unstructured.Unstructured) { unset(u, "spec", "resources") }, msgShareResources},
+		{"resources with cpusPerGpu alone", func(t *testing.T, u *unstructured.Unstructured) {
+			unset(u, "spec", "resources", "memPerGpu")
+		}, msgShareResources},
+		{"resources with memPerGpu alone", func(t *testing.T, u *unstructured.Unstructured) {
+			unset(u, "spec", "resources", "cpusPerGpu")
+		}, msgShareResources},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec#6: no cap flag; the framework sets the cap.
+func TestShareRefusesACapInTheFlags(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"gpu-memory-utilization", func(t *testing.T, u *unstructured.Unstructured) { addFlag(t, u, "gpu-memory-utilization", "0.3") }, msgShareCap},
+		{"kv-cache-memory-bytes", func(t *testing.T, u *unstructured.Unstructured) { addFlag(t, u, "kv-cache-memory-bytes", "8589934592") }, msgShareCap},
+		{"gpu_memory_utilization, the underscore spelling", func(t *testing.T, u *unstructured.Unstructured) {
+			addFlag(t, u, "gpu_memory_utilization", "0.3")
+		}, msgShareCap},
+		{"kv_cache_memory_bytes, the underscore spelling", func(t *testing.T, u *unstructured.Unstructured) {
+			addFlag(t, u, "kv_cache_memory_bytes", "8589934592")
+		}, msgShareCap},
+		{"another capacity flag, max-num-seqs", func(t *testing.T, u *unstructured.Unstructured) { addFlag(t, u, "max-num-seqs", "16") }, ""},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec#7: one GPU per Instance.
+func TestShareHasOneGPUPerInstance(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"tensor-parallel-size 2", func(t *testing.T, u *unstructured.Unstructured) { addFlag(t, u, "tensor-parallel-size", "2") }, msgShareOneGPU},
+		{"pipeline-parallel-size 4", func(t *testing.T, u *unstructured.Unstructured) { addFlag(t, u, "pipeline-parallel-size", "4") }, msgShareOneGPU},
+		{"tensor_parallel_size 2, the underscore spelling", func(t *testing.T, u *unstructured.Unstructured) {
+			addFlag(t, u, "tensor_parallel_size", "2")
+		}, msgShareOneGPU},
+		{"tensor-parallel-size 1, then 2", func(t *testing.T, u *unstructured.Unstructured) {
+			addFlag(t, u, "tensor-parallel-size", "1")
+			addFlag(t, u, "tensor-parallel-size", "2")
+		}, msgShareOneGPU},
+		{"tensor-parallel-size 1", func(t *testing.T, u *unstructured.Unstructured) { addFlag(t, u, "tensor-parallel-size", "1") }, ""},
+		{"both sizes 1", func(t *testing.T, u *unstructured.Unstructured) {
+			addFlag(t, u, "tensor-parallel-size", "1")
+			addFlag(t, u, "pipeline-parallel-size", "1")
+		}, ""},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec#8: workersPerInstance 1.
+func TestShareHasOneWorker(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"workersPerInstance 2", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, int64(2), "spec", "workersPerInstance")
+		}, msgShareWorkers},
+		{"workersPerInstance 1, written", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, int64(1), "spec", "workersPerInstance")
+		}, ""},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec#9: instances at most 1.
+func TestShareHasAtMostOneInstance(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"instances 2", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, int64(2), "spec", "instances") }, msgShareInstances},
+		{"instances 0", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, int64(0), "spec", "instances") }, ""},
+		{"instances left out, so its default 1", func(t *testing.T, u *unstructured.Unstructured) { unset(u, "spec", "instances") }, ""},
+		asWritten,
+	})
+	t.Run("refuse a scale-up of an existing shared deployment to instances 2", func(t *testing.T) {
+		u := fromYAML(t, sharedMDYAML, newNamespace(t), uniq("shared"))
+		must(t, c.Create(bg(), u), "create the shared deployment")
+		got := &unstructured.Unstructured{}
+		got.SetGroupVersionKind(u.GroupVersionKind())
+		must(t, c.Get(bg(), objKey(u), got), "read it back")
+		setField(t, got, int64(2), "spec", "instances")
+		requireRefused(t, c.Update(bg(), got), msgShareInstances)
+	})
+}
+
+// Rule modeldeployments:$.spec#10: overAllocation 0, written; its schema default, 1, is refused.
+func TestShareWritesOverAllocationZero(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"overAllocation left out, so its default 1", func(t *testing.T, u *unstructured.Unstructured) { unset(u, "spec", "overAllocation") }, msgShareOverAlloc},
+		{"overAllocation 1, written", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, int64(1), "spec", "overAllocation") }, msgShareOverAlloc},
+		asWritten,
+	})
+	t.Run("refuse a share added to a deployment created without one, with overAllocation by its default", func(t *testing.T) {
+		u := fromYAML(t, unsharedMDYAML, newNamespace(t), uniq("unshared"))
+		must(t, c.Create(bg(), u), "create an unshared deployment")
+		got := &unstructured.Unstructured{}
+		got.SetGroupVersionKind(u.GroupVersionKind())
+		must(t, c.Get(bg(), objKey(u), got), "read it back")
+		setField(t, got, map[string]any{"gpuMemory": "24Gi"}, "spec", "share")
+		setField(t, got, map[string]any{"cpusPerGpu": int64(4), "memPerGpu": "60Gi"}, "spec", "resources")
+		setField(t, got, int64(1), "spec", "hedgeWidth")
+		requireRefused(t, c.Update(bg(), got), msgShareOverAlloc)
+	})
+}
+
+// Rule modeldeployments:$.spec#11: hedgeWidth 1, written; its schema default, 2, is refused.
+func TestShareWritesHedgeWidthOne(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"hedgeWidth left out, so its default 2", func(t *testing.T, u *unstructured.Unstructured) { unset(u, "spec", "hedgeWidth") }, msgShareHedge},
+		{"hedgeWidth 2, written", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, int64(2), "spec", "hedgeWidth") }, msgShareHedge},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec#12: no servingWindow.
+func TestShareSetsNoServingWindow(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"a serving window", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, "2h", "spec", "servingWindow") }, msgShareWindow},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec#13: no releaseWhenUnusable.
+func TestShareSetsNoReleaseWhenUnusable(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"releaseWhenUnusable", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, map[string]any{"mode": "Keep", "releaseWhenUnusable": true}, "spec", "retentionPolicy")
+		}, msgShareUnusable},
+		{"releaseWhenUnusable false, written", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, map[string]any{"mode": "Keep", "releaseWhenUnusable": false}, "spec", "retentionPolicy")
+		}, ""},
+		{"a retention policy of ReleaseWhenIdle", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, map[string]any{"mode": "ReleaseWhenIdle", "idleLimit": "30m"}, "spec", "retentionPolicy")
+		}, ""},
+		asWritten,
+	})
+}
+
+// Rule modeldeployments:$.spec.share.gpuMemory#0: a positive share; and the share's own schema.
+func TestShareGPUMemoryIsPositive(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"gpuMemory 0", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, "0", "spec", "share", "gpuMemory") }, msgShareGPUMemory},
+		{"gpuMemory -1Gi", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, "-1Gi", "spec", "share", "gpuMemory") }, msgShareGPUMemory},
+		{"no gpuMemory", func(t *testing.T, u *unstructured.Unstructured) { unset(u, "spec", "share", "gpuMemory") }, "gpuMemory"},
+		{"a name twice in with", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, []any{"example-other", "example-other"}, "spec", "share", "with")
+		}, "with"},
+		{"a with name that is no object name", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, []any{"Example_Other"}, "spec", "share", "with")
+		}, "with"},
+		{"16 names in with", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, names(16), "spec", "share", "with") }, "with"},
+		{"gpuMemory 1, one byte", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, "1", "spec", "share", "gpuMemory") }, ""},
+		{"gpuMemory as an integer of bytes", func(t *testing.T, u *unstructured.Unstructured) {
+			setField(t, u, int64(25769803776), "spec", "share", "gpuMemory")
+		}, ""},
+		{"no with: the deployment runs alone, capped", func(t *testing.T, u *unstructured.Unstructured) { unset(u, "spec", "share", "with") }, ""},
+		{"15 names in with", func(t *testing.T, u *unstructured.Unstructured) { setField(t, u, names(15), "spec", "share", "with") }, ""},
+		asWritten,
+	})
+	t.Run("the share is stored as written", func(t *testing.T) {
+		u := fromYAML(t, sharedMDYAML, newNamespace(t), uniq("shared"))
+		must(t, c.Create(bg(), u), "create the shared deployment")
+		spec := storedSpec(t, u)
+		share, _, _ := unstructured.NestedMap(spec, "share")
+		requireSameJSON(t, "share", share, `{"gpuMemory": "24Gi", "with": ["example-other"]}`)
+	})
+}
+
+// names is n distinct deployment names.
+func names(n int) []any {
+	var out []any
+	for i := range n {
+		out = append(out, "example-"+string(rune('a'+i)))
+	}
+	return out
+}

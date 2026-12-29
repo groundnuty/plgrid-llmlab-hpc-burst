@@ -60,6 +60,11 @@ spec:
               ModelDeploymentSpec is what to serve: model, serving spec, number of
               instances, where, until when, and the default retention policy. HBEP-7 adds
               the lease limit and the workload.
+
+              A deployment with spec.share keeps to phase 1 of HBEP-259 (Phase 1, The declaration, Validation at admission;
+              amended 2026-12-29). Each rule below is a no-op without a share. The schema defaults of overAllocation (1) and
+              hedgeWidth (2) are applied before CEL, so a spec with a share that leaves either out is refused, never silently
+              hedged or over-allocated.
             properties:
               endTime:
                 description: |-
@@ -397,6 +402,44 @@ spec:
                 x-kubernetes-validations:
                 - message: servingWindow must be a duration of at least one minute
                   rule: duration(self) >= duration('1m')
+              share:
+                description: |-
+                  Share is the deployment's share of its Instance's GPU (beta; HBEP-259, phase 1, The declaration): the GPU memory
+                  it needs per GPU, and the ModelDeployments it shares an Allocation with. Absent, the deployment runs on whole
+                  GPUs, exactly as before. A deployment with a share sets resources with both values, no cap flag
+                  (gpu-memory-utilization or kv-cache-memory-bytes), one GPU per Instance, workersPerInstance 1, instances 0 or 1,
+                  overAllocation 0 and hedgeWidth 1 written, no servingWindow and no releaseWhenUnusable, on a served source.
+                  Sharing is not enabled in this build: the lifecycle controller refuses a deployment with a share, with Degraded
+                  reason SpecUnsupported, and provisions nothing for it. It is not a deployment-ID input.
+                properties:
+                  gpuMemory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      GPUMemory is the GPU memory the deployment's Instance needs on each of its GPUs: its weights plus the smallest
+                      KV cache it accepts, for example 24Gi. The framework is to cap its engine at it, explicitly; it is not a
+                      deployment-ID input (HBEP-3).
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                    x-kubernetes-validations:
+                    - message: share.gpuMemory must be positive
+                      rule: quantity(string(self)).isGreaterThan(quantity('0'))
+                  with:
+                    description: |-
+                      With names the ModelDeployments in this namespace the deployment shares an Allocation with, each once.
+                      Deployments that name each other form a group; a name that doesn't name this one back forms none, and the
+                      deployment then runs alone, capped at its share.
+                    items:
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    maxItems: 15
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - gpuMemory
+                type: object
               source:
                 description: |-
                   Source says what is served: a checkpoint on our engine, or a catalog
@@ -942,6 +985,50 @@ spec:
             - message: 'servingWindow can''t be added to or removed from an existing
                 deployment: create a new ModelDeployment'
               rule: has(oldSelf.servingWindow) == has(self.servingWindow)
+            - message: 'spec.share is for a served source only: a managed catalog
+                entry runs no engine of ours to cap (HBEP-259, phase 1)'
+              rule: '!has(self.share) || has(self.source.served)'
+            - message: 'a deployment with spec.share sets spec.resources with both
+                cpusPerGpu and memPerGpu: what its Instance needs inside the shared
+                job (HBEP-259, phase 1)'
+              rule: '!has(self.share) || (has(self.resources) && has(self.resources.cpusPerGpu)
+                && has(self.resources.memPerGpu))'
+            - message: 'a deployment with spec.share sets neither gpu-memory-utilization
+                nor kv-cache-memory-bytes in its flags: the framework caps its engine
+                at its share (HBEP-259, phase 1)'
+              rule: '!has(self.share) || !has(self.source.served) || !has(self.source.served.flags)
+                || !self.source.served.flags.exists(f, f.name.replace(''_'', ''-'')
+                in [''gpu-memory-utilization'', ''kv-cache-memory-bytes''])'
+            - message: 'a deployment with spec.share has one GPU per Instance: tensor-parallel-size
+                and pipeline-parallel-size are absent or 1 (HBEP-259, phase 1)'
+              rule: '!has(self.share) || !has(self.source.served) || !has(self.source.served.flags)
+                || self.source.served.flags.all(f, !(f.name.replace(''_'', ''-'')
+                in [''tensor-parallel-size'', ''pipeline-parallel-size'']) || f.value
+                == ''1'')'
+            - message: a deployment with spec.share has workersPerInstance 1 (HBEP-259,
+                phase 1)
+              rule: '!has(self.share) || !has(self.workersPerInstance) || self.workersPerInstance
+                == 1'
+            - message: a deployment with spec.share has instances 0 or 1 (HBEP-259,
+                phase 1)
+              rule: '!has(self.share) || self.instances <= 1'
+            - message: 'a deployment with spec.share writes overAllocation: 0; its
+                schema default, 1, applies before this check, so leaving it out is
+                refused (HBEP-259, phase 1)'
+              rule: '!has(self.share) || (has(self.overAllocation) && self.overAllocation
+                == 0)'
+            - message: 'a deployment with spec.share writes hedgeWidth: 1; its schema
+                default, 2, applies before this check, so leaving it out is refused
+                (HBEP-259, phase 1)'
+              rule: '!has(self.share) || (has(self.hedgeWidth) && self.hedgeWidth
+                == 1)'
+            - message: a deployment with spec.share sets no servingWindow (HBEP-259,
+                phase 1)
+              rule: '!has(self.share) || !has(self.servingWindow)'
+            - message: a deployment with spec.share sets no retentionPolicy.releaseWhenUnusable
+                (HBEP-259, phase 1)
+              rule: '!has(self.share) || !has(self.retentionPolicy) || !has(self.retentionPolicy.releaseWhenUnusable)
+                || !self.retentionPolicy.releaseWhenUnusable'
           status:
             description: ModelDeploymentStatus is the observed state of a ModelDeployment.
             properties:
@@ -1286,6 +1373,14 @@ spec:
                       - message: a capacity flag's name is 1 to 64 characters (HBEP-4,
                           Expected performance)
                         rule: self.all(k, size(k) >= 1 && size(k) <= 64)
+                    coTenancy:
+                      description: |-
+                        CoTenancy is the number of Instances on the measured Instance's GPU, itself included, when it ran with a share
+                        (HBEP-259, phase 1).
+                      format: int32
+                      maximum: 16
+                      minimum: 1
+                      type: integer
                     contextTokens:
                       description: 'ContextTokens is each request''s context: contextTokens.typical.'
                       format: int32
@@ -1337,6 +1432,18 @@ spec:
                       maximum: 1024
                       minimum: 1
                       type: integer
+                    share:
+                      description: |-
+                        Share is the GPU memory per GPU a shared Instance measured with (HBEP-259, phase 1; HBEP-4, Expected
+                        performance). Absent, the key is a whole GPU's. A key with a share matches only a shared Instance of that share
+                        and co-tenancy, compared as quantities, and a key without one only an unshared Instance.
+                      maxLength: 32
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: share is a positive quantity of GPU memory, such
+                          as 24Gi (HBEP-259, phase 1)
+                        rule: isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))
                     time:
                       description: Time is when the gate recorded the miss.
                       format: date-time
@@ -1666,6 +1773,14 @@ spec:
                       - message: a capacity flag's name is 1 to 64 characters (HBEP-4,
                           Expected performance)
                         rule: self.all(k, size(k) >= 1 && size(k) <= 64)
+                    coTenancy:
+                      description: |-
+                        CoTenancy is the number of Instances on the measured Instance's GPU, itself included, when it ran with a share
+                        (HBEP-259, phase 1).
+                      format: int32
+                      maximum: 16
+                      minimum: 1
+                      type: integer
                     contextTokens:
                       description: 'ContextTokens is each request''s context: contextTokens.typical.'
                       format: int32
@@ -1712,6 +1827,18 @@ spec:
                       maximum: 1024
                       minimum: 1
                       type: integer
+                    share:
+                      description: |-
+                        Share is the GPU memory per GPU a shared Instance measured with (HBEP-259, phase 1; HBEP-4, Expected
+                        performance). Absent, the key is a whole GPU's. A key with a share matches only a shared Instance of that share
+                        and co-tenancy, compared as quantities, and a key without one only an unshared Instance.
+                      maxLength: 32
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: share is a positive quantity of GPU memory, such
+                          as 24Gi (HBEP-259, phase 1)
+                        rule: isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))
                     suspendedTime:
                       description: SuspendedTime is when the second miss suspended
                         it.

@@ -99,7 +99,8 @@ spec:
                   ExpectedPerformance are the throughput gate's references (beta; HBEP-4,
                   Platform profile schema, Expected performance; HBEP-7, The throughput
                   gate): each one reference measurement of one serving spec on one class,
-                  keyed on its deployment ID, capacity flags and concurrent shape. With no
+                  keyed on its deployment ID, capacity flags and concurrent shape, and for a
+                  shared Instance its share and co-tenancy (HBEP-259, phase 1). With no
                   entry matching an Instance, the gate records only and never fails one.
                   At most 32 entries, HBEP-4's proposal.
                 items:
@@ -131,6 +132,14 @@ spec:
                       - message: a capacity flag's name is 1 to 64 characters (HBEP-4,
                           Expected performance)
                         rule: self.all(k, size(k) >= 1 && size(k) <= 64)
+                    coTenancy:
+                      description: |-
+                        CoTenancy is the number of Instances on the measured Instance's GPU, itself included, when it ran with a share
+                        (HBEP-259, phase 1).
+                      format: int32
+                      maximum: 16
+                      minimum: 1
+                      type: integer
                     contextTokens:
                       description: 'ContextTokens is each request''s context: contextTokens.typical.'
                       format: int32
@@ -179,6 +188,18 @@ spec:
                       maximum: 1024
                       minimum: 1
                       type: integer
+                    share:
+                      description: |-
+                        Share is the GPU memory per GPU a shared Instance measured with (HBEP-259, phase 1; HBEP-4, Expected
+                        performance). Absent, the key is a whole GPU's. A key with a share matches only a shared Instance of that share
+                        and co-tenancy, compared as quantities, and a key without one only an unshared Instance.
+                      maxLength: 32
+                      minLength: 1
+                      type: string
+                      x-kubernetes-validations:
+                      - message: share is a positive quantity of GPU memory, such
+                          as 24Gi (HBEP-259, phase 1)
+                        rule: isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))
                     source:
                       description: |-
                         Source is where its record is: an issue comment, or the reference
@@ -519,6 +540,19 @@ spec:
                       maxItems: 2
                       type: array
                       x-kubernetes-list-type: set
+                    gpuMemory:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        GPUMemory is one GPU's memory on this partition (beta; HBEP-4, Platform profile schema; HBEP-259, phase 1),
+                        for placing GPU shares before submission: an A100 is 40 GB on one platform and 80 GB on another, and the
+                        accelerator class doesn't say which. Sharing needs it: a share on a partition without it is refused. Like
+                        memPerGpu it carries no admission rule, since a rule on a quantity in a list of 256 partitions exceeds the API
+                        server's cost budget; the lifecycle controller reads it. Nothing reads it in this build, where sharing is not
+                        enabled.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
                     gpuModel:
                       description: GPUModel is the GPU model. A partition without
                         GPUs names "none".
@@ -983,12 +1017,16 @@ spec:
               rule: '!has(self.partitions) || self.partitions.all(p, !has(p.qos) ||
                 (has(self.qos) && self.qos.exists(q, q.name == p.qos)))'
             - message: expectedPerformance holds one entry per deploymentID, capacityFlags
-                and shape (sessions, contextTokens, outputTokens) (HBEP-4, Expected
-                performance)
+                and shape (sessions, contextTokens, outputTokens), and share and coTenancy
+                where set, a share compared as a quantity (HBEP-4, Expected performance;
+                HBEP-259, phase 1)
               rule: '!has(self.expectedPerformance) || self.expectedPerformance.all(a,
                 self.expectedPerformance.exists_one(b, a.deploymentID == b.deploymentID
                 && a.sessions == b.sessions && a.contextTokens == b.contextTokens
-                && a.outputTokens == b.outputTokens && a.capacityFlags == b.capacityFlags))'
+                && a.outputTokens == b.outputTokens && a.capacityFlags == b.capacityFlags
+                && has(a.share) == has(b.share) && (!has(a.share) || quantity(a.share).compareTo(quantity(b.share))
+                == 0) && has(a.coTenancy) == has(b.coTenancy) && (!has(a.coTenancy)
+                || a.coTenancy == b.coTenancy)))'
             - message: 'gateway is a managed gateway''s behaviour: only a managed
                 profile may set it (HBEP-4, The remaining groups)'
               rule: '!has(self.gateway) || self.providerKind == ''managed'''
