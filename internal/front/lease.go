@@ -219,26 +219,49 @@ func (k *leaseKeeper) run(ctx context.Context) {
 // succeeded, is a retake: it draws a new run ID first, which the write that
 // retakes the Lease carries (HBEP-5, Request path, The routing record, amended
 // 2026-12-29 for #899).
+//
+// A write that lands late is a lapse, not a hold (#899's delta review): one
+// that completes at or after its own start plus the Lease's duration, which the
+// renewTime it wrote already makes stale, or a renewal that completes at or
+// after the end of the hold it renewed, which had lapsed meanwhile on the
+// front's clock and on the API server's. Its run ID is the one before the
+// lapse, so the beat retakes at once: a new run ID, written straight away in a
+// second update, whose start gives the hold's end, and then onTake, so the
+// record follows under the new run. A retake that lands late too is not held,
+// and the next beat retakes.
 func (k *leaseKeeper) beat(ctx context.Context) {
 	start := k.clk.Now()
 	k.mu.Lock()
-	wasHeld := k.heldLocked(start)
+	wasHeld, prevUntil := k.heldLocked(start), k.until
 	if !wasHeld && k.everHeld {
 		k.runID = newRunID()
 	}
 	k.mu.Unlock()
-	now := metav1.NewMicroTime(start)
 	var err error
 	if k.cur == nil {
-		err = k.take(ctx, now)
+		err = k.take(ctx, metav1.NewMicroTime(start))
 	} else {
-		err = k.renew(ctx, now)
+		err = k.renew(ctx, metav1.NewMicroTime(start))
 	}
 	if err != nil {
-		k.lose()
-		k.ref.set(false, "")
-		k.fail(err)
+		k.failBeat(err)
 		return
+	}
+	if k.late(start, wasHeld, prevUntil) {
+		k.lose()
+		k.mu.Lock()
+		k.runID, k.everHeld = newRunID(), true
+		k.mu.Unlock()
+		wasHeld = false
+		start = k.clk.Now()
+		if err := k.renew(ctx, metav1.NewMicroTime(start)); err != nil {
+			k.failBeat(err)
+			return
+		}
+		if k.late(start, false, time.Time{}) {
+			k.ref.set(false, "")
+			return
+		}
 	}
 	k.mu.Lock()
 	k.until, k.everHeld = start.Add(leaseDurationSeconds*time.Second), true
@@ -250,6 +273,20 @@ func (k *leaseKeeper) beat(ctx context.Context) {
 	if k.onHeld != nil {
 		k.onHeld()
 	}
+}
+
+// late reports whether a take or renewal that started at start, and has just completed, landed late: at or after
+// start plus the Lease's duration, or, for a renewal of a hold (renewing), at or after that hold's end, prevUntil.
+func (k *leaseKeeper) late(start time.Time, renewing bool, prevUntil time.Time) bool {
+	done := k.clk.Now()
+	return !done.Before(start.Add(leaseDurationSeconds*time.Second)) || (renewing && !done.Before(prevUntil))
+}
+
+// failBeat ends the hold after a take or renewal that failed.
+func (k *leaseKeeper) failBeat(err error) {
+	k.lose()
+	k.ref.set(false, "")
+	k.fail(err)
 }
 
 // take reads the Lease, then creates it or updates it with the resourceVersion

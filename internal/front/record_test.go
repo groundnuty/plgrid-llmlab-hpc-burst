@@ -775,9 +775,9 @@ func TestAStalledRenewalStopsTheWriterAtTheHoldsEnd(t *testing.T) {
 	}
 	release := make(chan struct{})
 	stalled := make(chan struct{})
+	var stallOnce sync.Once
 	leases.PrependReactor("update", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
-		close(stalled)
-		<-release
+		stallOnce.Do(func() { close(stalled); <-release }) // the first renewal stalls; the retake after it does not
 		return false, nil, nil
 	})
 	h.clk.Advance(10 * time.Second)
@@ -802,8 +802,16 @@ func TestAStalledRenewalStopsTheWriterAtTheHoldsEnd(t *testing.T) {
 	if n := f.configMapWrites("update"); n != updates {
 		t.Errorf("%d updates after the hold ended, want none", n-updates)
 	}
+	// The stalled renewal lands at t0 + 32 s, after the hold it renewed ended: a lapse. The keeper retakes at once, under
+	// a new run ID, and the record is written under it.
 	close(release)
 	<-renewed
+	if err := f.outcome(); err != nil {
+		t.Fatalf("the write after the retake: %v", err)
+	}
+	if run, r := f.leaseRun(leases), f.record(); run == f.run || r.Run != run {
+		t.Errorf("after the stalled renewal landed late the Lease carries %q and the record %q, want both a new run ID (the start's was %q)", run, r.Run, f.run)
+	}
 }
 
 // A Lease lost while a write is in flight cancels that write: the beat that loses it cancels the write's context, and the
@@ -897,5 +905,194 @@ func TestTheRefreshCountsFromTheStartOfTheLastAttempt(t *testing.T) {
 	}
 	if err := f.outcome(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// leaseWriteCount counts the creates and updates of the Lease the keeper sent.
+func leaseWriteCount(leases *kubefake.Clientset) int {
+	n := 0
+	for _, a := range leases.Actions() {
+		if a.GetResource().Resource == "leases" && (a.GetVerb() == "update" || a.GetVerb() == "create") {
+			n++
+		}
+	}
+	return n
+}
+
+// slowOnce makes the next request of verb on the Lease take d on the harness's clock: the clock moves on while the API
+// server answers it.
+func slowOnce(leases *kubefake.Clientset, verb string, clk *clock.Fake, d time.Duration) {
+	var once sync.Once
+	leases.PrependReactor(verb, "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() { clk.Advance(d) })
+		return false, nil, nil
+	})
+}
+
+// #899's delta review: a renewal that lands after the end of the hold it renews is a lapse, not a renewal. The take at t0
+// holds until t0 + 30 s; the renewal sent at t0 + 21 s lands at t0 + 31 s. The keeper retakes at once with a new run ID,
+// in a second update, and the record is written under it at once (here that write fails, and its attempt is read); until
+// a write succeeds the record from before the lapse reads "not known (another run)".
+func TestARenewalThatLandsAfterTheHoldEndedIsARetake(t *testing.T) {
+	f, k, leases := keeperFix(t, true)
+	h := f.h
+	recWorld(h)
+	uid := recInstance(h, "md", "a", "p", instanceOpts{}, false, nil)
+	h.apply()
+	ctx := context.Background()
+	k.beat(ctx)
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	mapFail := &switchable{}
+	var attempted []string
+	var amu sync.Mutex
+	f.cs.PrependReactor("update", "configmaps", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		cm := a.(interface{ GetObject() runtime.Object }).GetObject().(*corev1.ConfigMap)
+		if r, err := routingrecord.Decode(cm.Data[routingrecord.DataKey]); err == nil {
+			amu.Lock()
+			attempted = append(attempted, r.Run)
+			amu.Unlock()
+		}
+		return mapFail.react(a)
+	})
+	h.clk.Advance(21 * time.Second)
+	slowOnce(leases, "update", h.clk, 10*time.Second)
+	mapFail.set(errors.New("the API server is away"))
+	writes := leaseWriteCount(leases)
+	k.beat(ctx) // sent at t0 + 21 s, lands at t0 + 31 s, after the hold ended at t0 + 30 s
+	retaken := f.leaseRun(leases)
+	if retaken == f.run {
+		t.Fatalf("after the late renewal the Lease still carries the run ID from before the lapse, %q", retaken)
+	}
+	if n := leaseWriteCount(leases) - writes; n != 2 {
+		t.Errorf("the beat wrote the Lease %d times, want 2: the late renewal, then the retake", n)
+	}
+	if err := f.outcome(); err == nil {
+		t.Fatal("the record's write after the retake succeeded, want it to fail here")
+	}
+	amu.Lock()
+	last := attempted[len(attempted)-1]
+	amu.Unlock()
+	if last != retaken {
+		t.Errorf("the write after the retake carried the run ID %q, want the retake's %q", last, retaken)
+	}
+	if rr := f.inventoryRouting(leases, h.clk.Now()); !rr.IsUnknown() || !strings.Contains(rr.String(), "another run") {
+		t.Errorf("the record from before the lapse reads %v, want not known: another run", rr)
+	}
+	mapFail.set(nil)
+	h.inst(uid).Status.Phase = v1alpha1.InstanceStarting
+	h.apply()
+	h.clk.Advance(routingrecord.Debounce)
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.record(); r.Run != retaken {
+		t.Errorf("the record carries %q, want the retake's %q", r.Run, retaken)
+	}
+	if rr := f.inventoryRouting(leases, h.clk.Now()); rr.IsUnknown() {
+		t.Errorf("the inventory reads %v after the retake's record, want it current", rr)
+	}
+}
+
+// drainChange lets the change the world's first build made fall due before the Lease is taken: it is not written, as the
+// front holds no Lease yet, so no debounce is left armed to fall due while a slow take moves the clock.
+func drainChange(f *recFix) {
+	f.t.Helper()
+	f.h.clk.Advance(routingrecord.Debounce)
+	if err := f.outcome(); !errors.Is(err, errNotHeld) {
+		f.t.Fatalf("the change before the take: %v, want no write (errNotHeld)", err)
+	}
+}
+
+// A take that takes the Lease's whole 30 s lands with its renewTime already stale: it is not held, and the retake follows
+// at once under a new run ID, with the record written under it. When the retake lands late too, the front does not hold
+// the Lease and writes nothing; the next beat retakes.
+func TestATakeOrRenewalThatTakes30SecondsIsNotHeldAndTheRetakeFollows(t *testing.T) {
+	t.Run("the retake in time", func(t *testing.T) {
+		f, k, leases := keeperFix(t, true)
+		recWorld(f.h)
+		recInstance(f.h, "md", "a", "p", instanceOpts{}, false, nil)
+		f.h.apply()
+		drainChange(f)
+		slowOnce(leases, "create", f.h.clk, 30*time.Second)
+		k.beat(context.Background())
+		run := f.leaseRun(leases)
+		if run == f.run {
+			t.Fatalf("the Lease carries the start's run ID %q after a take that landed late, want a retake's", run)
+		}
+		if n := leaseWriteCount(leases); n != 2 {
+			t.Errorf("%d writes of the Lease, want the late take and the retake", n)
+		}
+		if err := f.outcome(); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.record(); r.Run != run {
+			t.Errorf("the record carries %q, want the retake's %q", r.Run, run)
+		}
+	})
+	t.Run("the retake late too", func(t *testing.T) {
+		f, k, leases := keeperFix(t, true)
+		recWorld(f.h)
+		recInstance(f.h, "md", "a", "p", instanceOpts{}, false, nil)
+		f.h.apply()
+		drainChange(f)
+		slowOnce(leases, "create", f.h.clk, 30*time.Second)
+		slowOnce(leases, "update", f.h.clk, 30*time.Second)
+		var takes atomic.Int64
+		k.onTake = func() { takes.Add(1); f.w.taken() }
+		k.beat(context.Background())
+		if _, _, _, ok := k.heldContext(context.Background()); ok {
+			t.Fatal("the front holds the Lease after a take and a retake that both landed late")
+		}
+		if n := takes.Load(); n != 0 || f.h.router.lease.held() {
+			t.Fatalf("after a take and a retake that both landed late: %d takes told, the Lease reference held %v; want none, and not held", n, f.h.router.lease.held())
+		}
+		f.noOutcome("after a take and a retake that both landed late")
+		lateRun := f.leaseRun(leases)
+		f.h.clk.Advance(10 * time.Second)
+		k.beat(context.Background()) // the next beat retakes, in time
+		if n := takes.Load(); n != 1 {
+			t.Errorf("%d takes told after the next beat's retake, want 1", n)
+		}
+		if err := f.outcome(); err != nil {
+			t.Fatal(err)
+		}
+		run := f.leaseRun(leases)
+		if run == f.run || run == lateRun {
+			t.Errorf("the next beat's retake carries %q, want a new run ID (the start's %q, the late retake's %q)", run, f.run, lateRun)
+		}
+		if r := f.record(); r.Run != run {
+			t.Errorf("the record carries %q, want the retake's %q", r.Run, run)
+		}
+	})
+}
+
+// A renewal well inside the hold keeps the run ID, writes the Lease once, and makes no write of the record: the lapse rule
+// never redraws in healthy operation.
+func TestARenewalInsideTheHoldKeepsTheRunIDAndWritesNothingMore(t *testing.T) {
+	f, k, leases := keeperFix(t, true)
+	recWorld(f.h)
+	recInstance(f.h, "md", "a", "p", instanceOpts{}, false, nil)
+	f.h.apply()
+	k.beat(context.Background())
+	if err := f.outcome(); err != nil {
+		t.Fatal(err)
+	}
+	slowOnce(leases, "update", f.h.clk, 5*time.Second) // a renewal that takes 5 s, well inside the hold
+	for i := 1; i <= 3; i++ {
+		writes, pokes := leaseWriteCount(leases), f.pokes.Load()
+		f.h.clk.Advance(10 * time.Second)
+		k.beat(context.Background())
+		if run := f.leaseRun(leases); run != f.run {
+			t.Fatalf("renewal %d: the Lease carries %q, want the run ID kept, %q", i, run, f.run)
+		}
+		if n := leaseWriteCount(leases) - writes; n != 1 {
+			t.Errorf("renewal %d wrote the Lease %d times, want once", i, n)
+		}
+		if n := f.pokes.Load() - pokes; n != 0 {
+			t.Errorf("renewal %d made %d writes of the record fall due, want none", i, n)
+		}
+		f.noOutcome("after a renewal inside the hold")
 	}
 }
