@@ -388,6 +388,11 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 		}
 		preWarnings = ws
 	}
+	// An existing stack id that cannot be read, or is malformed, is a refusal (stackid.go); a new one is written only
+	// after the last refusal, below.
+	if _, err := l.readStackID(); err != nil {
+		return nil, fmt.Errorf("refusing to start: %w", err)
+	}
 	// Another build than the last successful start ran: up starts it, and says that this start takes no backup
 	// (HBEP-11, amended 2026-12-29, a build-only upgrade). Read before keepLastUp below writes the new digests.
 	frontBin := ""
@@ -439,6 +444,10 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	// binary is being hashed.
 	if err := checkPortsFree(ports.All()); err != nil {
 		return nil, fmt.Errorf("refusing to start: %w", err)
+	}
+	// The stack id, once nothing can refuse the start any more: a refused up writes none (stackid.go).
+	if _, err := l.ensureStackID(); err != nil {
+		return nil, err
 	}
 	// The bulk path's second certificate, for the same key, once the ports are known free, so an up
 	// refused on a port leaves none behind; the first is only read (HBEP-6, The bulk path).
