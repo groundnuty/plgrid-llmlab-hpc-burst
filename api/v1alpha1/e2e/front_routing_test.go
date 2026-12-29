@@ -106,6 +106,14 @@ func TestAnAgentMadeBeforeTheInstallReadsTheRoutingRecordAfterIt(t *testing.T) {
 	}
 	a := newAgents(t, "routing-a")[0]
 	requireAgentIdentity(t, a)
+	// The agent's own roles visible to the authorizer first, so a denial below is judged for what they hold, not for
+	// what the authorizer has not read yet; then the front's Lease denied before the routing Role exists: hpcburst-agent
+	// grants no Lease (#834), so the Role installed below is the only grant of it.
+	waitForAgentMatrix(t, a.cs, expectedAgentMatrix())
+	getFront := named{"coordination.k8s.io", "leases", routingNS, routingFront, "get", true}
+	if ok, err := askNamed(a.cs, getFront); err != nil || ok {
+		t.Fatalf("before the routing Role, the agent's get of the front's Lease: allowed %v, %v; want denied", ok, err)
+	}
 	getRecord := named{"", "configmaps", routingNS, routingRecord, "get", true}
 	waitUntil(t, a.cs, getRecord, false)
 
