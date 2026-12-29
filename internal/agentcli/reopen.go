@@ -27,6 +27,13 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 )
 
+// capacityGuardEditRefusal is the part of the capacity guard's refusal that reopen recognises it by: the validation that
+// lets an agent edit only the purpose annotation answers "an agent may edit only the purpose annotation of a
+// ModelDeployment: ..." (config/admission/capacity-guard.yaml). The guard's text and this one are kept together by
+// TestReopenRecognisesTheCapacityGuardsOwnMessage, which reads the guard's YAML: reword the message there and that test
+// fails until this text, and so the refusal reopen gives, follows it.
+const capacityGuardEditRefusal = "only the purpose annotation"
+
 // reopenView is reopen's JSON result (docs/agent-cli.md).
 type reopenView struct {
 	SchemaVersion   int    `json:"schemaVersion"`
@@ -91,7 +98,7 @@ func (rt *cli) reopen(ctx context.Context, o *options, name string, stdout, stde
 			switch {
 			case apierrors.IsConflict(err):
 				return failf(stderr, exitFail, "ModelDeployment %s/%s changed since it was read, so nothing was written; run the command again", ns, name)
-			case strings.Contains(err.Error(), "only the purpose annotation"):
+			case strings.Contains(err.Error(), capacityGuardEditRefusal):
 				return failf(stderr, exitFail, "ModelDeployment %s/%s: the write was refused: reopening needs the host's operator identity, since the capacity guard lets an agent identity (one made by hpcburst identity add) edit only a ModelDeployment's purpose annotation; run it with the host's admin kubeconfig: %v", ns, name, err)
 			}
 			return failf(stderr, exitFail, "set the reopen annotation of ModelDeployment %s/%s: %v", ns, name, err)
