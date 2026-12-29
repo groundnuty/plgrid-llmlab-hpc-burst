@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -387,6 +388,21 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 		}
 		preWarnings = ws
 	}
+	// An existing stack id that cannot be read, or is malformed, is a refusal (stackid.go); a new one is written only
+	// after the last refusal, below.
+	if _, err := l.readStackID(); err != nil {
+		return nil, fmt.Errorf("refusing to start: %w", err)
+	}
+	// Another build than the last successful start ran: up starts it, and says that this start takes no backup
+	// (HBEP-11, amended 2026-12-29, a build-only upgrade). Read before keepLastUp below writes the new digests.
+	frontBin := ""
+	if frontRun != nil {
+		frontBin = frontRun.Binary
+	}
+	if w := buildChangeWarning(l, ctrlBin, frontBin); w != "" {
+		logf(o.Log, "%s", w)
+		preWarnings = append(preWarnings, w)
+	}
 	// The same version rule holds after a stale record as after a clean stop.
 	version, err := startVersion(l, o.Version)
 	if err != nil {
@@ -428,6 +444,10 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	// binary is being hashed.
 	if err := checkPortsFree(ports.All()); err != nil {
 		return nil, fmt.Errorf("refusing to start: %w", err)
+	}
+	// The stack id, once nothing can refuse the start any more: a refused up writes none (stackid.go).
+	if _, err := l.ensureStackID(); err != nil {
+		return nil, err
 	}
 	// The bulk path's second certificate, for the same key, once the ports are known free, so an up
 	// refused on a port leaves none behind; the first is only read (HBEP-6, The bulk path).
@@ -564,7 +584,13 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	if ctrlBin != "" {
 		// Last, with the host and its controllers up: a problem with the builds is not a failed
 		// start. The host keeps running, so the operator can place the builds and run status.
-		return rep, checkBuildsAtUp(ctx, l, ports, rep)
+		err := checkBuildsAtUp(ctx, l, ports, rep)
+		// The copy of the agent builds that ran follows the check: refreshed when it passed, for the next upgrade's
+		// backup, and removed when it failed (ranbuilds.go; HBEP-11, amended 2026-12-29).
+		if w := l.ranBuildsAfterCheck(err, o.Log); w != "" {
+			rep.Warnings = append(rep.Warnings, w)
+		}
+		return rep, err
 	}
 	return rep, nil
 }
@@ -649,6 +675,14 @@ func startControllers(ctx context.Context, l layout, ports Ports, o UpOptions, s
 // checkBuildsAtUp sets rep.AgentBuilds. It returns an *AgentBuildsError when a build is missing or
 // does not match, or when the PlatformProfiles could not be read (the check did not run).
 func checkBuildsAtUp(ctx context.Context, l layout, ports Ports, rep *UpReport) error {
+	var err error
+	rep.AgentBuilds, err = checkBuilds(ctx, l, ports)
+	return err
+}
+
+// checkBuilds is the check of the builds up runs last, and an upgrade whose build changed too: the report, and an
+// *AgentBuildsError when a build is missing or does not match, or when the PlatformProfiles could not be read.
+func checkBuilds(ctx context.Context, l layout, ports Ports) (*AgentBuilds, error) {
 	dir := l.host(ports).AgentBuildsDir()
 	cfg, err := restConfig(l.kubeconfig(), ports, 30*time.Second)
 	var ab *AgentBuilds
@@ -656,14 +690,32 @@ func checkBuildsAtUp(ctx context.Context, l layout, ports Ports, rep *UpReport) 
 		ab, err = CheckAgentBuildsFor(ctx, cfg, dir, recordedRouter(l))
 	}
 	if err != nil {
-		rep.AgentBuilds = &AgentBuilds{Dir: dir, Detail: err.Error()}
-		return &AgentBuildsError{rep.AgentBuilds}
+		ab = &AgentBuilds{Dir: dir, Detail: err.Error()}
+		return ab, &AgentBuildsError{ab}
 	}
-	rep.AgentBuilds = ab
 	if len(ab.Problems) > 0 {
-		return &AgentBuildsError{ab}
+		return ab, &AgentBuildsError{ab}
 	}
-	return nil
+	return ab, nil
+}
+
+// buildChangeWarning is up's warning when the build it starts (hpcburst itself, ctrlBin and frontBin, the agent
+// builds) differs from the one last-up.json recorded, or the file records none: up never refuses it, and it takes no
+// backup. "" on a first up (no last-up.json) and when the builds are the same.
+func buildChangeWarning(l layout, ctrlBin, frontBin string) string {
+	prev, err := l.readLastUp()
+	if errors.Is(err, ErrNoLastUp) {
+		return ""
+	}
+	now, nerr := currentBuild(l, ctrlBin, frontBin)
+	if nerr != nil {
+		return fmt.Sprintf("warning: the digests of this start's build could not be read (%v), so it can't be compared with the one in %s: if it is a new build, this start takes no backup; hpcburst upgrade is the path with a rollback", nerr, LastUpFileName)
+	}
+	diff := buildChange(prev, err, now)
+	if len(diff) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("warning: this start runs another build than the last successful start kept in %s (%s): this start takes no backup; hpcburst upgrade is the path with a rollback", LastUpFileName, strings.Join(diff, ", "))
 }
 
 var errNotRunning = errors.New("no host is recorded in the state directory")

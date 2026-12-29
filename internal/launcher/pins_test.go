@@ -193,8 +193,19 @@ func TestCheckUpgradePath(t *testing.T) {
 		{"v1.35.9+k3s1", "v1.36.0+k3s1", true},  // the next minor, any patch
 	}
 	for _, c := range cases {
-		if err := checkUpgradePath(v(c.from), v(c.to)); (err == nil) != c.ok {
+		if err := checkUpgradePath(v(c.from), v(c.to), false); (err == nil) != c.ok {
 			t.Errorf("%s -> %s: err = %v, want ok=%v", c.from, c.to, err, c.ok)
 		}
+	}
+	// A changed build keeps the running release (HBEP-11, amended 2026-12-29, a build-only upgrade), and changes
+	// nothing else: a downgrade, a skipped minor and a major step are still refused, and one step up is still one.
+	for _, c := range cases {
+		ok := c.ok || c.from == c.to
+		if err := checkUpgradePath(v(c.from), v(c.to), true); (err == nil) != ok {
+			t.Errorf("%s -> %s with a changed build: err = %v, want ok=%v", c.from, c.to, err, ok)
+		}
+	}
+	if err := checkUpgradePath(v("v1.35.9+k3s1"), v("v1.35.9+k3s1"), false); err == nil || !strings.Contains(err.Error(), "nothing to upgrade") {
+		t.Errorf("the same release and build: %v, want nothing to upgrade", err)
 	}
 }

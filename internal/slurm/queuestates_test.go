@@ -168,3 +168,25 @@ func TestQueueStatesCarriesTheSubmitTime(t *testing.T) {
 		t.Fatalf("QueueStates %+v, want one job submitted at %s", got, fakeStart)
 	}
 }
+
+// The fake keeps a job's --comment and its squeue gives it back, as Slurm's queue listing does, and QueueStates
+// returns it: the stack's marker is read from the queue (stable; HBEP-4, The Slurm dialect, JSON fields).
+func TestQueueStatesReadsTheComment(t *testing.T) {
+	r := newStateRig(t)
+	sess := r.run.Session
+	for _, line := range []string{
+		"sbatch --parsable --job-name=hb-example-0123456789ab --comment=hpcburst:0123456789ab --partition=" + fakePart + " --wrap=true",
+		"sbatch --parsable --job-name=somebody-elses --partition=" + fakePart + " --wrap=true",
+	} {
+		if res, err := sess.Run(context.Background(), slurm.Command{Line: line}); err != nil || res.ExitCode != 0 {
+			t.Fatalf("%s: %v %d %s", line, err, res.ExitCode, res.Stderr)
+		}
+	}
+	got, err := r.batch.QueueStates(context.Background())
+	if err != nil || len(got) != 2 {
+		t.Fatalf("QueueStates: %+v, %v", got, err)
+	}
+	if got[0].Comment != "hpcburst:0123456789ab" || got[1].Comment != "" {
+		t.Errorf("comments %q and %q, want the marker and none", got[0].Comment, got[1].Comment)
+	}
+}
