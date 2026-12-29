@@ -168,7 +168,7 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	// copies the live builds instead, which are the new ones when they changed: said, not left to be found after a
 	// rollback.
 	ran, ranErr := l.readRanBuilds()
-	// A copy that holds no builds, or lacks one the stack needs, is no usable copy (team-lead's ruling of 29 Dec
+	// A copy that lacks a build the stack needs at the upgrade is no usable copy (team-lead's ruling of 29 Dec
 	// 2026): its backup could restore to builds missing. It is removed before the host stops, below, so that the
 	// backup copies the live builds instead.
 	dropRan := false

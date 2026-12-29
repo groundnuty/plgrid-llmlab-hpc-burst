@@ -83,13 +83,12 @@ func neededBuildNames(refs []partitionArch, router bool) []string {
 	return slices.Sorted(maps.Keys(set))
 }
 
-// ranCopyUnusable says why a copy of the agent builds that ran can't be the upgrade's backup, "" when it can: it holds
-// no builds, or lacks one the stack needs (needed), or what the stack needs can't be read (neededErr). Such a backup
-// could restore to builds missing (team-lead's ruling of 29 Dec 2026).
+// ranCopyUnusable says why a copy of the agent builds that ran can't be the upgrade's backup, "" when it can: one rule,
+// it lacks a build the stack needs at the upgrade (needed, read then), or what the stack needs can't be read
+// (neededErr). Such a backup could restore to builds missing (team-lead's ruling of 29 Dec 2026). An empty copy is no
+// case of its own: with nothing needed (no PlatformProfile partitions) it is whole, and with a cpuArch needed it lacks
+// that cpuArch's builds.
 func ranCopyUnusable(rec *ranBuildsRecord, needed []string, neededErr error) string {
-	if len(rec.AgentBuilds) == 0 {
-		return "it holds no agent builds"
-	}
 	if neededErr != nil {
 		return fmt.Sprintf("the agent builds the stack needs can't be read (%v)", neededErr)
 	}

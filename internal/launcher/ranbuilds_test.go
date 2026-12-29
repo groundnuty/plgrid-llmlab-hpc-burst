@@ -653,11 +653,12 @@ func TestRestoreKeepsTheLiveBuildsTheBackupLacks(t *testing.T) {
 	})
 }
 
-// A copy of the agent builds that ran that is empty, or lacks a build the stack needs, is no usable copy (team-lead's
-// ruling of 29 Dec 2026): its backup could restore to builds missing. The upgrade's backup takes the live builds,
-// with its warning naming why.
+// A copy of the agent builds that ran is no usable copy when it lacks a build the stack needs at the upgrade, the one
+// rule (team-lead's ruling of 29 Dec 2026): its backup could restore to builds missing, so the upgrade's backup takes
+// the live builds, with its warning naming why. An empty copy is no case of its own: unusable with a cpuArch needed,
+// whole with nothing needed.
 func TestAnEmptyOrPartialCopyIsNoUsableCopy(t *testing.T) {
-	t.Run("an empty copy", func(t *testing.T) {
+	t.Run("an empty copy, x86_64 needed", func(t *testing.T) {
 		r := newUpgradeRig(t)
 		for _, p := range []string{r.agent, r.frpc} {
 			if err := os.Remove(p); err != nil {
@@ -672,8 +673,31 @@ func TestAnEmptyOrPartialCopyIsNoUsableCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkBackupAgents(t, rep.Backup, "live", "1")
-		if !slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "can't be used (it holds no agent builds)") }) {
-			t.Errorf("the upgrade does not warn that the copy is empty: %q", rep.Warnings)
+		if !slices.ContainsFunc(rep.Warnings, func(w string) bool {
+			return strings.Contains(w, "can't be used (it lacks frpc-x86_64, hb-agent-x86_64, which the stack needs)")
+		}) {
+			t.Errorf("the upgrade does not warn that the copy lacks x86_64's builds: %q", rep.Warnings)
+		}
+	})
+	t.Run("an empty copy, nothing needed", func(t *testing.T) {
+		r := newUpgradeRig(t)
+		r.ops.needed = []string{} // no PlatformProfile partitions
+		for _, p := range []string{r.agent, r.frpc} {
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		upTail(t, r, nil)
+		writeBuildFile(t, r.agent, "agent build 1")
+		rep, err := r.upgrade(t, "", r.manifests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info := readBackupJSON(t, rep.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "ran" || len(info.AgentBuilds.Files) != 0 {
+			t.Errorf("the backup's agent builds: %+v; want the empty copy, whole since nothing is needed", info.AgentBuilds)
+		}
+		if slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "agent builds that ran") }) {
+			t.Errorf("the upgrade warned about the copy: %q", rep.Warnings)
 		}
 	})
 	t.Run("a copy that lacks an architecture's builds", func(t *testing.T) {
@@ -709,5 +733,31 @@ func TestNeededBuildNames(t *testing.T) {
 	}
 	if got := neededBuildNames(nil, true); len(got) != 0 {
 		t.Errorf("no profiles: %v, want none", got)
+	}
+}
+
+// TestUpgrade's build-only leg (cmd/hpcburst, a k3s test) at unit level: a host with no PlatformProfiles, so nothing is
+// needed, whose up ran no agent builds, so the copy of the agent builds that ran is empty; a build-only upgrade (a new
+// controller) takes that copy, from "ran", with no warning: whole, since the stack needs nothing.
+func TestBuildOnlyUpgradeOfAHostThatNeedsNoBuildsTakesItsEmptyCopy(t *testing.T) {
+	r := newUpgradeRig(t)
+	r.ops.needed = []string{}
+	for _, p := range []string{r.agent, r.frpc} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upTail(t, r, nil)
+	checkRanCopy(t, r.l, map[string]string{})
+	replaceByRename(t, r.ctl, "controller build 2")
+	rep, err := r.upgrade(t, "", r.manifests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info := readBackupJSON(t, rep.Backup); info.AgentBuilds == nil || info.AgentBuilds.From != "ran" {
+		t.Errorf("the build-only upgrade's backup.json: %+v; want the agent builds that ran", info.AgentBuilds)
+	}
+	if slices.ContainsFunc(rep.Warnings, func(w string) bool { return strings.Contains(w, "agent builds that ran") }) {
+		t.Errorf("the upgrade warned about the copy: %q", rep.Warnings)
 	}
 }
