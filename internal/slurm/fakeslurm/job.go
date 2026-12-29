@@ -61,6 +61,7 @@ type job struct {
 
 	id         int
 	name, user string
+	comment    string // --comment, which squeue gives back
 	partition  string
 	account    string
 	qos        string // the job QOS: --qos, else the cluster's default

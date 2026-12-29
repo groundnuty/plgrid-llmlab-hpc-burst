@@ -120,6 +120,11 @@ type csWorld struct {
 	// restore and restoreErr are the state directory's restore record as the command would read it.
 	restore    *launcher.RestoreRecord
 	restoreErr error
+	// stackID and stackIDErr are the state directory's stack id as the command would read it; noStateDir is
+	// --kubeconfig's case.
+	stackID    string
+	stackIDErr error
+	noStateDir bool
 	writes     int
 	onWrite    func(what string) // nil: a write fails the test
 	// ran holds, per Provider, the calls the fake cluster logged DURING the last run of the command; the test's own
@@ -200,8 +205,17 @@ const (
 // puts it in the state how says. It returns the job ID.
 func (w *csWorld) submit(prov, name string, how jobHow) int {
 	w.t.Helper()
+	return w.submitMarked(prov, name, "", how)
+}
+
+// submitMarked is submit with the job's --comment, when comment is not "".
+func (w *csWorld) submitMarked(prov, name, comment string, how jobHow) int {
+	w.t.Helper()
 	plat := w.plats[prov]
 	line := "sbatch --parsable --job-name=" + name + " --partition=" + csPart + " --wrap=true"
+	if comment != "" {
+		line += " --comment=" + comment
+	}
 	if how == jobHeld {
 		line += " --hold"
 	}
@@ -345,7 +359,8 @@ func (w *csWorld) input() canSubmitInput {
 		fresh := slurm.Options{Clock: w.clock, PollInterval: time.Nanosecond, BusyInterval: time.Nanosecond}
 		return slurm.NewBatch(r, v.Profile, v.Settings, fresh), nopCloser{}, nil
 	}
-	in := canSubmitInput{Client: c, Open: open, Now: csNow, ClientErr: w.clientErr, Restore: w.restore, RestoreErr: w.restoreErr}
+	in := canSubmitInput{Client: c, Open: open, Now: csNow, ClientErr: w.clientErr, Restore: w.restore, RestoreErr: w.restoreErr,
+		StackID: w.stackID, StackIDErr: w.stackIDErr, NoStateDir: w.noStateDir}
 	return in
 }
 
@@ -1778,4 +1793,64 @@ func TestCanSubmitARecordedEndStaysShutDown(t *testing.T) {
 	reopened := ended()
 	reopened.Annotations = map[string]string{v1alpha1.AnnotationReopen: recorded.UTC().Format(time.RFC3339)}
 	flip(t, jobEnded, func(w *csWorld, _ string) { w.add(reopened) }, csNs1+"/md-recorded can submit until "+soon.UTC().Format(time.RFC3339))
+}
+
+// The stack's marker comes first, whatever the job's name (stable; HBEP-11, Can anything still submit, The stack's
+// marker): a live job marked with this stack's id that matches none of its Allocations is a live job of the stack
+// (UNSAFE), even when a site shortened its name out of the tag's shape; one marked with another id is another stack's
+// (not counted), even with a tag-shaped name that would otherwise be UNKNOWN; and with this stack's id unknown, a
+// marked job stays UNKNOWN, never another stack's.
+func TestCanSubmitJudgesAMarkedJobByItsMarkerFirst(t *testing.T) {
+	const ours, theirs = "0123456789ab", "ba9876543210"
+	shortened := "hb-p-main-zz9zz" // a site's job_submit cut the tag's hex suffix: no tag shape left
+	tagShaped := v1alpha1.JobTag(csNs2, csMaybeOurs, "uid-not-ours")
+	for _, c := range []struct {
+		name, job, comment string
+		set                func(w *csWorld)
+		exit               int
+		verdict            string
+		list               string // orphans, foreign or unmatched
+	}{
+		{"ours, its name shortened out of the tag's shape", shortened, v1alpha1.StackMarker(ours), func(w *csWorld) { w.stackID = ours }, 1, verdictUnsafe, "orphans"},
+		{"ours, tag-shaped", tagShaped, v1alpha1.StackMarker(ours), func(w *csWorld) { w.stackID = ours }, 1, verdictUnsafe, "orphans"},
+		{"another stack's, tag-shaped", tagShaped, v1alpha1.StackMarker(theirs), func(w *csWorld) { w.stackID = ours }, 0, verdictSafe, "foreign"},
+		{"another stack's, before a restore whose backup recorded no id", tagShaped, v1alpha1.StackMarker(theirs), func(w *csWorld) {
+			w.stackID = ours
+			w.restore = &launcher.RestoreRecord{RestoredAt: csNow.Add(time.Hour), Backup: "b", StackIDRecorded: false}
+		}, 3, verdictUnknown, "unmatched"},
+		{"another stack's, after a restore whose backup recorded an id", tagShaped, v1alpha1.StackMarker(theirs), func(w *csWorld) {
+			w.stackID = ours
+			w.restore = &launcher.RestoreRecord{RestoredAt: csNow.Add(time.Hour), Backup: "b", StackIDRecorded: true}
+		}, 0, verdictSafe, "foreign"},
+		{"this stack's id absent", tagShaped, v1alpha1.StackMarker(theirs), func(w *csWorld) {}, 3, verdictUnknown, "unmatched"},
+		{"--kubeconfig", shortened, v1alpha1.StackMarker(ours), func(w *csWorld) { w.noStateDir = true }, 3, verdictUnknown, "unmatched"},
+		{"this stack's id unreadable", tagShaped, v1alpha1.StackMarker(theirs), func(w *csWorld) { w.stackIDErr = errors.New("permission denied") }, 3, verdictUnknown, "unmatched"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, _ := csBase(t, jobEnded)
+			c.set(w)
+			w.submitMarked(csMain, c.job, c.comment, jobRunning)
+			r := w.run()
+			r.wantExit(t, c.exit, c.verdict)
+			p := r.provider(csMain)
+			lists := map[string][]canSubmitJob{"orphans": p.Orphans, "foreign": p.Foreign, "unmatched": p.Unmatched}
+			if got := lists[c.list]; len(got) != 1 || got[0].Name != c.job || got[0].Stack == "" {
+				t.Errorf("%s = %+v, want the marked job %s", c.list, got, c.job)
+			}
+			for name, l := range lists {
+				if name != c.list && len(l) != 0 {
+					t.Errorf("%s also holds %+v", name, l)
+				}
+			}
+		})
+	}
+	// A comment that is no marker (a site's own) leaves the job to the rules above: a tag-shaped stranger is UNKNOWN.
+	w, _ := csBase(t, jobEnded)
+	w.stackID = ours
+	w.submitMarked(csMain, tagShaped, "project-x", jobRunning)
+	r := w.run()
+	r.wantExit(t, 3, verdictUnknown)
+	if p := r.provider(csMain); len(p.Unmatched) != 1 || p.Unmatched[0].Stack != "" {
+		t.Errorf("unmatched %+v, want the job with no stack", p.Unmatched)
+	}
 }

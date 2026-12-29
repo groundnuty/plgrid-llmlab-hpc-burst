@@ -160,7 +160,7 @@ func TestUpPreflightRefusesBeforeAnythingIsWritten(t *testing.T) {
 		t.Fatalf("got %v, want the client-address refusal", err)
 	}
 	l, _ := newLayout(dir)
-	for _, f := range []string{l.stateFile(), l.lastUpFile(), l.storeVersionFile()} {
+	for _, f := range []string{l.stateFile(), l.lastUpFile(), l.storeVersionFile(), l.stackIDFile()} {
 		if _, err := os.Stat(f); !os.IsNotExist(err) {
 			t.Errorf("%s exists after a refused up: %v", f, err)
 		}
