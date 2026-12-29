@@ -113,14 +113,18 @@ func TestADryRunKilledMidJobLeavesNoJobShell(t *testing.T) {
 				}
 				if time.Now().After(deadline) {
 					_ = cmd.Process.Kill()
-					t.Fatalf("the child dry run did not reach submission %d in 30 s:\n%s", c.holdAt, log.String())
+					view, _ := os.ReadFile(filepath.Join(dir, "hold-pending")) // why the job's shell never started, if it never did
+					t.Fatalf("the child dry run did not hold at submission %d in 30 s, its job's shell never having started; the scheduler while it waited:\n%s\nthe child's log:\n%s", c.holdAt, view, log.String())
 				}
 				time.Sleep(time.Millisecond)
 			}
+			// The child holds only once the job's own shell has written its started file (holdForKill, gateWrap), so a
+			// shell of the run is alive here by construction, not by timing; this check guards that construction.
 			shells := jobShellsUnder(dir)
 			if len(shells) == 0 {
 				_ = cmd.Process.Kill()
-				t.Fatalf("no job shell under %s at the hold, so the kill would leave nothing to see:\n%s", dir, log.String())
+				view, _ := os.ReadFile(held) // the scheduler's view at the hold
+				t.Fatalf("no job shell under %s at the hold, though the hold waits for the shell's own started file; the scheduler at the hold:\n%s\nthe child's log:\n%s", dir, view, log.String())
 			}
 			if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
 				t.Fatal(err)
