@@ -70,6 +70,12 @@ func Run(ctx context.Context, w World, s Settings) (Obs, error) {
 	if err != nil {
 		return Obs{}, err
 	}
+	return runStarted(ctx, w, st, s)
+}
+
+// runStarted is Run's flow once the world has started: the command's report starts the attach world itself, since a deployment with more than one ready Instance
+// takes the spread run (attach_spread.go) in its place.
+func runStarted(ctx context.Context, w World, st Started, s Settings) (Obs, error) {
 	o := Obs{ReadyAt: st.ReadyAt, Identity: st.Identity, Engine: st.Engine, AskedMaxModelLen: st.AskedMaxModelLen, ToolNotApplicable: st.ToolNotApplicable,
 		NoMaxModelLenFlag: st.NoMaxModelLenFlag}
 	s.logf("the Instance is ready; sending the text request")
