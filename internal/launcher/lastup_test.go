@@ -45,6 +45,9 @@ func TestLastUpCarriesEveryOptionBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Since schema 2 the file holds the build's digests too, under builds (HBEP-11, amended 2026-12-29).
+	lu.Builds = &BuildDigests{Hpcburst: strings.Repeat("a", 64), Controller: strings.Repeat("b", 64), Front: strings.Repeat("c", 64),
+		AgentBuilds: map[string]string{"hb-agent-x86_64": strings.Repeat("d", 64)}}
 	if err := l.saveLastUp(lu); err != nil {
 		t.Fatal(err)
 	}
@@ -96,6 +99,20 @@ func TestLastUpCarriesEveryOptionBack(t *testing.T) {
 		if _, ok := m[k]; ok {
 			t.Errorf("last-up.json holds %q; it keeps options, not the record or a release", k)
 		}
+	}
+	// The digests are a record of the build, not an option, and still no release or the record's k3s binary: they
+	// sit under their own member, which holds the four digests and nothing else, and the resume above ignores them.
+	b, ok := m["builds"].(map[string]any)
+	if !ok {
+		t.Fatalf("last-up.json holds no builds: %s", raw)
+	}
+	for k := range b {
+		if k != "hpcburst" && k != "controller" && k != "front" && k != "agent_builds" {
+			t.Errorf("builds holds %q; it keeps the build's digests only", k)
+		}
+	}
+	if back.Builds == nil || back.Builds.Controller != strings.Repeat("b", 64) || back.Builds.AgentBuilds["hb-agent-x86_64"] != strings.Repeat("d", 64) {
+		t.Errorf("the digests read back: %+v", back.Builds)
 	}
 }
 
@@ -164,7 +181,14 @@ func TestReadLastUpRefusesWhatUpCannotRunFrom(t *testing.T) {
 	relativeKey := good
 	relativeKey.Front.KeyPath = "keys/front"
 	otherSchema := good
-	otherSchema.Schema = 2
+	otherSchema.Schema = 3
+	schema1Builds := good
+	schema1Builds.Schema = 1
+	schema1Builds.Builds = &BuildDigests{Hpcburst: strings.Repeat("a", 64)}
+	badDigest := good
+	badDigest.Builds = &BuildDigests{Hpcburst: "not-a-digest"}
+	badName := good
+	badName.Builds = &BuildDigests{Hpcburst: strings.Repeat("a", 64), AgentBuilds: map[string]string{"../hb-agent-x86_64": strings.Repeat("d", 64)}}
 	noBinDir := good
 	noBinDir.BinDir = ""
 	cases := []struct {
@@ -174,7 +198,10 @@ func TestReadLastUpRefusesWhatUpCannotRunFrom(t *testing.T) {
 	}{
 		{"a relative path", relative, `front_config "front.json" is not an absolute path`},
 		{"a relative key", relativeKey, `front.key_path "keys/front" is not an absolute path`},
-		{"another schema", otherSchema, "schema 2"},
+		{"another schema", otherSchema, "schema 3"},
+		{"builds in schema 1", schema1Builds, "schema 1 holds no builds"},
+		{"a digest that is not sha256", badDigest, "is not a sha256 digest"},
+		{"an agent build that is no build's name", badName, "no agent, frpc or Envoy build"},
 		{"no bin dir", noBinDir, "no bin_dir"},
 		{"an unknown member", map[string]any{"schema": 1, "bin_dir": "/b", "port_base": 29800, "front": map[string]any{}, "portbase": 1}, "unknown field"},
 	}
@@ -190,6 +217,15 @@ func TestReadLastUpRefusesWhatUpCannotRunFrom(t *testing.T) {
 		_, err := ReadLastUp(shortDir(t))
 		if !errors.Is(err, ErrNoLastUp) {
 			t.Fatalf("got %v, want ErrNoLastUp", err)
+		}
+	})
+	// A schema-1 file, written before the digests were kept, still resumes: it reads as one with no digests.
+	t.Run("schema 1", func(t *testing.T) {
+		old := good
+		old.Schema = 1
+		lu, err := ReadLastUp(write(t, old))
+		if err != nil || lu.Schema != 1 || lu.Builds != nil || lu.BinDir != "/opt/hb/bins" {
+			t.Fatalf("got %+v, %v; want the schema-1 file read, with no digests", lu, err)
 		}
 	})
 }
@@ -234,6 +270,21 @@ func TestLastUpIsPrivateAndOutlivesTheRecord(t *testing.T) {
 	}
 }
 
+// withBinaryFiles points st's controller and front at files that exist, each with its own bytes, so that a start's
+// digests can be read; keptState's literal paths are no files.
+func withBinaryFiles(t *testing.T, st *State) {
+	t.Helper()
+	dir := t.TempDir()
+	ctl, front := filepath.Join(dir, ControllerBinName), filepath.Join(dir, FrontBinName)
+	for p, c := range map[string]string{ctl: "a controller build", front: "a front build"} {
+		if err := os.WriteFile(p, []byte(c), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.Controllers = &ControllerConfig{Binary: ctl}
+	st.FrontRun = &FrontRunConfig{Binary: front, Config: st.FrontRun.Config}
+}
+
 // A failure to keep the file is a warning, never a failed start.
 func TestKeepLastUpWarnsOnFailure(t *testing.T) {
 	l, err := newLayout(shortDir(t))
@@ -271,6 +322,7 @@ func TestUpgradeKeepsItsOptionsAndTheExternalAddress(t *testing.T) {
 	nst := keptState(t)
 	nst.Front = Front{Mode: "direct", Addr: "198.51.100.7:8443"}
 	nst.Version = "v1.37.1+k3s1"
+	withBinaryFiles(t, nst) // the digests are read from them
 	if w := l.keepUpgradeLastUp(nst, "/opt/hb/new-bins", nil); w != "" {
 		t.Fatal(w)
 	}
@@ -313,7 +365,8 @@ func TestUpgradeCarriesARelativeFrontKeyFromThePreviousFile(t *testing.T) {
 	if err := l.saveLastUp(prev); err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(t.TempDir()) // the upgrade runs elsewhere
+	t.Chdir(t.TempDir())   // the upgrade runs elsewhere
+	withBinaryFiles(t, st) // the digests are read from them
 	if w := l.keepUpgradeLastUp(st, "/opt/hb/bins", nil); w != "" {
 		t.Fatal(w)
 	}

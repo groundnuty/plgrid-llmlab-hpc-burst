@@ -48,9 +48,10 @@ func TestUpgrade(t *testing.T) {
 	// upgrade must start it again with the controller.
 	frontBin, frontDir := fakeFront(t)
 	frontCfg := fakeFrontConfig(t, filepath.Dir(h.dir))
+	manifests := manifestsWithControllerCRDs(t, "testdata/manifests")
 	r := cli(t, h.upArgs(base, append(frpsArgs(t), "--version", "1.35.9", "--json",
 		"--front-mode", "ssh", "--front-addr", "front.example.test", "--front-key", keyFile,
-		"--manifests", manifestsWithControllerCRDs(t, "testdata/manifests"), "--controller-bin", ctlBin, "--front-config", frontCfg, "--front-bin", frontBin)...)...)
+		"--manifests", manifests, "--controller-bin", ctlBin, "--front-config", frontCfg, "--front-bin", frontBin)...)...)
 	if r.code != exitOK {
 		t.Fatalf("up exited %d", r.code)
 	}
@@ -132,6 +133,12 @@ func TestUpgrade(t *testing.T) {
 	for _, to := range []string{"1.35.9", "1.34.1", "1.99.0", "not-a-version"} {
 		if r := cli(t, h.args("upgrade", "--bin-dir", h.binDir, "--to", to)...); r.code != exitFail {
 			t.Errorf("upgrade --to %s: exit %d, want 1", to, r.code)
+		}
+	}
+	// The running release with the build up kept, named or not: nothing to upgrade (HBEP-11, amended 2026-12-29).
+	for _, args := range [][]string{{"--to", "1.35.9"}, nil} {
+		if r := cli(t, h.args(append([]string{"upgrade", "--bin-dir", h.binDir}, args...)...)...); r.code != exitFail || !strings.Contains(r.err, "nothing to upgrade") {
+			t.Errorf("upgrade %v of the same build and release: exit %d, %q; want 1, nothing to upgrade", args, r.code, r.err)
 		}
 	}
 	if !running(oldPID) || readState(t, h.dir).Processes[0].PID != oldPID {
@@ -293,6 +300,13 @@ func TestUpgrade(t *testing.T) {
 		t.Errorf("status after the upgrade: exit %d: %s", r.code, r.out)
 	}
 
+	// ---- a build-only upgrade (HBEP-11, amended 2026-12-29) ----
+	// A new build of the controller with other bytes, put in place at the path the host runs by a rename: the same
+	// release is refused without --manifests, with nothing stopped, and upgraded with it, the store and the agent
+	// builds backed up and the controllers started again.
+	newPID = buildOnlyUpgrade(t, h, ctlBin, manifests, "v1.36.5+k3s1")
+	c2 = h.clients()
+
 	// ---- changes after the upgrade, then the way down: restore ----
 	// The store goes back to the backup, so what the test does now must be gone afterwards: the
 	// first checks below prove the changes landed, or "gone" would be true for nothing.
@@ -384,6 +398,85 @@ func TestUpgrade(t *testing.T) {
 	if _, err := cms.Get(ctx2, "after-upgrade", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("after-upgrade survived the restore (%v): the store was not put back", err)
 	}
+}
+
+// buildOnlyUpgrade puts a new build of the controller at ctlBin (its bytes and one more, renamed into place) and
+// runs upgrade on the release the host runs: refused without --manifests, with every process still running; then
+// done with it, which stops and starts k3s and the supervisor, backs the store up with the agent builds, applies the
+// manifests and keeps every object. The same build again is nothing to upgrade. It returns the new k3s's PID.
+func buildOnlyUpgrade(t *testing.T, h *host, ctlBin, manifests, release string) int {
+	t.Helper()
+	b, err := os.ReadFile(ctlBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := ctlBin + ".next"
+	if err := os.WriteFile(next, append(b, '\n'), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, ctlBin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "agent-builds.ran", "ran.json")); err != nil {
+		t.Errorf("no copy of the agent builds that ran was kept: %v", err)
+	}
+	k3sPID := readState(t, h.dir).Processes[0].PID
+	procs := recordedProcs(t, h.dir)
+	r := cli(t, h.args("upgrade", "--bin-dir", h.binDir)...)
+	if r.code != exitFail || !strings.Contains(r.err, "--manifests") || !strings.Contains(r.err, "nothing was stopped") || !strings.Contains(r.err, "hpcburst-controller") {
+		t.Fatalf("a changed build without --manifests: exit %d, %q; want 1, naming --manifests and the controller", r.code, r.err)
+	}
+	for _, p := range procs {
+		if !running(p.PID) {
+			t.Fatalf("the refused build-only upgrade stopped %s (pid %d)", p.Name, p.PID)
+		}
+	}
+	var rep struct {
+		From, To     string
+		Backup       string   `json:"backup"`
+		BuildChanged []string `json:"build_changed"`
+		Applied      int      `json:"manifests_applied"`
+		Verification struct {
+			Before  int      `json:"objects_before"`
+			Kept    int      `json:"objects_kept"`
+			Missing []string `json:"missing"`
+		} `json:"verification"`
+	}
+	r = cli(t, h.args("upgrade", "--bin-dir", h.binDir, "--manifests", manifests, "--json")...)
+	if r.code != exitOK {
+		t.Fatalf("the build-only upgrade exited %d: %s", r.code, r.err)
+	}
+	parseJSON(t, r.out, &rep)
+	if rep.From != release || rep.To != release || len(rep.BuildChanged) != 1 || rep.BuildChanged[0] != "hpcburst-controller" || rep.Applied == 0 ||
+		rep.Verification.Kept != rep.Verification.Before || len(rep.Verification.Missing) != 0 {
+		t.Errorf("the build-only upgrade reported %+v", rep)
+	}
+	if running(k3sPID) || readState(t, h.dir).Processes[0].PID == k3sPID {
+		t.Errorf("the build-only upgrade did not restart k3s (pid %d)", k3sPID)
+	}
+	if now := recordedProcs(t, h.dir); len(now) != 2 || now[1].PID == procs[1].PID || !running(now[1].PID) {
+		t.Errorf("the build-only upgrade did not start the supervisor again: %+v (before %+v)", now, procs)
+	}
+	var info struct {
+		Version     string `json:"version"`
+		AgentBuilds *struct {
+			Files []string `json:"files"`
+			From  string   `json:"from"`
+		} `json:"agent_builds"`
+	}
+	parseJSON(t, fileOf(filepath.Join(rep.Backup, "backup.json")), &info)
+	// The agent builds come from the copy of those that ran, which up and the k3s upgrade kept once their builds
+	// check passed.
+	if info.Version != release || info.AgentBuilds == nil || info.AgentBuilds.From != "ran" {
+		t.Errorf("the build-only upgrade's backup.json: %+v; want %s and the agent builds that ran", info, release)
+	}
+	if fi, err := os.Stat(filepath.Join(rep.Backup, "agent-builds")); err != nil || !fi.IsDir() {
+		t.Errorf("the backup holds no agent-builds directory: %v", err)
+	}
+	if r := cli(t, h.args("upgrade", "--bin-dir", h.binDir, "--manifests", manifests)...); r.code != exitFail || !strings.Contains(r.err, "nothing to upgrade") {
+		t.Errorf("the same build again: exit %d, %q; want 1, nothing to upgrade", r.code, r.err)
+	}
+	return readState(t, h.dir).Processes[0].PID
 }
 
 // checkObjects asks the API server for every recorded object and compares UID and creation time

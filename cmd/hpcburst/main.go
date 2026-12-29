@@ -4,7 +4,7 @@
 //
 //	hpcburst up      [flags]   start the host and wait until it is ready
 //	hpcburst status  [flags]   report its health from the processes the launcher started
-//	hpcburst upgrade --to V    move it one step up (next minor, or a newer patch) and verify every object is kept
+//	hpcburst upgrade [--to V] [--manifests DIR]   move it one step up (next minor, or a newer patch), onto a new build of the framework, or both, and verify every object is kept
 //	hpcburst restore --backup DIR  put a backup's store back (the host stopped): the only way down
 //	hpcburst down    [flags]   stop the recorded processes and confirm nothing listens
 //	hpcburst identity add|renew NAME [flags]   make an agent's identity, or give it a new token
@@ -28,10 +28,10 @@
 // hpcburst-controller running and restarts it when it exits.
 //
 // Exit codes: 0 success, 1 failure (status: unhealthy; check: a check failed; can-submit: unsafe; keys: refused), 2 usage error, 3 (status) stopped or (check, can-submit, keys, restart front) unknown,
-// 4 (up only) the host is up and left running, but an agent build or frpc build that a
-// PlatformProfile partition needs is missing or does not match its pin (or the check could not
-// read the profiles): fix the builds (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds) and
-// run status.
+// 4 (up, and upgrade with --manifests) the host is up and left running, but an agent build or frpc
+// build that a PlatformProfile partition needs is missing or does not match its pin (or the check
+// could not read the profiles): fix the builds (hack/build-agents.sh, hack/fetch-frp.sh
+// --agent-builds) and run status.
 package main
 
 import (
@@ -611,16 +611,13 @@ func cmdUpgrade(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	var asJSON bool
 	fs.StringVar(&sd, "state-dir", "", stateDirUsage)
 	fs.StringVar(&bd, "bin-dir", "", binDirUsage)
-	fs.StringVar(&o.To, "to", "", "k3s release to upgrade to (required, pinned): the next minor, or a newer patch of the running minor")
+	fs.StringVar(&o.To, "to", "", "k3s release to upgrade to (pinned): the next minor, or a newer patch of the running minor; default the running release, which only a changed build of the framework may keep")
+	fs.StringVar(&o.ManifestsDir, "manifests", "", "directory of YAML manifests to apply once the new host is ready and before the controllers start, CRDs first, as up --manifests does (the new build's config/crd); required when the build changed (hpcburst, the controller and front binaries the host runs, or the agent builds), and re-applying unchanged CRDs is harmless")
 	fs.DurationVar(&o.Grace, "grace", launcher.DefaultGrace, "how long to wait after SIGTERM before SIGKILL; when the supervisor runs the front, at least "+launcher.SupervisorGraceWithFront.String()+" (the front needs up to "+launcher.FrontTermGrace.String()+" to flush its usage records), and a shorter grace is refused")
 	fs.DurationVar(&o.ReadyTimeout, "ready-timeout", launcher.DefaultReadyTimeout, "how long to wait for readiness of the new host")
 	fs.BoolVar(&asJSON, "json", false, "print the result as JSON")
 	if code, done := parse(fs, args); done {
 		return code
-	}
-	if o.To == "" {
-		fmt.Fprintln(stderr, "hpcburst upgrade: --to is required")
-		return exitUsage
 	}
 	var err error
 	if o.StateDir, err = stateDir(sd); err != nil {
@@ -633,6 +630,10 @@ func cmdUpgrade(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	o.CheckFrontKeys = frontKeysCheck(true)
 	o.FrontClientAddr = frontClientAddr
 	rep, err := launcher.Upgrade(ctx, o)
+	// As up's: an AgentBuildsError comes with the report, the host is up, and the builds are the operator's to fix.
+	// The report is printed as usual, and the ERROR and the exit code come last.
+	var buildsErr *launcher.AgentBuildsError
+	built := err == nil || (errors.As(err, &buildsErr) && rep != nil)
 	if rep != nil {
 		if asJSON {
 			emitJSON(stdout, rep)
@@ -640,10 +641,20 @@ func cmdUpgrade(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			v := rep.Verification
 			fmt.Fprintf(stdout, "upgraded %s to %s: kept %d of %d objects (%d added), stop to ready %d ms, RSS %.0f MiB\nbackup: %s\n",
 				rep.From, rep.To, v.Kept, v.Before, v.Added, rep.StopToReady, rep.RSSMiB, rep.Backup)
+			if len(rep.BuildChanged) > 0 {
+				fmt.Fprintf(stdout, "the build changed: %s\n", strings.Join(rep.BuildChanged, ", "))
+			}
+			if o.ManifestsDir != "" && built {
+				fmt.Fprintf(stdout, "applied %d manifests from %s\n", rep.Applied, o.ManifestsDir)
+			}
 		}
 	}
-	if err != nil {
+	if !built {
 		return fail(stderr, err)
+	}
+	if buildsErr != nil {
+		printBuildsError(stderr, buildsErr, o.StateDir)
+		return exitBuilds
 	}
 	return exitOK
 }
@@ -685,6 +696,9 @@ func cmdRestore(args []string, stdout, stderr io.Writer) int {
 	}
 	if rep.EventLog != "" {
 		fmt.Fprintf(stdout, "event log: %s\n", rep.EventLog)
+	}
+	if rep.AgentBuilds != "" {
+		fmt.Fprintln(stdout, rep.AgentBuilds)
 	}
 	return exitOK
 }
