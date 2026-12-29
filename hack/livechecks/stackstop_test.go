@@ -12,6 +12,7 @@ package livechecks
 // OWN tag and re-reads until none is listed for at least that window, and fails if one still is.
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -225,6 +226,43 @@ func TestTheReleasesBoundIsTheClosesWait(t *testing.T) {
 	seconds, _ := strconv.Atoi(string(m[1]))
 	if got := time.Duration(seconds) * time.Second; got != alpha.AllocationsGoneWait {
 		t.Errorf("the script's release waits %s for the run's Allocations, the test's close %s", got, alpha.AllocationsGoneWait)
+	}
+}
+
+// The release's two kubectl calls name the stack's own kinds as config/crd installs them (hpcburst up --manifests): the plural and the group of
+// ModelDeployments and of Allocations, both namespaced, which is why each call takes --all-namespaces. The stub k3s takes whatever it is given, so
+// this reads the kinds from the CRDs, never from the script, and the calls from the script.
+func TestTheReleaseNamesTheStacksOwnKinds(t *testing.T) {
+	b, err := os.ReadFile(scriptPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for kind, call := range map[string]string{
+		"modeldeployments": `stack_kubectl "$st" delete %s --all --all-namespaces --wait=false`,
+		"allocations":      `stack_kubectl "$st" get %s --all-namespaces -o name`,
+	} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), "config", "crd", "hpcburst.groundnuty.github.io_"+kind+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd struct {
+			Spec struct {
+				Group string `json:"group"`
+				Names struct {
+					Plural string `json:"plural"`
+				} `json:"names"`
+				Scope string `json:"scope"`
+			} `json:"spec"`
+		}
+		if err := yaml.Unmarshal(raw, &crd); err != nil {
+			t.Fatal(err)
+		}
+		if crd.Spec.Scope != "Namespaced" {
+			t.Errorf("%s: scope %q; the release's --all-namespaces reads a namespaced kind", kind, crd.Spec.Scope)
+		}
+		if want := fmt.Sprintf(call, crd.Spec.Names.Plural+"."+crd.Spec.Group); !strings.Contains(string(b), want) {
+			t.Errorf("the script has no %q: the release would name another kind than the CRD's", want)
+		}
 	}
 }
 
