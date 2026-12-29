@@ -30,7 +30,7 @@ const (
 	// NowNoOverlapBudget is the row's run budget, both start waits included, and the script's timeout for it (the shape's
 	// timeout column, as for the other rows with a start wait): above the row's worst case with its factor
 	// (TestEachStackRowsWorstCaseIsItsWaitsAddedUp; hack/livechecks, TestEveryStackRowsTimeoutIsAboveItsWorstCase).
-	NowNoOverlapBudget = 117 * time.Minute
+	NowNoOverlapBudget = 118 * time.Minute
 	// SuccessorAllocationWait bounds the wait, once the predecessor's job has left the slot, for the controller to create
 	// the successor's Allocation: one pass of the lifecycle controller.
 	SuccessorAllocationWait = stack.WaitDeadline

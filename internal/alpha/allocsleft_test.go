@@ -1,11 +1,13 @@
 package alpha
 
-// Close's wait for the run's leaving Allocations before hpcburst down (allocsleft.go), run through Run and liveRun.Close as they are, with
-// no stack. hpcburst is a double whose down marks the stack stopped. The API is a fake client holding the run's Allocations, and a stand-in
-// for the Provider's controller (providerDouble) works their delete path. It keeps each Allocation's files at the provider, a directory with
-// a credential in it. It removes them, then lifts the finalizer, only on the read of the Allocations its plan says, counted from the run's
-// end. It does nothing once the down has left its mark: a down stops the controllers, and the run's stack is thrown away. So a close that
-// stops the stack before the delete path is done leaves the directory, as the rows did.
+// The run's teardown after its verdict (allocsleft.go), run through Run and liveRun.Close as they are, with no stack. hpcburst is a double
+// whose down marks the stack stopped. The API is a fake client holding the run's deployment and Allocations, and a stand-in for the Provider's
+// controller (providerDouble) works their delete path. It keeps each Allocation's files at the provider, a directory with a credential in it.
+// It removes them, then lifts the finalizer, only on the read of the Allocations its plan says, counted from the Allocation's deletion: a
+// running Allocation that nothing deletes keeps them, as a deployment's delete alone would (its drain is far past the close's bound). It does
+// nothing once the down has left its mark: a down stops the controllers, and the run's stack is thrown away. So a close that stops the stack
+// before the delete path is done, or deletes only the deployment, leaves the directory, as the rows did. It also notes what was written of the
+// run's verdict when the first delete came, and when the failed run's evidence was kept.
 
 import (
 	"context"
@@ -29,34 +31,41 @@ import (
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider"
 )
 
-// allocPlan is one Allocation of a case: its phase, whether it is being deleted when the run ends, the read (counted from the run's end) on
-// which the lifecycle releases it (0: never; it deletes it, as retention does an ended one) and the read on which its delete path is done
-// (0: never), and its conditions.
+// allocPlan is one Allocation of a case: its phase, whether it is being deleted when the run ends (endDeployment's), the read on which the
+// lifecycle provisions it (0: it is there from the start; else a replacement made after the deployment's delete, on that read of the close's),
+// how many reads after its deletion its delete path is done (stuck: never), and its conditions.
 type allocPlan struct {
 	name       string
 	phase      v1alpha1.AllocationPhase
 	deleting   bool
-	releaseAt  int
-	goneAt     int
+	createAt   int
+	goneAfter  int
+	stuck      bool
 	conditions []xpv2.Condition
 }
 
 // providerDouble is the fake API with the stand-in for the Provider's controller in it. Every LIST of Allocations after the run's end (armed)
-// is one read: on it, while the stack is up (no down mark), the lifecycle releases the Allocations planned for that read, and the
-// Provider's controller removes the files of each planned to go on it, then lifts its finalizer, so that it is gone from the read's answer.
+// is one read: on it, while the stack is up (no down mark), the lifecycle provisions the Allocations planned for that read, and the Provider's
+// controller removes the files of each whose delete path is done, then lifts its finalizer, so that it is gone from the read's answer. Every
+// delete is noted, the first with what the record directory held of the verdict then.
 type providerDouble struct {
 	client.Client
 	t       *testing.T
 	plans   []allocPlan
 	files   string // the provider's staging root: <files>/<name>/credentials
 	down    string // the double's down mark
-	events  string // the order of what happened: "gone <name>", "down"
+	events  string // the order of what happened: "evidence", "delete <kind> <name>", "provisioned <name>", "gone <name>", "down"
+	out     string // the run's record directory
 	mu      sync.Mutex
 	armed   bool
 	reads   int
 	afterUp []string // what happened on a read after the down: a read the wait made once the stack had stopped
 	// unreadable makes every read after the run's end fail, as an API server that stopped answering does.
 	unreadable bool
+	// deletedAt is the read after which each Allocation was deleted (0: before the close's first read); atFirstDelete is what the record
+	// directory held when the first delete came.
+	deletedAt     map[string]int
+	atFirstDelete string
 }
 
 // errUnreadable is the failure of every read of an unreadable providerDouble.
@@ -69,6 +78,42 @@ func (p *providerDouble) List(ctx context.Context, list client.ObjectList, opts 
 		}
 	}
 	return p.Client.List(ctx, list, opts...)
+}
+
+func (p *providerDouble) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	p.mu.Lock()
+	if p.atFirstDelete == "" {
+		p.atFirstDelete = verdictWritten(p.out)
+	}
+	kind := "object"
+	switch obj.(type) {
+	case *v1alpha1.Allocation:
+		kind = "Allocation"
+		if _, ok := p.deletedAt[obj.GetName()]; !ok {
+			p.deletedAt[obj.GetName()] = p.reads
+		}
+	case *v1alpha1.ModelDeployment:
+		kind = "ModelDeployment"
+	}
+	p.event("delete " + kind + " " + obj.GetName())
+	p.mu.Unlock()
+	return p.Client.Delete(ctx, obj, opts...)
+}
+
+// verdictWritten is what the record directory holds of the run's verdict: its record and its whole text to post (the watch resets' line is the
+// text's last), or what is missing.
+func verdictWritten(out string) string {
+	var missing []string
+	if _, err := os.Stat(filepath.Join(out, RecordFile)); err != nil {
+		missing = append(missing, "no record")
+	}
+	if b, err := os.ReadFile(filepath.Join(out, PostsFile)); err != nil || !strings.Contains(string(b), "- watch resets over the run: ") {
+		missing = append(missing, "no whole text to post")
+	}
+	if len(missing) > 0 {
+		return strings.Join(missing, ", ")
+	}
+	return "the record and the text to post written"
 }
 
 func (p *providerDouble) arm() {
@@ -92,39 +137,47 @@ func (p *providerDouble) read(ctx context.Context) error {
 		return errUnreadable
 	}
 	for _, pl := range p.plans {
-		key := client.ObjectKey{Namespace: "default", Name: pl.name}
-		if pl.releaseAt == p.reads {
-			var a v1alpha1.Allocation
-			if err := p.Client.Get(ctx, key, &a); err != nil {
-				p.t.Errorf("the lifecycle's release of %s: %v", pl.name, err)
-				continue
+		if pl.createAt == p.reads {
+			if err := p.Client.Create(ctx, newPlanned(p.t, pl, p.files)); err != nil {
+				p.t.Errorf("the lifecycle's Allocation %s: %v", pl.name, err)
 			}
-			if err := p.Client.Delete(ctx, &a); err != nil {
-				p.t.Errorf("the lifecycle's release of %s: %v", pl.name, err)
-			}
-		}
-		if pl.goneAt == p.reads {
-			var a v1alpha1.Allocation
-			if err := p.Client.Get(ctx, key, &a); err != nil {
-				p.t.Errorf("the delete path of %s: %v", pl.name, err)
-				continue
-			}
-			if a.DeletionTimestamp.IsZero() {
-				p.t.Errorf("the plan has %s's delete path done on read %d, before anything deleted it", pl.name, p.reads)
-				continue
-			}
-			// RemoveAllocationFiles, then the finalizer (internal/providerctl, observeDeleting).
-			if err := os.RemoveAll(filepath.Join(p.files, pl.name)); err != nil {
-				p.t.Error(err)
-			}
-			a.Finalizers = nil
-			if err := p.Client.Update(ctx, &a); err != nil {
-				p.t.Errorf("the finalizer of %s: %v", pl.name, err)
-			}
-			p.event("gone " + pl.name)
+			p.event("provisioned " + pl.name)
 		}
 	}
+	for _, pl := range p.plans {
+		var a v1alpha1.Allocation
+		if err := p.Client.Get(ctx, client.ObjectKey{Namespace: "default", Name: pl.name}, &a); err != nil {
+			continue // not yet provisioned, or gone
+		}
+		if a.DeletionTimestamp.IsZero() || pl.stuck || p.reads-p.deletedAt[pl.name] < pl.goneAfter {
+			continue
+		}
+		// RemoveAllocationFiles, then the finalizer (internal/providerctl, observeDeleting).
+		if err := os.RemoveAll(filepath.Join(p.files, pl.name)); err != nil {
+			p.t.Error(err)
+		}
+		a.Finalizers = nil
+		if err := p.Client.Update(ctx, &a); err != nil {
+			p.t.Errorf("the finalizer of %s: %v", pl.name, err)
+		}
+		p.event("gone " + pl.name)
+	}
 	return nil
+}
+
+// newPlanned is a planned Allocation, with the Provider's finalizer, and its files at the provider.
+func newPlanned(t *testing.T, pl allocPlan, files string) *v1alpha1.Allocation {
+	t.Helper()
+	a := &v1alpha1.Allocation{ObjectMeta: metav1.ObjectMeta{Name: pl.name, Namespace: "default", Finalizers: []string{v1alpha1.FinalizerCancelAll}}}
+	a.Status.AtProvider.Phase = pl.phase
+	a.Status.Conditions = pl.conditions
+	if err := os.MkdirAll(filepath.Join(files, pl.name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(files, pl.name, "credentials"), []byte("a stand-in credential\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return a
 }
 
 func (p *providerDouble) event(e string) {
@@ -196,18 +249,12 @@ func newGoneWorld(t *testing.T, plans []allocPlan, broken bool) *goneWorld {
 	if err := os.Mkdir(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	p := &providerDouble{t: t, plans: plans, files: filepath.Join(dir, "staging"), down: filepath.Join(dir, "downed"), events: filepath.Join(dir, "events")}
-	var objs []client.Object
+	p := &providerDouble{t: t, plans: plans, files: filepath.Join(dir, "staging"), down: filepath.Join(dir, "downed"), events: filepath.Join(dir, "events"),
+		out: filepath.Join(dir, "out"), deletedAt: map[string]int{}}
+	objs := []client.Object{&v1alpha1.ModelDeployment{ObjectMeta: metav1.ObjectMeta{Name: "alpha-0a1b2c3d4e", Namespace: "default"}}}
 	for _, pl := range plans {
-		a := &v1alpha1.Allocation{ObjectMeta: metav1.ObjectMeta{Name: pl.name, Namespace: "default", Finalizers: []string{v1alpha1.FinalizerCancelAll}}}
-		a.Status.AtProvider.Phase = pl.phase
-		a.Status.Conditions = pl.conditions
-		objs = append(objs, a)
-		if err := os.MkdirAll(filepath.Join(p.files, pl.name), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(p.files, pl.name, "credentials"), []byte("a stand-in credential\n"), 0o600); err != nil {
-			t.Fatal(err)
+		if pl.createAt == 0 {
+			objs = append(objs, newPlanned(t, pl, p.files))
 		}
 	}
 	p.Client = crfake.NewClientBuilder().WithScheme(eventScheme(t)).WithObjects(objs...).Build()
@@ -231,7 +278,8 @@ func newGoneWorld(t *testing.T, plans []allocPlan, broken bool) *goneWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &liveRun{t: t, cfg: cfg, guardFail: make(chan struct{}), h: h, c: p, goneWait: 2 * time.Second, goneEvery: 10 * time.Millisecond}
+	r := &liveRun{t: t, cfg: cfg, guardFail: make(chan struct{}), h: h, c: p, goneWait: 2 * time.Second, goneEvery: 10 * time.Millisecond,
+		keepLogsFn: func(context.Context) { p.event("evidence") }}
 	r.w.md = &v1alpha1.ModelDeployment{ObjectMeta: metav1.ObjectMeta{Name: "alpha-0a1b2c3d4e", Namespace: "default"}}
 	return &goneWorld{p: p, steps: endedRun{liveRun: r, p: p, broken: broken, atEnd: map[string]string{}}, cfg: cfg, rec: rec}
 }
@@ -267,89 +315,96 @@ func (w *goneWorld) events(t *testing.T) []string {
 	return strings.Fields(strings.ReplaceAll(strings.TrimSpace(string(b)), " ", "_"))
 }
 
-// Rule 1: before hpcburst down, Close waits until every Allocation of the run that is leaving, being deleted or with its job ended, is gone
-// from the API, the sign that its files were removed at the provider; and it does not wait for a live one. In each case an Allocation that
-// Close must wait for is still in its delete path (or not yet released) when the run ends, as the case checks, and goes only on a later read
-// of the close's: a close that stopped the stack first leaves its directory, which is what the case looks for, and the order of its going and
-// the down. A live Allocation stays through the close, which must not wait for it (the bound is 2 s here, and a wait for it would fail the
-// row); its job is the cancel by tag's.
+// The ruling on #903: once the row's verdict is recorded, its teardown deletes the run's deployments and then its Allocations directly, and
+// Close waits for the Allocations to be gone before hpcburst down. Each case has an Allocation still there, running or still in its delete
+// path, when the run ends, as the case checks, and each goes only on a later read of the close's, once deleted: a close that stopped the stack
+// first, or deleted only the deployment, or deleted the Allocations once and not the one the lifecycle provisions after, leaves a directory,
+// which is what the case looks for, with the order of the deletes, the goings and the down.
 //
 //livecheck:none a unit test of the rows' close, with a double of hpcburst and a fake API; it runs no row
-func TestCloseWaitsForTheRunsLeavingAllocationsBeforeTheStackStops(t *testing.T) {
+func TestCloseDeletesTheRunsAllocationsDirectlyAndWaitsForThemBeforeTheStackStops(t *testing.T) {
+	const md = "delete_ModelDeployment_alpha-0a1b2c3d4e"
 	for _, c := range []struct {
-		name  string
-		plans []allocPlan
-		gone  []string // what the close must see gone before the down, in order
-		stays string   // a live Allocation, still there after the close, its files with it
+		name   string
+		plans  []allocPlan
+		broken bool
+		want   []string // what happened, in order
 	}{
-		{"one being deleted, its delete path done on the close's third read",
-			[]allocPlan{{name: "alpha-0a1b2c3d4e-x7k2p", phase: v1alpha1.AllocationEnded, deleting: true, goneAt: 3}},
-			[]string{"alpha-0a1b2c3d4e-x7k2p"}, ""},
-		{"one whose job ended, released by the lifecycle on the close's second read and gone on its fourth",
-			[]allocPlan{{name: "alpha-0a1b2c3d4e-p1abc", phase: v1alpha1.AllocationEnded, releaseAt: 2, goneAt: 4}},
-			[]string{"alpha-0a1b2c3d4e-p1abc"}, ""},
-		{"a failed one and a lost one, both released and gone in turn",
-			[]allocPlan{{name: "alpha-0a1b2c3d4e-f4lld", phase: v1alpha1.AllocationFailed, releaseAt: 1, goneAt: 2},
-				{name: "alpha-0a1b2c3d4e-l0st1", phase: v1alpha1.AllocationLost, releaseAt: 3, goneAt: 5}},
-			[]string{"alpha-0a1b2c3d4e-f4lld", "alpha-0a1b2c3d4e-l0st1"}, ""},
-		{"a live one beside one being deleted: only the second is waited for",
-			[]allocPlan{{name: "alpha-0a1b2c3d4e-s2def", phase: v1alpha1.AllocationRunning},
-				{name: "alpha-0a1b2c3d4e-x7k2p", phase: v1alpha1.AllocationEnded, deleting: true, goneAt: 3}},
-			[]string{"alpha-0a1b2c3d4e-x7k2p"}, "alpha-0a1b2c3d4e-s2def"},
-		{"a live one alone: nothing is waited for",
-			[]allocPlan{{name: "alpha-0a1b2c3d4e-s2def", phase: v1alpha1.AllocationPending}},
-			nil, "alpha-0a1b2c3d4e-s2def"},
+		{"a two-job row's end: its predecessor being deleted, its successor still running, with no drain", []allocPlan{
+			{name: "alpha-0a1b2c3d4e-p1abc", phase: v1alpha1.AllocationEnded, deleting: true, goneAfter: 2},
+			{name: "alpha-0a1b2c3d4e-s2def", phase: v1alpha1.AllocationRunning, goneAfter: 2}}, false,
+			[]string{"evidence", md, "delete_Allocation_alpha-0a1b2c3d4e-s2def", "gone_alpha-0a1b2c3d4e-p1abc", "gone_alpha-0a1b2c3d4e-s2def", "down"}},
+		{"a one-job row after endDeployment: its Allocation already being deleted", []allocPlan{
+			{name: "alpha-0a1b2c3d4e-x7k2p", phase: v1alpha1.AllocationEnded, deleting: true, goneAfter: 3}}, false,
+			[]string{"evidence", md, "gone_alpha-0a1b2c3d4e-x7k2p", "down"}},
+		{"a run that broke with its job pending", []allocPlan{
+			{name: "alpha-0a1b2c3d4e-q9pen", phase: v1alpha1.AllocationPending, goneAfter: 1}}, true,
+			[]string{"evidence", md, "delete_Allocation_alpha-0a1b2c3d4e-q9pen", "gone_alpha-0a1b2c3d4e-q9pen", "down"}},
+		{"an Allocation the lifecycle provisioned before it saw the deployment go", []allocPlan{
+			{name: "alpha-0a1b2c3d4e-s2def", phase: v1alpha1.AllocationRunning, goneAfter: 1},
+			{name: "alpha-0a1b2c3d4e-r3new", phase: v1alpha1.AllocationPending, createAt: 2, goneAfter: 1}}, false,
+			[]string{"evidence", md, "delete_Allocation_alpha-0a1b2c3d4e-s2def", "provisioned_alpha-0a1b2c3d4e-r3new", "gone_alpha-0a1b2c3d4e-s2def",
+				"delete_Allocation_alpha-0a1b2c3d4e-r3new", "gone_alpha-0a1b2c3d4e-r3new", "down"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			w := newGoneWorld(t, c.plans, false)
+			w := newGoneWorld(t, c.plans, c.broken)
 			_, err := w.run(t)
 			if err != nil && (strings.Contains(err.Error(), "closing the steps") || strings.Contains(err.Error(), FilesLeftWords)) {
 				t.Errorf("the close failed: %v", err)
 			}
-			// The Allocations Close must wait for were there, and not gone, when the run ended.
-			for _, name := range c.gone {
-				if got := w.steps.atEnd[name]; got == "" {
-					t.Errorf("%s was not in the API when the run ended", name)
+			for _, pl := range c.plans {
+				if got := w.steps.atEnd[pl.name]; pl.createAt == 0 && got == "" {
+					t.Errorf("%s was not in the API when the run ended", pl.name)
 				}
 			}
-			if left := w.p.filesLeft(); !equalStrings(left, onlyLive(c.stays)) {
-				t.Errorf("the files left at the provider after the close are %v's, want %v's: the stack stopped before their delete path was done", left, onlyLive(c.stays))
+			if left := w.p.filesLeft(); len(left) > 0 {
+				t.Errorf("files left at the provider after the close: %v's: the stack stopped before their delete path was done", left)
 			}
-			want := append(gonePrefixed(c.gone), "down")
-			if got := w.events(t); !equalStrings(got, want) {
-				t.Errorf("what happened, in order: %v; want %v", got, want)
+			if got := w.events(t); !equalStrings(got, c.want) {
+				t.Errorf("what happened, in order: %v; want %v", got, c.want)
 			}
 			var al v1alpha1.AllocationList
 			if err := w.p.Client.List(context.Background(), &al); err != nil {
 				t.Fatal(err)
 			}
-			var still []string
-			for _, a := range al.Items {
-				still = append(still, a.Name)
-			}
-			if !equalStrings(still, onlyLive(c.stays)) {
-				t.Errorf("the Allocations in the API after the close: %v, want %v", still, onlyLive(c.stays))
+			if len(al.Items) > 0 {
+				t.Errorf("%d Allocations are in the API after the close", len(al.Items))
 			}
 			if len(w.p.afterUp) > 0 {
-				t.Errorf("the close read the Allocations after the down (%v): its wait must come first", w.p.afterUp)
+				t.Errorf("the close read the Allocations after the down (%v): its release must come first", w.p.afterUp)
 			}
 		})
 	}
 }
 
-func onlyLive(name string) []string {
-	if name == "" {
-		return nil
+// The order is the point (the ruling on #903): the verdict is decided and recorded, the record and the whole text to post written, before the
+// first direct delete, so that the deletes cannot change it; and a failed run's evidence, its agents' logs, is kept before them too, while the
+// API and the jobs still answer. The fake API notes what the record directory held when the first delete came, and the evidence's place among
+// the deletes.
+//
+//livecheck:none a unit test of the rows' close, with a double of hpcburst and a fake API; it runs no row
+func TestTheVerdictIsRecordedBeforeTheFirstDelete(t *testing.T) {
+	w := newGoneWorld(t, []allocPlan{{name: "alpha-0a1b2c3d4e-s2def", phase: v1alpha1.AllocationRunning, goneAfter: 1}}, false)
+	failures, err := w.run(t)
+	if err != nil || len(failures) == 0 {
+		t.Fatalf("failures %v, err %v; want the run's FAIL judged and recorded", failures, err)
 	}
-	return []string{name}
-}
-
-func gonePrefixed(names []string) []string {
-	var out []string
-	for _, n := range names {
-		out = append(out, "gone_"+n)
+	if got, want := w.p.atFirstDelete, "the record and the text to post written"; got != want {
+		t.Errorf("when the first delete came: %s; want %s", got, want)
 	}
-	return out
+	ev := w.events(t)
+	evidence, first := -1, -1
+	for i, e := range ev {
+		if e == "evidence" && evidence < 0 {
+			evidence = i
+		}
+		if strings.HasPrefix(e, "delete_") && first < 0 {
+			first = i
+		}
+	}
+	if evidence < 0 || first < 0 || evidence > first {
+		t.Errorf("the evidence is event %d and the first delete %d: the evidence comes first:\n%v", evidence, first, ev)
+	}
 }
 
 func equalStrings(a, b []string) bool {
@@ -364,7 +419,7 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
-// Rule 2: an Allocation still in its delete path at the wait's bound fails the row. Its delete never ends here: the Provider's controller holds
+// An Allocation still in its delete path at the wait's bound fails the row. Its delete never ends here: the Provider's controller holds
 // it on a job that is still completing, as its JobCompleting condition says. The close then stops the stack all the same, after its last read,
 // and its error, the test's log, names the Allocation with its phase, its deletion, its finalizer and its conditions. The private record holds the
 // same; the text to post says "an Allocation's files may be left at the provider" with a count, and names no Allocation, tag, path or job. A run
@@ -372,13 +427,13 @@ func equalStrings(a, b []string) bool {
 // line and the line.
 //
 //livecheck:none a unit test of the rows' close, with a double of hpcburst and a fake API; it runs no row
-func TestAnAllocationStillLeavingAtTheBoundFailsTheRow(t *testing.T) {
+func TestAnAllocationStillThereAtTheBoundFailsTheRow(t *testing.T) {
 	const name = "alpha-0a1b2c3d4e-x7k2p"
 	completing := []xpv2.Condition{{Type: v1alpha1.ConditionJobCompleting, Status: corev1.ConditionTrue, Reason: "Completing",
 		Message: "job 4242424 is COMPLETING on node seednode07"}}
 	for _, broken := range []bool{false, true} {
 		t.Run(fmt.Sprintf("the run broke before its text: %t", broken), func(t *testing.T) {
-			w := newGoneWorld(t, []allocPlan{{name: name, phase: v1alpha1.AllocationEnded, deleting: true, conditions: completing}}, broken)
+			w := newGoneWorld(t, []allocPlan{{name: name, phase: v1alpha1.AllocationEnded, deleting: true, stuck: true, conditions: completing}}, broken)
 			w.steps.goneWait = 300 * time.Millisecond
 			began := time.Now()
 			_, err := w.run(t)
@@ -401,8 +456,8 @@ func TestAnAllocationStillLeavingAtTheBoundFailsTheRow(t *testing.T) {
 			if w.p.reads < 2 {
 				t.Errorf("the close read the Allocations %d times, want it to wait on them", w.p.reads)
 			}
-			if got := w.events(t); !equalStrings(got, []string{"down"}) || len(w.p.afterUp) > 0 {
-				t.Errorf("what happened: %v, reads after the down %v; want the down alone, after the wait's last read", got, w.p.afterUp)
+			if got, want := w.events(t), []string{"evidence", "delete_ModelDeployment_alpha-0a1b2c3d4e", "down"}; !equalStrings(got, want) || len(w.p.afterUp) > 0 {
+				t.Errorf("what happened: %v, reads after the down %v; want %v, the down after the wait's last read", got, w.p.afterUp, want)
 			}
 			private, ok, rerr := w.rec.ReadText(AllocationsLeftFile)
 			if rerr != nil || !ok {
@@ -444,7 +499,7 @@ func TestAnAllocationStillLeavingAtTheBoundFailsTheRow(t *testing.T) {
 //
 //livecheck:none a unit test of the rows' close, with a double of hpcburst and a fake API; it runs no row
 func TestAnUnreadableAPIAtTheBoundFailsTheRow(t *testing.T) {
-	w := newGoneWorld(t, []allocPlan{{name: "alpha-0a1b2c3d4e-x7k2p", phase: v1alpha1.AllocationEnded, deleting: true, goneAt: 1}}, false)
+	w := newGoneWorld(t, []allocPlan{{name: "alpha-0a1b2c3d4e-x7k2p", phase: v1alpha1.AllocationEnded, deleting: true, goneAfter: 1}}, false)
 	w.p.unreadable = true
 	w.steps.goneWait = 300 * time.Millisecond
 	_, err := w.run(t)
@@ -474,27 +529,6 @@ func TestAPassHeadBecomesAFailWhenAnAllocationWasLeft(t *testing.T) {
 		"tunnel-hour-athena: PASS (posts to #145)\n"} {
 		if got := failHead(other, row); got != other {
 			t.Errorf("failHead(%q) = %q, want it unchanged", other, got)
-		}
-	}
-}
-
-// Which Allocations Close waits for: one being deleted, whatever its phase, and one whose job has ended, failed, been lost or been refused,
-// the phases retention releases at once (internal/lifecycle, retentionFate); not a live one, whose job the cancel by tag ends.
-//
-//livecheck:none a unit test of the rows' close, with a double of hpcburst and a fake API; it runs no row
-func TestCloseWaitsForAnAllocationThatIsBeingDeletedOrWhoseJobEnded(t *testing.T) {
-	now := metav1.Now()
-	for _, phase := range []v1alpha1.AllocationPhase{"", v1alpha1.AllocationSubmitting, v1alpha1.AllocationSubmissionUnknown, v1alpha1.AllocationHeld,
-		v1alpha1.AllocationPending, v1alpha1.AllocationRunning, v1alpha1.AllocationEnded, v1alpha1.AllocationFailed, v1alpha1.AllocationLost, v1alpha1.AllocationRefused} {
-		a := &v1alpha1.Allocation{}
-		a.Status.AtProvider.Phase = phase
-		ended := phase == v1alpha1.AllocationEnded || phase == v1alpha1.AllocationFailed || phase == v1alpha1.AllocationLost || phase == v1alpha1.AllocationRefused
-		if got := AllocationLeaving(a); got != ended {
-			t.Errorf("phase %q, not being deleted: leaving %t, want %t", phase, got, ended)
-		}
-		a.DeletionTimestamp = &now
-		if !AllocationLeaving(a) {
-			t.Errorf("phase %q, being deleted: not leaving", phase)
 		}
 	}
 }

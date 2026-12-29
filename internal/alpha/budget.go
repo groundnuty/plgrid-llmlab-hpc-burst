@@ -25,17 +25,18 @@ const (
 	// TunnelRunOver is what a tunnel row's run budget, and the script's timeout for it, keep over its lease: what follows the
 	// lease in the worst case, with the factor (TestEachStackRowsWorstCaseIsItsWaitsAddedUp), and the two minutes before
 	// the test's deadline at which its waits give up.
-	TunnelRunOver = 33 * time.Minute
-	// AllocationsGoneWait bounds Close's wait, before hpcburst down, for every Allocation of the run that is being deleted or whose job
-	// has ended to be gone from the API (liveRun.allocationsGone): its going is the only sign that the Provider's controller removed its
-	// files at the provider, its staging directory with its credential, and lifted its finalizer (HBEP-4; internal/providerctl,
-	// observeDeleting). Close comes after the run's jobs have ended in the cluster's record (endDeployment), so what is left of that
-	// path is the accounting record's wait for the job's final read, at most the profile's lostGrace (slurm.DefaultLostGrace, which
-	// every stack row's profile keeps: TestTheAllocationsWaitHoldsTheProfilesLostGrace), and a minute for the controller's passes,
-	// 5 s apart while it deletes, and the removal of the files over ssh.
-	AllocationsGoneWait = slurm.DefaultLostGrace + time.Minute
-	// CloseTimeout bounds Close: the wait for the run's Allocations to go (AllocationsGoneWait), then hpcburst down and the cancel
-	// of the run's jobs.
+	TunnelRunOver = 34 * time.Minute
+	// AllocationsGoneWait bounds Close's wait, before hpcburst down, for every Allocation of the run to be gone from the API once Close has
+	// deleted the run's deployments and then its Allocations directly (liveRun.releaseRun, after the verdict is recorded): an Allocation's
+	// going is the only sign that the Provider's controller removed its files at the provider, its staging directory with its credential,
+	// and lifted its finalizer (HBEP-4; internal/providerctl, observeDeleting). That path, from the direct delete: the controller cancels a
+	// job that still runs (a pass, 5 s apart while it deletes, and a scancel over ssh), the job ends (Slurm's KillWait, 30 s by default, and
+	// its epilog, while its state carries COMPLETING), the accounting record waits for the job's final read, at most the profile's lostGrace
+	// (slurm.DefaultLostGrace, which every stack row's profile keeps: TestTheAllocationsWaitHoldsTheProfilesLostGrace), and the files are
+	// removed over ssh. So lostGrace, a minute for the cancel and the job's end, and a minute for the passes and the removal.
+	AllocationsGoneWait = slurm.DefaultLostGrace + 2*time.Minute
+	// CloseTimeout bounds Close: the release of the run's deployments and Allocations and the wait for them to go (AllocationsGoneWait),
+	// then hpcburst down and the cancel of the run's jobs.
 	CloseTimeout = AllocationsGoneWait + 5*time.Minute
 	// ReadyMargin is what a job that started has beyond health.startTimeout to become ready.
 	ReadyMargin = 5 * time.Minute
@@ -71,8 +72,9 @@ const StageAgentWait = 5 * time.Minute
 
 // WorstCase is the longest a stack row's test can take when every wait it has runs to its end, added up from the
 // steps' own waits: the stack's start, the first job's wait in the queue (FirstClock), its lease, then what comes after, Close included.
-// Close is CloseTimeout on every row: the wait for the run's Allocations to go before hpcburst down (AllocationsGoneWait), then the
-// stop and the cancel. The script's timeout for the row must be above it, or the timeout fires before the row's bound can.
+// Close is CloseTimeout on every row: the direct release of the run's deployments and Allocations after its verdict, and the wait for
+// them to go before hpcburst down (AllocationsGoneWait), then the stop and the cancel. No row drains its deployment for the release: a
+// drain after the verdict proves nothing. The script's timeout for the row must be above it, or the timeout fires before the row's bound can.
 //
 //   - A tunnel row: the job's drain start, a drain window and EndMargin for the job to end, one catch-up, Close.
 //   - The handover: the drain start, a request's deadline for the streams that cross it, a drain window and EndMargin

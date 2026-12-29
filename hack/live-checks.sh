@@ -359,9 +359,9 @@ conformance-helios-gh200|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_G
 conformance-athena|athena|athena|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|4|32Gi|00:05:00|57|-|10
 real-engine|helios|-|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|00:57:00|79|-C memfs
 alpha-athena-handover|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|01:46:00|150|-
-alpha-helios-nooverlap|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|01:46:00|217|-C memfs
-tunnel-hour-helios|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|02:17:00|170|-C memfs
-tunnel-hour-athena|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|02:17:00|170|-
+alpha-helios-nooverlap|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|01:46:00|218|-C memfs
+tunnel-hour-helios|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|02:17:00|171|-C memfs
+tunnel-hour-athena|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|02:17:00|171|-
 alpha-athena-now-serve|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 alpha-athena-now-stage|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:30:00|60|-|10
 alpha-athena-now-stage-qwen3-vl|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:30:00|60|-|10
@@ -369,10 +369,10 @@ alpha-sano-stage|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|00:30:00|60|--qo
 alpha-sano-serve|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-model-nanbeige|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-model-inkling|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
-alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|198|--qos=gpu1 -J hb-estimate
+alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|199|--qos=gpu1 -J hb-estimate
 alpha-sano-handover|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 beta-sano-llmlab-baseline|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
-alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|117|-|10
+alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|118|-|10
 beta-athena-now-router|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 beta-athena-now-keeper|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 beta-athena-now-bulk|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
@@ -529,7 +529,7 @@ apply_tunnel_lease() {
     case $name in
       tunnel-hour-*)
         TLIMIT[$name]=$(printf '%02d:%02d:00' $((v / 60)) $((v % 60)))
-        TMIN[$name]=$((v + 33))
+        TMIN[$name]=$((v + 34))
         [ -z "${OGSET[$name]:-}" ] || OGMIN[$name]=$(((v + 9) / 10 * 10)) ;;
     esac
   done
@@ -1268,16 +1268,18 @@ clean_abs_path() {
   printf '%s\n' "$p" | grep -q -E -x '/[A-Za-z0-9._/-]+'
 }
 
-# release_run_allocations <state dir>: the run's Allocations, gone BEFORE its own stack is stopped (internal/alpha, allocsleft.go, which the test's own
-# close does the same way). An Allocation's files at the provider, its staging directory with its credential, go in its delete path: the Provider's
-# controller removes them once the job is final and its accounting kept, then lifts the finalizer (HBEP-4). A down while one is in that path stops the
-# controllers first, and the run's stack is thrown away, so nothing would remove them after. So it deletes every ModelDeployment of the stack (the stack
-# is the run's own), which releases their Allocations, and waits, up to ALLOCATIONS_GONE_SECONDS (internal/alpha, AllocationsGoneWait, which hack/livechecks
-# compares), until no Allocation is left in the stack's API. kubectl is the stack's own k3s from LIVE_BIN_DIR, each call bounded, with K3S_DATA_DIR and
-# KUBECONFIG set to the stack's own state directory: never the host's (a bare k3s reads /etc/rancher/k3s/config.yaml) and never another API. Its output
-# stays in the record directory. Returns 1, saying an Allocation's files may be left at the provider, with a count and never a name, when one remained at
-# the bound, the API could not be read, or the stack's k3s or kubeconfig is not there; the stack is stopped all the same.
-ALLOCATIONS_GONE_SECONDS=${LIVE_ALLOCATIONS_GONE_SECONDS:-180}
+# release_run_allocations <state dir>: the run's Allocations, released and gone BEFORE its own stack is stopped, as the test's own close does it once
+# the verdict is recorded (internal/alpha, allocsleft.go): the run's deployments, then its Allocations, deleted directly, with no drain. A stopped run
+# recorded nothing more to judge. An Allocation's files at the provider, its staging directory with its credential, go in its delete path: the Provider's
+# controller cancels its job, keeps its accounting, removes the files, then lifts the finalizer (HBEP-4). A down while one is in that path, or never
+# released, stops the controllers first, and the run's stack is thrown away, so nothing would remove them after. So it deletes every ModelDeployment of
+# the stack (the stack is the run's own), then every Allocation, and waits, up to ALLOCATIONS_GONE_SECONDS (internal/alpha, AllocationsGoneWait, which
+# hack/livechecks compares), until no Allocation is left in the stack's API, deleting them again on each read while any is left: one the lifecycle
+# controller provisioned before it saw its deployment go goes too. kubectl is the stack's own k3s from LIVE_BIN_DIR, each call bounded, with
+# K3S_DATA_DIR and KUBECONFIG set to the stack's own state directory: never the host's (a bare k3s reads /etc/rancher/k3s/config.yaml) and never another
+# API. Its output stays in the record directory. Returns 1, saying an Allocation's files may be left at the provider, with a count and never a name, when
+# one remained at the bound, the API could not be read, a delete failed, or the stack's k3s or kubeconfig is not there; the stack is stopped all the same.
+ALLOCATIONS_GONE_SECONDS=${LIVE_ALLOCATIONS_GONE_SECONDS:-240}
 ALLOCATIONS_POLL_SECONDS=${LIVE_ALLOCATIONS_POLL_SECONDS:-5}
 stack_kubectl() { # <state dir> <kubectl argument>...
   local st=$1
@@ -1290,16 +1292,19 @@ release_run_allocations() {
     say "cleanup: the run's Allocations could not be released before its stack was stopped (the stack's k3s or its kubeconfig is not there), so an Allocation's files may be left at the provider: check the staging directory by hand"
     return 1
   fi
+  # The deployments first, so that the lifecycle controller provisions nothing in place of an Allocation deleted next.
   if ! stack_kubectl "$st" delete modeldeployments.hpcburst.groundnuty.github.io --all --all-namespaces --wait=false >>"$log" 2>&1; then
     say "cleanup: the run's deployments could not be deleted through its stack's API before the stack was stopped (the output is in the record directory), so an Allocation's files may be left at the provider: check the staging directory by hand"
     return 1
   fi
   began=$(date +%s)
   while :; do
-    if out=$(stack_kubectl "$st" get allocations.hpcburst.groundnuty.github.io --all-namespaces -o name 2>>"$log"); then
+    if ! stack_kubectl "$st" delete allocations.hpcburst.groundnuty.github.io --all --all-namespaces --wait=false >>"$log" 2>&1; then
+      left=unknown # a delete that failed releases nothing
+    elif out=$(stack_kubectl "$st" get allocations.hpcburst.groundnuty.github.io --all-namespaces -o name 2>>"$log"); then
       left=$(printf '%s\n' "$out" | grep -c . || true)
       if [ "$left" -eq 0 ]; then
-        say "cleanup: the run's deployments were deleted and its Allocations are gone, their files removed at the provider, before its stack was stopped"
+        say "cleanup: the run's deployments and then its Allocations were deleted, and the Allocations are gone, their files removed at the provider, before its stack was stopped"
         return 0
       fi
     else
@@ -1309,9 +1314,9 @@ release_run_allocations() {
     sleep "$ALLOCATIONS_POLL_SECONDS"
   done
   if [ "$left" = unknown ]; then
-    say "cleanup: the run's Allocations could not be read from its stack's API before the stack was stopped (the output is in the record directory), so an Allocation's files may be left at the provider: check the staging directory by hand"
+    say "cleanup: the run's Allocations could not be deleted or read through its stack's API before the stack was stopped (the output is in the record directory), so an Allocation's files may be left at the provider: check the staging directory by hand"
   else
-    say "cleanup: $left of the run's Allocations remained ${ALLOCATIONS_GONE_SECONDS}s after its deployments were deleted, so an Allocation's files may be left at the provider: its stack is stopped all the same; check the staging directory by hand"
+    say "cleanup: $left of the run's Allocations remained ${ALLOCATIONS_GONE_SECONDS}s after they were deleted, so an Allocation's files may be left at the provider: its stack is stopped all the same; check the staging directory by hand"
   fi
   return 1
 }
@@ -1320,7 +1325,8 @@ release_run_allocations() {
 # timeout or a signal stopped never ran its Go cleanup, and the run's controller is still running: it can submit another job, and reopen relays, after the cancel by
 # tag. The test wrote the stack's state directory to its record directory before it started the stack (internal/alpha, StackStateFile: "state=<dir>/st"); it is read as
 # a regular file, held to a plain absolute path ending in /st, and `hpcburst down --state-dir` of the run's own build is run on that directory alone, with a bound, and
-# waited for. A directory that is not there is a stack the test removed itself: nothing is running. Before the down, the run's Allocations go (release_run_allocations).
+# waited for. A directory that is not there is a stack the test removed itself: nothing is running. Before the down, the run's deployments and then its
+# Allocations are deleted directly, and the Allocations waited for (release_run_allocations).
 # The down's own output stays in the record directory. Returns 1 when the stack could not be stopped, or an Allocation's files may be left at the provider, which fails
 # the row. Idempotent.
 STACK_STOPPED=0

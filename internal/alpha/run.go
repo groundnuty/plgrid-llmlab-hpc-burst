@@ -268,6 +268,8 @@ func Run(ctx context.Context, cfg Config, st Steps, rec *Recorder, logf func(str
 		if k, ok := st.(evidenceKeeper); ok && (len(failures) > 0 || (err != nil && !NotRun(cfg.Row, err))) {
 			k.KeepEvidence()
 		}
+		// The steps close last, once the run's outcome is decided and its record and text to post are written: the live steps' close deletes
+		// the run's deployments and Allocations directly (liveRun.Close), which must come after the verdict, never before it.
 		if cerr := st.Close(ctx); cerr != nil {
 			// An Allocation the close left in the API is named in the private record and said in the text to post, whatever else the
 			// run ended with (allocsleft.go).

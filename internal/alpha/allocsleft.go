@@ -1,12 +1,16 @@
 package alpha
 
-// The run's Allocations, gone before its stack stops. HBEP-4: an Allocation's directory at the provider, its staging directory with its
-// credential, goes when the Allocation is deleted. The Provider's controller removes it in the Allocation's delete path, once the job is
-// final and its accounting record kept, and only then lifts the finalizer (internal/providerctl, observeDeleting). A row's stack is thrown
-// away once hpcburst down has run, its store with it, so a down while an Allocation is still in that path stops the controllers before the
-// files go, and nothing removes them after. So Close waits, before down, until every Allocation of the run that is being deleted or whose
-// job has ended is gone (liveRun.allocationsGone, within AllocationsGoneWait), and one still there at the bound fails the row: it is named
-// in the test's log and the private record (AllocationsLeftFile), and the text to post says so in fixed words, with a count (FilesLeftWords).
+// The run's Allocations, released and gone before its stack stops. HBEP-4: an Allocation's directory at the provider, its staging directory
+// with its credential, goes when the Allocation is deleted. The Provider's controller removes it in the Allocation's delete path, once the
+// job is cancelled, final and its accounting kept, and only then lifts the finalizer (internal/providerctl, observeDeleting). A row's stack
+// is thrown away once hpcburst down has run, its store with it, so a down while an Allocation is still in that path, or never released,
+// stops the controllers before the files go, and nothing removes them after.
+//
+// So a row's teardown, once its verdict is decided and recorded (Run writes the record and the text to post, then closes the steps), deletes
+// the run's deployments and then its Allocations directly, with no drain, which after the verdict proves nothing, and waits until every
+// Allocation is gone before down (liveRun.Close, releaseRun, within AllocationsGoneWait). One still there at the bound fails the row: it is
+// named in the test's log and the private record (AllocationsLeftFile), and the text to post says so in fixed words, with a count
+// (FilesLeftWords). hack/live-checks.sh does the same, in the same order, for a run that was stopped before its own close.
 
 import (
 	"errors"
@@ -25,21 +29,6 @@ const FilesLeftWords = "an Allocation's files may be left at the provider"
 // deletion and what holds its delete: its finalizers and its conditions, whose messages may name a job or a host, so they never reach the
 // text to post.
 const AllocationsLeftFile = "allocations-left.txt"
-
-// AllocationLeaving says whether Close waits for an Allocation to be gone before the stack stops. It waits for one that is being deleted,
-// or whose job has ended (Ended, Failed, Lost or Refused: the phases retention releases at once, internal/lifecycle's retentionFate). It
-// does not wait for a live one (its deployment still there, its job held, pending or running): nothing releases that one before down, and
-// the cancel by tag after down ends its job.
-func AllocationLeaving(a *v1alpha1.Allocation) bool {
-	if !a.DeletionTimestamp.IsZero() {
-		return true
-	}
-	switch a.Status.AtProvider.Phase {
-	case v1alpha1.AllocationEnded, v1alpha1.AllocationFailed, v1alpha1.AllocationLost, v1alpha1.AllocationRefused:
-		return true
-	}
-	return false
-}
 
 // AllocationHold is one Allocation as the private record and the test's log name it: its name, its phase, its deletion, and what holds
 // its delete: its finalizers, and its conditions, each with its reason and message.
@@ -64,8 +53,8 @@ func AllocationHold(a *v1alpha1.Allocation) string {
 		finalizers, conditions)
 }
 
-// AllocationsLeftError is Close's failure when an Allocation it waits for (AllocationLeaving) was still in the API at the end of its
-// wait, or the API could not be read then. The stack stops all the same, so that Allocation's files may be left at the provider. Error
+// AllocationsLeftError is Close's failure when an Allocation of the run was still in the API at the end of its wait, or the API could
+// not be read then. The stack stops all the same, so that Allocation's files may be left at the provider. Error
 // is for the test's log, which is private, and names each Allocation; Post is the line of the text to post, which names none.
 type AllocationsLeftError struct {
 	// Left is each Allocation still there at the last read that told, as AllocationHold names it.

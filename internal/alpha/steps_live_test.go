@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -382,8 +383,10 @@ type liveRun struct {
 	// endEvery is how often Close looks for the run's jobs to have ended; 0 is five seconds. A test sets it.
 	endEvery time.Duration
 	// goneWait bounds Close's wait for the run's Allocations to go before the stack stops (allocationsGone), and goneEvery is how often it
-	// looks; 0 is AllocationsGoneWait (goneBound) and five seconds. A test sets them.
+	// looks; 0 is AllocationsGoneWait (goneBound) and five seconds. A test sets them. keepLogsFn, when a test sets it, keeps a failed run's
+	// agents' logs in place of keepAgentLogs's reads: it says when, beside the release's deletes.
 	goneWait, goneEvery time.Duration
+	keepLogsFn          func(context.Context)
 	// wrapAPI, when a test sets it, wraps the run's API client as start makes it: a stand-in whose catch-up fails on demand (#303).
 	wrapAPI func(client.Client) client.Client
 	// stop, when a test sets it, is filled in by Close with the stack's own stop, apart from the run's error (PR #317's review): the
@@ -438,13 +441,16 @@ func newLiveRun(t *testing.T, cfg Config, w world) *liveRun {
 	return &liveRun{t: t, cfg: cfg, w: w, tm: cfg.Row.Clock(), prefix: TagPrefix(cfg.RunID), guardFail: make(chan struct{})}
 }
 
-// Close stops the guard, waits for the run's Allocations that are leaving to be
-// gone (allocationsGone), stops the stack, then ends the run's jobs, found by the
-// run's tag prefix and its written tags in the queue, and checks none is left
-// alive, then stops the run's ssh master. It runs on every exit of Run, a
-// failed step, a first job that never started and a run past its deadline
-// included, so it takes a time of its own rather than the run's, which may be
-// over.
+// Close is the run's teardown. It stops the guard, keeps a failed run's
+// evidence, deletes the run's deployments and then its Allocations directly and
+// waits for those to be gone (releaseRun), stops the stack, then ends the run's
+// jobs, found by the run's tag prefix and its written tags in the queue, and
+// checks none is left alive, then stops the run's ssh master. It runs on every
+// exit of Run, a failed step, a first job that never started and a run past its
+// deadline included, so it takes a time of its own rather than the run's, which
+// may be over. Run closes the steps last (its deferred close): its outcome is
+// decided, and its record and its text to post are written, before Close
+// deletes anything.
 func (r *liveRun) Close(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), CloseTimeout)
 	defer cancel()
@@ -459,9 +465,14 @@ func (r *liveRun) Close(ctx context.Context) error {
 	}
 	if r.h != nil {
 		if r.c != nil {
-			// Before down: an Allocation still in its delete path when the controllers stop keeps its files at the provider, and the run's
-			// stack, its store with it, is thrown away (allocationsGone). A failure here is the row's, and the stack stops all the same.
-			errs = append(errs, r.allocationsGone(cctx))
+			// The order is the point. The verdict comes first: Run has judged the run and written its record and its text to post before
+			// it closes the steps, so nothing below can change them. The evidence comes next, kept above while the API and the jobs still
+			// answer. Only then are the run's deployments, and then its Allocations, deleted directly (releaseRun), with no drain: one
+			// after the verdict proves nothing. The Provider's controller cancels each job, keeps its accounting, removes its files at the
+			// provider and lifts the finalizer, and Close waits for every Allocation to be gone before down stops the controllers: the run's
+			// stack, its store with it, is thrown away after down, and an Allocation still in its delete path then would keep its files.
+			// A failure here is the row's, and the stack stops all the same.
+			errs = append(errs, r.releaseRun(cctx))
 		}
 		r.stop.before(r.h)
 		// First, so that no controller submits a job after the cancel.
@@ -509,13 +520,32 @@ func (r *liveRun) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// allocationsGone waits, before Close stops the stack, until no Allocation of the run that is leaving (AllocationLeaving: being deleted, or
-// its job ended) is left in the API. Its going is the only sign that the Provider's controller removed its files at the provider, the
-// Allocation's staging directory with its credential, and lifted its finalizer (HBEP-4; internal/providerctl, observeDeleting): a down
-// while one is still in that path stops the controllers first, and the run's stack, its store with it, is thrown away, so nothing would
-// remove them (allocsleft.go). A live Allocation is not waited for: the cancel by tag after down ends its job. The wait is bounded by
-// goneBound, and by the test's deadline less the stack's clean-up margin (stack.BoundedDeadline), so that down and the cancel keep their
-// time; it makes one read even when that leaves none. An Allocation still there at its end, or a last read that failed, which tells
+// releaseRun deletes, after the verdict (Close), every ModelDeployment of the run's stack, then every Allocation of it directly, and waits for
+// the Allocations to be gone (allocationsGone). The stack is the run's own, so every object in it, in any namespace, is the run's. The
+// deployments go first, so that the lifecycle controller provisions nothing in place of an Allocation the release deletes; a delete that
+// fails is in the test's log, and the Allocations are deleted and waited for all the same: only an Allocation left fails the row.
+func (r *liveRun) releaseRun(ctx context.Context) error {
+	dctx, cancel := context.WithTimeout(ctx, stack.APICallTimeout)
+	defer cancel()
+	var mds v1alpha1.ModelDeploymentList
+	if err := r.c.List(dctx, &mds); err != nil {
+		r.t.Logf("Close: the run's deployments could not be listed to delete them after the verdict: %v", err)
+	}
+	for i := range mds.Items {
+		if err := r.c.Delete(dctx, &mds.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			r.t.Logf("Close: the run's deployment %s/%s could not be deleted after the verdict: %v", mds.Items[i].Namespace, mds.Items[i].Name, err)
+		}
+	}
+	return r.allocationsGone(ctx)
+}
+
+// allocationsGone deletes every Allocation of the run's stack that is not yet being deleted, then waits until none is left in the API,
+// deleting on each read any that is not yet being deleted: one the lifecycle controller provisioned before it saw its deployment go goes too.
+// An Allocation's going is the only sign that the Provider's controller removed its files at the provider, the Allocation's staging directory
+// with its credential, and lifted its finalizer (HBEP-4; internal/providerctl, observeDeleting): a down while one is still in that path stops
+// the controllers first, and the run's stack, its store with it, is thrown away, so nothing would remove them (allocsleft.go). The wait is
+// bounded by goneBound, and by the test's deadline less the stack's clean-up margin (stack.BoundedDeadline), so that down and the cancel keep
+// their time; it makes one read even when that leaves none. An Allocation still there at its end, or a last read that failed, which tells
 // nothing, is an AllocationsLeftError naming each Allocation; each change of what it waits for goes to the test's log.
 func (r *liveRun) allocationsGone(ctx context.Context) error {
 	every := r.goneEvery
@@ -528,7 +558,7 @@ func (r *liveRun) allocationsGone(ctx context.Context) error {
 	var readErr error
 	seen := ""
 	for {
-		allocs, err := r.leavingAllocations(ctx)
+		allocs, err := r.deleteAllocations(ctx)
 		if readErr = err; err == nil {
 			left = nil
 			for i := range allocs {
@@ -536,7 +566,7 @@ func (r *liveRun) allocationsGone(ctx context.Context) error {
 			}
 			if len(left) == 0 {
 				if seen != "" {
-					r.t.Logf("Close: the run's leaving Allocations are gone %s into the wait, before hpcburst down", time.Since(began).Round(time.Second))
+					r.t.Logf("Close: the run's Allocations are gone %s into the wait, before hpcburst down", time.Since(began).Round(time.Second))
 				}
 				return nil
 			}
@@ -546,7 +576,7 @@ func (r *liveRun) allocationsGone(ctx context.Context) error {
 			state = fmt.Sprintf("the API could not be read (%v)", readErr)
 		}
 		if state != seen {
-			r.t.Logf("Close: before hpcburst down, waiting until %s for the run's leaving Allocations to go: %s", deadline.UTC().Format(time.RFC3339), state)
+			r.t.Logf("Close: before hpcburst down, waiting until %s for the run's Allocations to go: %s", deadline.UTC().Format(time.RFC3339), state)
 			seen = state
 		}
 		if !time.Now().Before(deadline) || ctx.Err() != nil {
@@ -567,22 +597,26 @@ func (r *liveRun) goneBound() time.Duration {
 	return AllocationsGoneWait
 }
 
-// leavingAllocations lists the Allocations Close waits for (AllocationLeaving), each read with its own bound. The stack is the run's own, so
-// every Allocation in it, in any namespace, is the run's.
-func (r *liveRun) leavingAllocations(ctx context.Context) ([]v1alpha1.Allocation, error) {
+// deleteAllocations lists the Allocations of the run's stack, every namespace, and deletes each that is not yet being deleted, each call with
+// its own bound. It returns what the list showed, each one being deleted now. A delete that fails is in the test's log; the Allocation stays
+// in what it returns, and the next read deletes it again.
+func (r *liveRun) deleteAllocations(ctx context.Context) ([]v1alpha1.Allocation, error) {
 	cctx, cancel := context.WithTimeout(ctx, stack.APICallTimeout)
 	defer cancel()
 	var al v1alpha1.AllocationList
 	if err := r.c.List(cctx, &al); err != nil {
 		return nil, err
 	}
-	var out []v1alpha1.Allocation
 	for i := range al.Items {
-		if AllocationLeaving(&al.Items[i]) {
-			out = append(out, al.Items[i])
+		a := &al.Items[i]
+		if !a.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := r.c.Delete(cctx, a); err != nil && !apierrors.IsNotFound(err) {
+			r.t.Logf("Close: Allocation %s/%s could not be deleted after the verdict: %v", a.Namespace, a.Name, err)
 		}
 	}
-	return out, nil
+	return al.Items, nil
 }
 
 // noStartThroughTheCancel is the last word on a job the run read as one that never started (the delta review of PR 284, L3). A job can
