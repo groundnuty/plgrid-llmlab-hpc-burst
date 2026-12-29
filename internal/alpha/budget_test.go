@@ -1,6 +1,8 @@
 package alpha
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -14,14 +16,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/rehearsal/stack"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/slurm"
 )
 
 // Each stack row's worst case, added up by hand from the review of PR 284 (B5), not by the code it checks: a no-overlap
 // row at a wait of 2 h is 120 for the predecessor to start, 106 for its lease, 120 for the successor to start (346, the
-// figure in the review), 60 and 5 for it to become ready, 1 for the guard's last looks and 9 to close (4 for the run's Allocations,
-// deleted after the verdict, to go before the stack stops, AllocationsGoneWait, then 5 for its stop and the cancel), and before all of it
+// figure in the review), 60 and 5 for it to become ready, 1 for the guard's last looks and 12 to close (7 for the run's Allocations,
+// deleted after the verdict, to go before the stack stops, Helios's and Athena's AllocationsGoneWait, then 5 for its stop and the cancel; Sano's
+// rows close in 6 + 5), and before all of it
 // 11 for the stack to start: 5 for hpcburst up, then 3 each for the controller and the Provider to be ready, and a minute for each of the
 // watch's catch-ups on its path: 2 on the handover and on no-overlap, 1 on a tunnel row (stack.CatchUpWorstCase). The tunnel rows'
 // first wait stops a minute before the first end, the lease less the 15-minute drain window.
@@ -36,50 +40,50 @@ func TestEachStackRowsWorstCaseIsItsWaitsAddedUp(t *testing.T) {
 		// pending and want are in minutes, and wantRest the waits past its bounds, which count 1.25 times (MinTimeout).
 		pending, want, wantDeadline, wantRest int
 	}{
-		{"handover, 30", rowOf("alpha-athena-handover"), 30, 11 + 30 + 91 + 5 + 15 + 5 + 1 + 2 + 4 + 5, 2*30 + 150, 11 + 5 + 5 + 1 + 2 + 4 + 5},
-		{"handover, 2 h", rowOf("alpha-athena-handover"), 120, 11 + 120 + 91 + 5 + 15 + 5 + 1 + 2 + 4 + 5, 2*120 + 150, 11 + 5 + 5 + 1 + 2 + 4 + 5},
-		{"no-overlap, 30", rowOf("alpha-helios-nooverlap"), 30, 11 + 30 + 106 + 30 + 60 + 5 + 1 + 2 + 4 + 5, 2*30 + 218, 11 + 60 + 5 + 1 + 2 + 4 + 5},
-		{"no-overlap, 2 h", rowOf("alpha-helios-nooverlap"), 120, 11 + 120 + 106 + 120 + 60 + 5 + 1 + 2 + 4 + 5, 2*120 + 218, 11 + 60 + 5 + 1 + 2 + 4 + 5},
-		{"the hour on Helios, 30", rowOf("tunnel-hour-helios"), 30, 11 + 30 + 122 + 15 + 5 + 1 + 4 + 5, 30 + 171, 11 + 5 + 1 + 4 + 5},
-		{"the hour on Athena, 2 h", rowOf("tunnel-hour-athena"), 120, 11 + 120 + 122 + 15 + 5 + 1 + 4 + 5, 120 + 171, 11 + 5 + 1 + 4 + 5},
-		{"the hour on Athena, its wait capped a minute before the first end", rowOf("tunnel-hour-athena"), 180, 11 + 121 + 122 + 15 + 5 + 1 + 4 + 5, 180 + 171, 11 + 5 + 1 + 4 + 5},
-		{"the hour at the longest lease", long, 120, 11 + 120 + 225 + 15 + 5 + 1 + 4 + 5, 120 + 274, 11 + 5 + 1 + 4 + 5},
+		{"handover, 30", rowOf("alpha-athena-handover"), 30, 11 + 30 + 91 + 5 + 15 + 5 + 1 + 2 + 7 + 5, 2*30 + 152, 11 + 5 + 5 + 1 + 2 + 7 + 5},
+		{"handover, 2 h", rowOf("alpha-athena-handover"), 120, 11 + 120 + 91 + 5 + 15 + 5 + 1 + 2 + 7 + 5, 2*120 + 152, 11 + 5 + 5 + 1 + 2 + 7 + 5},
+		{"no-overlap, 30", rowOf("alpha-helios-nooverlap"), 30, 11 + 30 + 106 + 30 + 60 + 5 + 1 + 2 + 7 + 5, 2*30 + 222, 11 + 60 + 5 + 1 + 2 + 7 + 5},
+		{"no-overlap, 2 h", rowOf("alpha-helios-nooverlap"), 120, 11 + 120 + 106 + 120 + 60 + 5 + 1 + 2 + 7 + 5, 2*120 + 222, 11 + 60 + 5 + 1 + 2 + 7 + 5},
+		{"the hour on Helios, 30", rowOf("tunnel-hour-helios"), 30, 11 + 30 + 122 + 15 + 5 + 1 + 7 + 5, 30 + 175, 11 + 5 + 1 + 7 + 5},
+		{"the hour on Athena, 2 h", rowOf("tunnel-hour-athena"), 120, 11 + 120 + 122 + 15 + 5 + 1 + 7 + 5, 120 + 175, 11 + 5 + 1 + 7 + 5},
+		{"the hour on Athena, its wait capped a minute before the first end", rowOf("tunnel-hour-athena"), 180, 11 + 121 + 122 + 15 + 5 + 1 + 7 + 5, 180 + 175, 11 + 5 + 1 + 7 + 5},
+		{"the hour at the longest lease", long, 120, 11 + 120 + 225 + 15 + 5 + 1 + 7 + 5, 120 + 278, 11 + 5 + 1 + 7 + 5},
 		// Row A on plgrid-now (issue #376): its start wait of 10 is its first clock whatever wait is asked, then its 48-minute
 		// lease less the 7-minute drain window, 3 for the events read last, the drain window and 5 for the job to end once the
-		// deployment goes, two catch-ups (the worker restart's and the deployment's end's) and 4 + 5 to close. There is no requeue
+		// deployment goes, two catch-ups (the worker restart's and the deployment's end's) and 7 + 5 to close. There is no requeue
 		// window (#503). Its run's deadline is its budget, 115, which holds the start wait.
-		{"row A on plgrid-now, 30", rowOf("alpha-athena-now-serve"), 30, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 4 + 5, 115, 11 + 3 + 5 + 2 + 4 + 5},
-		{"row A on plgrid-now, 2 h asked", rowOf("alpha-athena-now-serve"), 120, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 4 + 5, 115, 11 + 3 + 5 + 2 + 4 + 5},
+		{"row A on plgrid-now, 30", rowOf("alpha-athena-now-serve"), 30, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 7 + 5, 115, 11 + 3 + 5 + 2 + 7 + 5},
+		{"row A on plgrid-now, 2 h asked", rowOf("alpha-athena-now-serve"), 120, 11 + 10 + 41 + 3 + 7 + 5 + 2 + 7 + 5, 115, 11 + 3 + 5 + 2 + 7 + 5},
 		// The router row on plgrid-now (issue #521) is row A's without the events read last: the start wait of 10, the 48-minute lease less
-		// the 7-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 4 + 5 to close. Its
+		// the 7-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 7 + 5 to close. Its
 		// run's deadline is its budget, 115.
-		{"the router row on plgrid-now, 30", rowOf("beta-athena-now-router"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 4 + 5, 115, 11 + 5 + 2 + 4 + 5},
-		{"the router row on plgrid-now, 2 h asked", rowOf("beta-athena-now-router"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 4 + 5, 115, 11 + 5 + 2 + 4 + 5},
+		{"the router row on plgrid-now, 30", rowOf("beta-athena-now-router"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 7 + 5, 115, 11 + 5 + 2 + 7 + 5},
+		{"the router row on plgrid-now, 2 h asked", rowOf("beta-athena-now-router"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 7 + 5, 115, 11 + 5 + 2 + 7 + 5},
 		// The keeper row on plgrid-now (issue #521) adds up as the router row does: its stream and the controller's restart are before the drain start.
-		{"the keeper row on plgrid-now, 30", rowOf("beta-athena-now-keeper"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 4 + 5, 115, 11 + 5 + 2 + 4 + 5},
+		{"the keeper row on plgrid-now, 30", rowOf("beta-athena-now-keeper"), 30, 11 + 10 + 41 + 7 + 5 + 2 + 7 + 5, 115, 11 + 5 + 2 + 7 + 5},
 		// The bulk row on plgrid-now (issue #521) adds up as the router row does: both phases are before the drain start.
 		// The bulk row adds 5 for the staging of the shipped agent its test shim execs, before the deployment (StageAgentWait; issue #521, option (A)).
-		{"the bulk row on plgrid-now, 30", rowOf("beta-athena-now-bulk"), 30, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 4 + 5, 115, 11 + 5 + 5 + 2 + 4 + 5},
-		{"the bulk row on plgrid-now, 2 h asked", rowOf("beta-athena-now-bulk"), 120, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 4 + 5, 115, 11 + 5 + 5 + 2 + 4 + 5},
-		{"the keeper row on plgrid-now, 2 h asked", rowOf("beta-athena-now-keeper"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 4 + 5, 115, 11 + 5 + 2 + 4 + 5},
+		{"the bulk row on plgrid-now, 30", rowOf("beta-athena-now-bulk"), 30, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 7 + 5, 115, 11 + 5 + 5 + 2 + 7 + 5},
+		{"the bulk row on plgrid-now, 2 h asked", rowOf("beta-athena-now-bulk"), 120, 11 + 5 + 10 + 41 + 7 + 5 + 2 + 7 + 5, 115, 11 + 5 + 5 + 2 + 7 + 5},
+		{"the keeper row on plgrid-now, 2 h asked", rowOf("beta-athena-now-keeper"), 120, 11 + 10 + 41 + 7 + 5 + 2 + 7 + 5, 115, 11 + 5 + 2 + 7 + 5},
 		// The router row on Helios (issue #566) is the router row's on the Helios clock: its wait in the queue, the 106-minute lease less
-		// the 15-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 4 + 5 to close. Its
+		// the 15-minute drain window, the drain window and 5 for the job to end once the deployment goes, two catch-ups and 7 + 5 to close. Its
 		// run's deadline is its wait and its budget, 213.
-		{"the router row on Helios, 30", rowOf("beta-helios-now-router"), 30, 11 + 30 + 91 + 15 + 5 + 2 + 4 + 5, 30 + 213, 11 + 5 + 2 + 4 + 5},
+		{"the router row on Helios, 30", rowOf("beta-helios-now-router"), 30, 11 + 30 + 91 + 15 + 5 + 2 + 7 + 5, 30 + 213, 11 + 5 + 2 + 7 + 5},
 		// Asked to wait 2 h, its wait is capped a minute before the deployment's first end: 106 - 15 - 1 = 90.
-		{"the router row on Helios, its wait capped a minute before the first end", rowOf("beta-helios-now-router"), 120, 11 + 90 + 91 + 15 + 5 + 2 + 4 + 5, 120 + 213, 11 + 5 + 2 + 4 + 5},
+		{"the router row on Helios, its wait capped a minute before the first end", rowOf("beta-helios-now-router"), 120, 11 + 90 + 91 + 15 + 5 + 2 + 7 + 5, 120 + 213, 11 + 5 + 2 + 7 + 5},
 		// A model row on Sano (issue #735; sanomodel.go): the wait in the queue, the 106-minute lease (every request, the KV reads and the stream are before
-		// the drain start, which it covers), the drain window and 5 for the job to end once the deployment goes, one catch-up and 4 + 5 to close. Its wait is
+		// the drain start, which it covers), the drain window and 5 for the job to end once the deployment goes, one catch-up and 6 + 5 to close. Its wait is
 		// capped a minute before the deployment's first end, 106 - 15 - 1 = 90, when 2 h is asked. Its run's deadline is its wait and its budget, 150.
-		{"a model row on Sano, 30", rowOf(SanoModelNanbeigeName), 30, 11 + 30 + 106 + 5 + 1 + 4 + 5, 30 + 150, 11 + 5 + 1 + 4 + 5},
-		{"a model row on Sano, its wait capped a minute before the first end", rowOf(SanoModelInklingName), 120, 11 + 90 + 106 + 5 + 1 + 4 + 5, 120 + 150, 11 + 5 + 1 + 4 + 5},
+		{"a model row on Sano, 30", rowOf(SanoModelNanbeigeName), 30, 11 + 30 + 106 + 5 + 1 + 6 + 5, 30 + 150, 11 + 5 + 1 + 6 + 5},
+		{"a model row on Sano, its wait capped a minute before the first end", rowOf(SanoModelInklingName), 120, 11 + 90 + 106 + 5 + 1 + 6 + 5, 120 + 150, 11 + 5 + 1 + 6 + 5},
 		// Row B on plgrid-now (issue #376): its start wait of 10, the predecessor's 21-minute lease and 5 for its job to be seen
 		// gone from the slot, 3 for the successor's Allocation and the successor's own start wait of 10, then 12 and 5 for it to
 		// be ready, 1 for the guard's last looks, the 7-minute drain window and 5 for the jobs to end once the deployment goes,
-		// two catch-ups and 4 + 5 to close. Its bounds are its two start waits and the lease, 41; its run's deadline is its
-		// budget, 118.
-		{"row B on plgrid-now, 30", rowOf("alpha-athena-now-nooverlap"), 30, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 4 + 5, 118, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 4 + 5},
-		{"row B on plgrid-now, 2 h asked", rowOf("alpha-athena-now-nooverlap"), 120, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 4 + 5, 118, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 4 + 5},
+		// two catch-ups and 7 + 5 to close. Its bounds are its two start waits and the lease, 41; its run's deadline is its
+		// budget, 122.
+		{"row B on plgrid-now, 30", rowOf("alpha-athena-now-nooverlap"), 30, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 7 + 5, 122, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 7 + 5},
+		{"row B on plgrid-now, 2 h asked", rowOf("alpha-athena-now-nooverlap"), 120, 11 + 10 + 21 + 5 + 3 + 10 + 12 + 5 + 1 + 7 + 5 + 2 + 7 + 5, 122, 11 + 5 + 3 + 12 + 5 + 1 + 7 + 5 + 2 + 7 + 5},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := time.Duration(c.pending) * time.Minute
@@ -95,7 +99,7 @@ func TestEachStackRowsWorstCaseIsItsWaitsAddedUp(t *testing.T) {
 			}
 			// The run's context ends the ledger's read after the scenario, so it must outlast every wait but Close's, which
 			// takes a time of its own: otherwise a run in time fails on its last read.
-			if got, min := c.row.RunDeadline(p), c.row.WorstCase(p)-CloseTimeout; got < min {
+			if got, min := c.row.RunDeadline(p), c.row.WorstCase(p)-c.row.CloseTimeout(); got < min {
 				t.Errorf("the run's deadline %s is below its waits, %s", got, min)
 			}
 		})
@@ -109,39 +113,135 @@ func TestTheStartupInTheWorstCaseIsTheStacksOwn(t *testing.T) {
 	}
 }
 
-// Close's own time holds its wait for the run's Allocations to go (AllocationsGoneWait) and, after it, what it had before that wait was
+// Each row's Close holds its wait for the run's Allocations to go (its AllocationsGoneWait) and, after it, what Close had before that wait was
 // added: 5 minutes for hpcburst down (stack.DownTimeout) and the cancel of the run's jobs (EndJobs, a look every 5 s).
 func TestCloseTimeoutHoldsTheAllocationsWaitAndTheStop(t *testing.T) {
-	if got := CloseTimeout - AllocationsGoneWait; got < 5*time.Minute {
-		t.Errorf("CloseTimeout %s leaves %s after the Allocations' wait of %s, under the 5 minutes of the stop and the cancel", CloseTimeout, got, AllocationsGoneWait)
+	for _, r := range Rows() {
+		if got := r.CloseTimeout() - r.AllocationsGoneWait(); got < 5*time.Minute {
+			t.Errorf("%s: Close's %s leaves %s after the Allocations' wait of %s, under the 5 minutes of the stop and the cancel", r.Name, r.CloseTimeout(), got, r.AllocationsGoneWait())
+		}
 	}
-	if stack.DownTimeout+time.Minute > 5*time.Minute {
-		t.Errorf("hpcburst down's bound %s and a minute for the cancel are over the 5 minutes Close keeps for them", stack.DownTimeout)
+	if stack.DownTimeout+time.Minute > StopAndCancel {
+		t.Errorf("hpcburst down's bound %s and a minute for the cancel are over the %s Close keeps for them", stack.DownTimeout, StopAndCancel)
 	}
 }
 
-// Close's wait for the run's Allocations holds their delete path from the direct delete after the verdict (AllocationsGoneWait): a minute
-// for the cancel of a job that still runs and its end, the accounting record's wait for its final read, at most the profile's lostGrace,
-// and a minute for the controller's passes and the removal of the files. Every stack row's profile is read as shipped: a lostGrace above the default, or a profile that sets none, which is the
-// default (slurm.DefaultLostGrace), is checked against it.
-func TestTheAllocationsWaitHoldsTheProfilesLostGrace(t *testing.T) {
-	if AllocationsGoneWait != 4*time.Minute {
-		t.Errorf("AllocationsGoneWait = %s; the figures of TestEachStackRowsWorstCaseIsItsWaitsAddedUp were worked out with 4 minutes", AllocationsGoneWait)
+// The bound's arithmetic, by hand: the longer of a running job's delete path (its KillWait, EpilogMargin's minute and its lostGrace) and an
+// unresolved submission's (its inflightWindow), and PassesMargin's minute. The cases are the shipped profiles' (Athena's and Helios's KillWait
+// of 180 s, Sano's of 30 s, lostGrace 2 min, inflightWindow 5 min), and a submission whose window outlasts a running job's path.
+func TestTheBoundHoldsARunningJobAndAnUnresolvedSubmission(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		t    Teardown
+		want time.Duration
+	}{
+		{"Athena and Helios: the running job's 3 + 1 + 2 over the window's 5, then 1", Teardown{180 * time.Second, 2 * time.Minute, 5 * time.Minute}, 7 * time.Minute},
+		{"Sano: the unresolved submission's window of 5 over the running job's 0.5 + 1 + 2, then 1", Teardown{30 * time.Second, 2 * time.Minute, 5 * time.Minute}, 6 * time.Minute},
+		{"a long window: 10, then 1", Teardown{180 * time.Second, 2 * time.Minute, 10 * time.Minute}, 11 * time.Minute},
+		{"a long lostGrace: 3 + 1 + 6 over the window's 5, then 1", Teardown{180 * time.Second, 6 * time.Minute, 5 * time.Minute}, 11 * time.Minute},
+	} {
+		if got := c.t.Bound(); got != c.want {
+			t.Errorf("%s: Bound = %s, want %s", c.name, got, c.want)
+		}
 	}
+}
+
+// Every stack row's profile has its Teardown (teardowns), and each is the profile's own as shipped: its KillWait from its facts (scontrol show
+// config), however the profile records it ("180 sec", or kill_wait_s: 180 in a fact's value or in its limits' value), its lostGrace and its
+// inflightWindow (the framework's defaults, 2 and 5 minutes, when it sets none). MaxAllocationsGoneWait is the longest bound, the one the
+// script's release waits for.
+func TestEachProfilesTeardownIsItsOwn(t *testing.T) {
+	var longest time.Duration
 	for _, r := range Rows() {
-		pp := shippedProfile(t, r.ProfileName())
-		grace := slurm.DefaultLostGrace
-		if pp.LostGrace != nil {
-			d, err := pp.LostGrace.AsDuration()
-			if err != nil {
-				t.Fatalf("%s: the profile %s's lostGrace: %v", r.Name, r.ProfileName(), err)
+		name := r.ProfileName()
+		want, ok := teardowns[name]
+		if !ok {
+			t.Errorf("%s: its profile %s has no Teardown: its Close would wait the longest bound, not its own", r.Name, name)
+			continue
+		}
+		pp := shippedProfile(t, name)
+		got := Teardown{LostGrace: slurm.DefaultLostGrace, InflightWindow: 5 * time.Minute}
+		for _, f := range []struct {
+			d   *v1alpha1.Duration
+			dst *time.Duration
+		}{{pp.LostGrace, &got.LostGrace}, {pp.InflightWindow, &got.InflightWindow}} {
+			if f.d != nil {
+				d, err := f.d.AsDuration()
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				*f.dst = d
 			}
-			grace = d
 		}
-		if grace+2*time.Minute > AllocationsGoneWait {
-			t.Errorf("%s: the profile %s's lostGrace %s and two minutes are over the close's wait for the Allocations, %s", r.Name, r.ProfileName(), grace, AllocationsGoneWait)
+		kw, err := profileKillWait(pp)
+		if err != nil {
+			t.Errorf("%s: the profile %s's KillWait: %v", r.Name, name, err)
 		}
+		got.KillWait = kw
+		if got != want {
+			t.Errorf("%s: the profile %s says %+v, its Teardown is %+v", r.Name, name, got, want)
+		}
+		longest = max(longest, r.AllocationsGoneWait())
 	}
+	if longest != MaxAllocationsGoneWait {
+		t.Errorf("the longest of the rows' bounds is %s, MaxAllocationsGoneWait %s", longest, MaxAllocationsGoneWait)
+	}
+}
+
+// profileKillWait is the KillWait a profile's facts record, found under the name kill_wait (a value like "180 sec") or kill_wait_s (a
+// number of seconds), wherever in its untyped block; an error unless exactly one is there.
+func profileKillWait(pp v1alpha1.PlatformProfileSpec) (time.Duration, error) {
+	if pp.Profile == nil {
+		return 0, errors.New("the profile has no facts")
+	}
+	var doc any
+	if err := json.Unmarshal(pp.Profile.Raw, &doc); err != nil {
+		return 0, err
+	}
+	var found []time.Duration
+	var walk func(any) error
+	walk = func(o any) error {
+		switch v := o.(type) {
+		case map[string]any:
+			for k, x := range v {
+				if k == "kill_wait" || k == "kill_wait_s" {
+					if m, ok := x.(map[string]any); ok {
+						x = m["value"]
+					}
+					var secs float64
+					switch y := x.(type) {
+					case float64:
+						secs = y
+					case string:
+						if _, err := fmt.Sscanf(y, "%g sec", &secs); err != nil {
+							return fmt.Errorf("%s %q is not seconds", k, y)
+						}
+					default:
+						return fmt.Errorf("%s is %v, not seconds", k, x)
+					}
+					found = append(found, time.Duration(secs*float64(time.Second)))
+					continue
+				}
+				if err := walk(x); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, x := range v {
+				if err := walk(x); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(doc); err != nil {
+		return 0, err
+	}
+	if len(found) != 1 {
+		return 0, fmt.Errorf("the facts record KillWait %d times, want once", len(found))
+	}
+	return found[0], nil
 }
 
 // liveWaits are every bounded wait in the live steps, which no dry run reaches, in full, each with what covers it in Row.WorstCase: the
@@ -151,10 +251,10 @@ func TestTheAllocationsWaitHoldsTheProfilesLostGrace(t *testing.T) {
 // sleep, under a deadline listed here); "a call" (one read's own bound, inside the wait that makes it); "a goroutine" (the guard's, the
 // sampler's and the prober's own, which no step waits on past what is listed).
 var liveWaits = map[string]string{
-	"Close: context.WithTimeout(CloseTimeout)": "term: CloseTimeout",
+	"Close: context.WithTimeout(r.cfg.Row.CloseTimeout())": "term: the row's CloseTimeout",
 	// Close's release of the run, after its verdict and before hpcburst down: the deployments and the Allocations deleted directly, and the
-	// wait for the Allocations to be gone (releaseRun, allocationsGone). CloseTimeout holds it.
-	"allocationsGone: stack.BoundedDeadline(r.goneBound())":                                       "term: CloseTimeout, which holds AllocationsGoneWait",
+	// wait for the Allocations to be gone (releaseRun, allocationsGone). The row's CloseTimeout holds it.
+	"allocationsGone: stack.BoundedDeadline(r.goneBound())":                                       "term: the row's CloseTimeout, which holds its AllocationsGoneWait",
 	"allocationsGone: time.After(every)":                                                          "pacing",
 	"deleteAllocations: context.WithTimeout(stack.APICallTimeout)":                                "a call",
 	"releaseRun: context.WithTimeout(stack.APICallTimeout)":                                       "a call",
@@ -306,7 +406,7 @@ func TestTheLiveStepsWaitOnWhatTheSumsCount(t *testing.T) {
 	}
 	for file, calls := range map[string][]string{
 		"alpha_live_test.go": {"context.WithTimeout(context.Background(), cfg.Row.RunDeadline(cfg.PendingMax))"},
-		"steps_live_test.go": {"return r.tm.StartTimeout + ReadyMargin", "r.watch.ResetsDecideNothing()", "return AllocationsGoneWait"},
+		"steps_live_test.go": {"return r.tm.StartTimeout + ReadyMargin", "r.watch.ResetsDecideNothing()", "return r.cfg.Row.AllocationsGoneWait()"},
 		"guard_live_test.go": {"wait = GuardResultLooks * r.every()", "return GuardEvery"},
 		// A catch-up that cannot tell ends a run that judges what it read, whichever job started.
 		"live_flows_test.go": {

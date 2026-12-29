@@ -358,10 +358,10 @@ conformance-helios|helios|helios|plgrid|-|-|ACCOUNT_HELIOS_CPU|0|1|1Gi|00:05:00|
 conformance-helios-gh200|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|1|1Gi|00:05:00|57|-C memfs|10
 conformance-athena|athena|athena|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|4|32Gi|00:05:00|57|-|10
 real-engine|helios|-|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|00:57:00|79|-C memfs
-alpha-athena-handover|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|01:46:00|150|-
-alpha-helios-nooverlap|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|01:46:00|218|-C memfs
-tunnel-hour-helios|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|02:17:00|171|-C memfs
-tunnel-hour-athena|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|02:17:00|171|-
+alpha-athena-handover|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|01:46:00|152|-
+alpha-helios-nooverlap|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|01:46:00|222|-C memfs
+tunnel-hour-helios|helios|helios|plgrid-gpu-gh200|now|now|ACCOUNT_HELIOS_GH200|1|72|120000M|02:17:00|175|-C memfs
+tunnel-hour-athena|athena|athena|plgrid-gpu-a100|-|-|ACCOUNT_ATHENA_A100|1|16|125Gi|02:17:00|175|-
 alpha-athena-now-serve|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 alpha-athena-now-stage|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:30:00|60|-|10
 alpha-athena-now-stage-qwen3-vl|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:30:00|60|-|10
@@ -369,10 +369,10 @@ alpha-sano-stage|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|00:30:00|60|--qo
 alpha-sano-serve|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-model-nanbeige|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-model-inkling|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
-alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|199|--qos=gpu1 -J hb-estimate
-alpha-sano-handover|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
+alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|202|--qos=gpu1 -J hb-estimate
+alpha-sano-handover|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|151|--qos=gpu1 -J hb-estimate
 beta-sano-llmlab-baseline|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
-alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|118|-|10
+alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|122|-|10
 beta-athena-now-router|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 beta-athena-now-keeper|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
 beta-athena-now-bulk|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:48:00|115|-|10
@@ -529,7 +529,7 @@ apply_tunnel_lease() {
     case $name in
       tunnel-hour-*)
         TLIMIT[$name]=$(printf '%02d:%02d:00' $((v / 60)) $((v % 60)))
-        TMIN[$name]=$((v + 34))
+        TMIN[$name]=$((v + 38))
         [ -z "${OGSET[$name]:-}" ] || OGMIN[$name]=$(((v + 9) / 10 * 10)) ;;
     esac
   done
@@ -1022,6 +1022,7 @@ check_alpha_settings() {
 
 OUT=""
 ACTIVE_HOST=""      # the host of the cluster test in flight, for cleanup
+ACTIVE_STAGING=""   # the staging root of its Provider, as the login node expands it (save_agent_logs)
 JOBID=""            # the real-engine job this run submitted
 CHILD=""
 INTERRUPTED=""
@@ -1273,13 +1274,15 @@ clean_abs_path() {
 # recorded nothing more to judge. An Allocation's files at the provider, its staging directory with its credential, go in its delete path: the Provider's
 # controller cancels its job, keeps its accounting, removes the files, then lifts the finalizer (HBEP-4). A down while one is in that path, or never
 # released, stops the controllers first, and the run's stack is thrown away, so nothing would remove them after. So it deletes every ModelDeployment of
-# the stack (the stack is the run's own), then every Allocation, and waits, up to ALLOCATIONS_GONE_SECONDS (internal/alpha, AllocationsGoneWait, which
-# hack/livechecks compares), until no Allocation is left in the stack's API, deleting them again on each read while any is left: one the lifecycle
-# controller provisioned before it saw its deployment go goes too. kubectl is the stack's own k3s from LIVE_BIN_DIR, each call bounded, with
+# the stack (the stack is the run's own), then every Allocation, and waits, up to ALLOCATIONS_GONE_SECONDS, until no Allocation is left in the stack's
+# API, deleting them again on each read while any is left: one the lifecycle
+# controller provisioned before it saw its deployment go goes too. The bound is the longest of the rows' (internal/alpha, MaxAllocationsGoneWait: each
+# profile's KillWait, an epilog's minute and its lostGrace, or its inflightWindow, whichever is longer, and a minute; hack/livechecks compares them), so
+# that it holds whichever row was stopped. kubectl is the stack's own k3s from LIVE_BIN_DIR, each call bounded, with
 # K3S_DATA_DIR and KUBECONFIG set to the stack's own state directory: never the host's (a bare k3s reads /etc/rancher/k3s/config.yaml) and never another
 # API. Its output stays in the record directory. Returns 1, saying an Allocation's files may be left at the provider, with a count and never a name, when
 # one remained at the bound, the API could not be read, a delete failed, or the stack's k3s or kubeconfig is not there; the stack is stopped all the same.
-ALLOCATIONS_GONE_SECONDS=${LIVE_ALLOCATIONS_GONE_SECONDS:-240}
+ALLOCATIONS_GONE_SECONDS=${LIVE_ALLOCATIONS_GONE_SECONDS:-420}
 ALLOCATIONS_POLL_SECONDS=${LIVE_ALLOCATIONS_POLL_SECONDS:-5}
 stack_kubectl() { # <state dir> <kubectl argument>...
   local st=$1
@@ -1321,6 +1324,45 @@ release_run_allocations() {
   return 1
 }
 
+# save_agent_logs: before the release deletes the run's Allocations, and with them their directories at the provider, which hold their agents' logs,
+# each run Allocation's agent log is copied into the record directory's evidence directory, as the test's own close keeps the logs of a run that recorded no
+# PASS (internal/alpha, keepAgentLogs); a stopped run recorded nothing, so its logs are always kept. The log is the job's standard error,
+# <staging>/alloc/<tag>/job.err (agentapi.AllocationDir, agentapi.JobErrorName), its first AGENT_LOG_MAX bytes, read over the run's own host (remote), one
+# tag at a time, into evidence/agent-<n>.log, mode 600. The tags are the run's own (own_tags, each written down before its submission); the staging root
+# is the run's Provider's (ACTIVE_STAGING: the Sano rows' own directory, else the profile's $SCRATCH), expanded on the login node. A log that is not there
+# (a job that never started) is skipped; one that cannot be read is counted and said, and the release goes on: the evidence is best effort, the files are not.
+AGENT_LOG_MAX=4194304
+save_agent_logs() {
+  local tags tag n=0 saved=0 absent=0 failed=0 rc root dst f
+  [ -n "$ACTIVE_HOST" ] && [ -n "$REC_DIR" ] || return 0
+  tags=$(own_tags)
+  [ -n "$tags" ] || return 0
+  root=${ACTIVE_STAGING:-}
+  # The root goes into the remote script as text: an absolute path, or one that starts with a variable the login node expands, of safe characters.
+  if ! printf '%s\n' "$root" | grep -q -E -x '(\$[A-Za-z_][A-Za-z0-9_]*)?(/[A-Za-z0-9._/-]*)?' || [ -z "$root" ] || case "$root/" in */../*) true ;; *) false ;; esac; then
+    say "cleanup: the run's agent logs could not be kept before its Allocations' release: the run's staging root is not a plain path"
+    return 0
+  fi
+  dst="$REC_DIR/evidence"
+  mkdir -p "$dst" && chmod 700 "$dst" || { say "cleanup: the run's agent logs could not be kept: the evidence directory could not be made"; return 0; }
+  for tag in $tags; do
+    n=$((n+1)); f="$dst/agent-$n.log"
+    rc=0
+    remote "$ACTIVE_HOST" >"$f" <<EOS || rc=$?
+root="$root"
+$(preamble tag "$tag" max "$AGENT_LOG_MAX")
+p="\$root/alloc/\$tag/job.err"
+if [ -r "\$p" ]; then head -c "\$max" -- "\$p"; else exit 3; fi
+EOS
+    case $rc in
+      0) chmod 600 "$f"; saved=$((saved+1)) ;;
+      3) rm -f "$f"; absent=$((absent+1)) ;;
+      *) rm -f "$f"; failed=$((failed+1)) ;;
+    esac
+  done
+  say "cleanup: kept $saved agent log(s) of the run's Allocations in the record directory before their release ($absent not there; $failed could not be read)"
+}
+
 # stop_run_stack: the run's own stack, stopped BEFORE its jobs are cancelled (the review of PR 809, point 1). The launcher detaches its supervisor, so a test that a
 # timeout or a signal stopped never ran its Go cleanup, and the run's controller is still running: it can submit another job, and reopen relays, after the cancel by
 # tag. The test wrote the stack's state directory to its record directory before it started the stack (internal/alpha, StackStateFile: "state=<dir>/st"); it is read as
@@ -1346,6 +1388,8 @@ stop_run_stack() {
     say "cleanup: the run's stack could not be stopped: the run's hpcburst build is not there, so its controller may still be running: stop it by hand"
     return 1
   fi
+  # The evidence first: the release deletes the Allocations' directories, which hold the agents' logs.
+  save_agent_logs
   release_run_allocations "$st" || released=1
   if timeout --kill-after=10 "$STACK_DOWN_SECONDS" "$bin" down --state-dir "$st" >"$REC_DIR/stack-down.log" 2>&1; then
     STACK_STOPPED=1
@@ -2072,6 +2116,8 @@ run_cluster() {
   esac
   JOBID=""; CLEAN_TRIES=0; NOT_RUN=0; FINDING=0; TEST_STOPPED=0; RE_PENDING_JOB=""; RE_PENDING_BOUND=0; STACK_STOPPED=0
   ACTIVE_HOST=$host
+  # The run's Provider's staging root, for the agent logs a stopped run's cleanup keeps (save_agent_logs): the Sano rows' own (env_alpha), else the profile's.
+  case $n in alpha-sano-*|beta-sano-*) ACTIVE_STAGING=${S[LIVE_SANO_STAGING_DIR]:-} ;; *) ACTIVE_STAGING='$SCRATCH' ;; esac
   t0=$(date +%s)
   execute_cluster "$n" || { [ "$NOT_RUN" = 1 ] || [ "$FINDING" = 1 ] || verdict=1; }
   # The run's own stack first, then its jobs: a stack that is still running could submit another job after the cancel (stop_run_stack).

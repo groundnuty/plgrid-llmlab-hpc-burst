@@ -6,11 +6,13 @@ package alpha
 // is thrown away once hpcburst down has run, its store with it, so a down while an Allocation is still in that path, or never released,
 // stops the controllers before the files go, and nothing removes them after.
 //
-// So a row's teardown, once its verdict is decided and recorded (Run writes the record and the text to post, then closes the steps), deletes
-// the run's deployments and then its Allocations directly, with no drain, which after the verdict proves nothing, and waits until every
-// Allocation is gone before down (liveRun.Close, releaseRun, within AllocationsGoneWait). One still there at the bound fails the row: it is
-// named in the test's log and the private record (AllocationsLeftFile), and the text to post says so in fixed words, with a count
-// (FilesLeftWords). hack/live-checks.sh does the same, in the same order, for a run that was stopped before its own close.
+// So a row's teardown, once its verdict is decided and recorded (Run writes the record and the text to post, then closes the steps), and
+// once the evidence of a run that recorded no PASS is kept (the agents' logs, which the Allocations' directories hold), deletes the run's
+// deployments and then its Allocations directly, with no drain, which after the verdict proves nothing, and waits until every Allocation is
+// gone before down (liveRun.Close, releaseRun, within the row's AllocationsGoneWait, from its profile). One still there at the bound fails
+// the row: it is named in the test's log and the private record (AllocationsLeftFile), and the text to post says so in fixed words, with a
+// count (FilesLeftWords). hack/live-checks.sh does the same, in the same order, for a run that was stopped before its own close, its agents'
+// logs saved first.
 
 import (
 	"errors"

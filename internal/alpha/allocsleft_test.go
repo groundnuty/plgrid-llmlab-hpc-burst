@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -214,6 +215,9 @@ type endedRun struct {
 	*liveRun
 	p      *providerDouble
 	broken bool
+	// panics makes the scenario panic as it ends, after the providerDouble is armed: a step that panics, which leaves no record and does not
+	// mark the test failed before Run's deferred close runs.
+	panics bool
 	atEnd  map[string]string
 }
 
@@ -226,6 +230,9 @@ func (s endedRun) TunnelHour(ctx context.Context, _ Plan) (TunnelHourObs, error)
 		s.atEnd[a.Name] = fmt.Sprintf("phase %s, deleting %t", a.Status.AtProvider.Phase, !a.DeletionTimestamp.IsZero())
 	}
 	s.p.arm()
+	if s.panics {
+		panic("a step of the run panicked")
+	}
 	if s.broken {
 		return TunnelHourObs{}, errors.New("the scenario broke")
 	}
@@ -294,6 +301,11 @@ func (w *goneWorld) run(t *testing.T) ([]string, error) {
 	}
 	done := make(chan result, 1)
 	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				done <- result{err: fmt.Errorf("the run panicked: %v", p)}
+			}
+		}()
 		f, err := Run(context.Background(), w.cfg, w.steps, w.rec, t.Logf)
 		done <- result{f, err}
 	}()
@@ -529,6 +541,87 @@ func TestAPassHeadBecomesAFailWhenAnAllocationWasLeft(t *testing.T) {
 		"tunnel-hour-athena: PASS (posts to #145)\n"} {
 		if got := failHead(other, row); got != other {
 			t.Errorf("failHead(%q) = %q, want it unchanged", other, got)
+		}
+	}
+}
+
+// A run that recorded no PASS keeps its agents' logs before the release deletes the Allocations' directories that hold them (the delta review of
+// #903), a step that panics included: Run's deferred close then runs before the test is marked failed, and with no record. The release still
+// happens, after the evidence.
+//
+//livecheck:none a unit test of the rows' close, with a double of hpcburst and a fake API; it runs no row
+func TestAPanickingStepKeepsTheAgentsLogsBeforeTheFirstDelete(t *testing.T) {
+	w := newGoneWorld(t, []allocPlan{{name: "alpha-0a1b2c3d4e-s2def", phase: v1alpha1.AllocationRunning, goneAfter: 1}}, false)
+	w.steps.panics = true
+	_, err := w.run(t)
+	if err == nil || !strings.Contains(err.Error(), "the run panicked: a step of the run panicked") {
+		t.Fatalf("the run's end is %v, want the step's panic", err)
+	}
+	want := []string{"evidence", "delete_ModelDeployment_alpha-0a1b2c3d4e", "delete_Allocation_alpha-0a1b2c3d4e-s2def", "gone_alpha-0a1b2c3d4e-s2def", "down"}
+	if got := w.events(t); !equalStrings(got, want) {
+		t.Errorf("what happened, in order: %v; want %v: the agents' logs kept before the first delete", got, want)
+	}
+	if got := w.p.atFirstDelete; got != "no record, no whole text to post" {
+		t.Errorf("when the first delete came: %s; a panicking step records nothing", got)
+	}
+}
+
+// A release that fails fails the row, a recorded PASS too, and keeps the stack's logs, the controllers' account of the delete path (the delta review
+// of #903). A recorded PASS keeps no agents' logs: only a run that recorded no PASS does. Here Close runs on a record that says pass, with an
+// Allocation whose delete never ends, and the stack's state holds a controller's log.
+//
+//livecheck:none a unit test of the rows' close, with a double of hpcburst and a fake API; it runs no row
+func TestAFailedReleaseKeepsTheStacksLogs(t *testing.T) {
+	w := newGoneWorld(t, []allocPlan{{name: "alpha-0a1b2c3d4e-x7k2p", phase: v1alpha1.AllocationEnded, deleting: true, stuck: true}}, false)
+	w.steps.goneWait = 300 * time.Millisecond
+	if err := w.rec.SaveJSON(RecordFile, map[string]any{"row": w.cfg.Row.Name, "verdict": "pass"}); err != nil {
+		t.Fatal(err)
+	}
+	logs := filepath.Join(w.steps.h.State, "logs")
+	if err := os.MkdirAll(logs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logs, "controller.log"), []byte("the Allocation's finalizer stays: a job is completing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.p.arm()
+	err := w.steps.liveRun.Close(context.Background())
+	var left *AllocationsLeftError
+	if !errors.As(err, &left) {
+		t.Fatalf("Close: %v; want the release's failure", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(w.cfg.Out, EvidenceDir, "controller.log")); err != nil || !strings.Contains(string(b), "a job is completing") {
+		t.Errorf("the stack's controller log is not kept after a failed release (%v): %q", err, b)
+	}
+	if got := w.events(t); slices.Contains(got, "evidence") {
+		t.Errorf("what happened: %v; a recorded PASS keeps no agents' logs", got)
+	}
+}
+
+// What the close reads of the verdict: a record whose verdict is pass is a recorded PASS; no record, an unreadable one and every other verdict are
+// none, so the evidence is kept.
+//
+//livecheck:none a unit test of the rows' close; it runs no row
+func TestOnlyARecordThatSaysPassIsARecordedPass(t *testing.T) {
+	for _, c := range []struct {
+		name, record string
+		want         bool
+	}{
+		{"pass", `{"verdict": "pass"}`, true},
+		{"fail", `{"verdict": "fail"}`, false},
+		{"not run", `{"verdict": "not run"}`, false},
+		{"no verdict", `{"row": "x"}`, false},
+		{"not JSON", `pass`, false},
+		{"no record", "", false},
+	} {
+		dir := t.TempDir()
+		if c.record != "" {
+			if err := os.WriteFile(filepath.Join(dir, RecordFile), []byte(c.record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := RecordedPass(dir); got != c.want {
+			t.Errorf("%s: RecordedPass = %t, want %t", c.name, got, c.want)
 		}
 	}
 }

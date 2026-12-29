@@ -383,7 +383,7 @@ type liveRun struct {
 	// endEvery is how often Close looks for the run's jobs to have ended; 0 is five seconds. A test sets it.
 	endEvery time.Duration
 	// goneWait bounds Close's wait for the run's Allocations to go before the stack stops (allocationsGone), and goneEvery is how often it
-	// looks; 0 is AllocationsGoneWait (goneBound) and five seconds. A test sets them. keepLogsFn, when a test sets it, keeps a failed run's
+	// looks; 0 is the row's AllocationsGoneWait (goneBound) and five seconds. A test sets them. keepLogsFn, when a test sets it, keeps a failed run's
 	// agents' logs in place of keepAgentLogs's reads: it says when, beside the release's deletes.
 	goneWait, goneEvery time.Duration
 	keepLogsFn          func(context.Context)
@@ -452,13 +452,14 @@ func newLiveRun(t *testing.T, cfg Config, w world) *liveRun {
 // decided, and its record and its text to post are written, before Close
 // deletes anything.
 func (r *liveRun) Close(ctx context.Context) error {
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), CloseTimeout)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.Row.CloseTimeout())
 	defer cancel()
 	r.stopGuard()
 	var errs []error
-	// A failed run keeps its evidence (issue #503): the agents' logs while the API and the jobs still answer, the stack's own once it
-	// has stopped and written them out.
-	keep := r.t.Failed() || r.keepEvidence
+	// A run keeps its evidence (issue #503) unless it recorded a PASS: the agents' logs while the API and the jobs still answer, before the
+	// release below deletes the Allocations' directories that hold them, and the stack's own once it has stopped and written them out. A
+	// failed check, a broken run and a panic (Run's deferred close runs before the test is marked failed, and with no record) all keep it.
+	keep := r.t.Failed() || r.keepEvidence || !RecordedPass(r.cfg.Out)
 	if keep {
 		r.logInstanceConditions() // the test log only, never the post (evidence_conditions_test.go)
 		r.keepAgentLogs(cctx)
@@ -472,7 +473,11 @@ func (r *liveRun) Close(ctx context.Context) error {
 			// provider and lifts the finalizer, and Close waits for every Allocation to be gone before down stops the controllers: the run's
 			// stack, its store with it, is thrown away after down, and an Allocation still in its delete path then would keep its files.
 			// A failure here is the row's, and the stack stops all the same.
-			errs = append(errs, r.releaseRun(cctx))
+			if rerr := r.releaseRun(cctx); rerr != nil {
+				// A release that fails fails the row, a recorded PASS too: the stack's logs, the controllers' account of the delete path,
+				// are kept for it below.
+				errs, keep = append(errs, rerr), true
+			}
 		}
 		r.stop.before(r.h)
 		// First, so that no controller submits a job after the cancel.
@@ -589,12 +594,13 @@ func (r *liveRun) allocationsGone(ctx context.Context) error {
 	}
 }
 
-// goneBound is the bound of Close's wait for the run's Allocations to go, AllocationsGoneWait, unless a test sets goneWait.
+// goneBound is the bound of Close's wait for the run's Allocations to go, the row's AllocationsGoneWait (its profile's), unless a test sets
+// goneWait.
 func (r *liveRun) goneBound() time.Duration {
 	if r.goneWait > 0 {
 		return r.goneWait
 	}
-	return AllocationsGoneWait
+	return r.cfg.Row.AllocationsGoneWait()
 }
 
 // deleteAllocations lists the Allocations of the run's stack, every namespace, and deletes each that is not yet being deleted, each call with

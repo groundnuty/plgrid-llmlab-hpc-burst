@@ -128,3 +128,16 @@ func (r *Recorder) ReadText(name string) (string, bool, error) {
 	}
 	return string(b), true, nil
 }
+
+// RecordedPass says whether the record directory holds a record whose verdict is "pass" (RecordFile, written by Run). No record, a record that
+// cannot be read, or any other verdict is no recorded PASS: the live steps' close keeps a run's evidence then (liveRun.Close).
+func RecordedPass(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, RecordFile))
+	if err != nil {
+		return false
+	}
+	var rec struct {
+		Verdict string `json:"verdict"`
+	}
+	return json.Unmarshal(b, &rec) == nil && rec.Verdict == "pass"
+}

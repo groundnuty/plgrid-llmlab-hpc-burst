@@ -95,6 +95,8 @@ case "$2 $3" in
   "delete modeldeployments."*) [ -z "${STUB_K3S_DELETE_FAIL:-}" ] || exit 1
           echo 'modeldeployment.hpcburst.groundnuty.github.io "alpha-seedmd" deleted' ;;
   "delete allocations."*) [ -z "${STUB_K3S_ALLOC_DELETE_FAIL:-}" ] || exit 1
+          # The delete path removes each Allocation's directory at the provider, its agent's log with it.
+          up && rm -rf "$STUB_STATE"/scratch-*/alloc
           up && [ ! -f "$STUB_STATE/alloc-deleted" ] && touch "$STUB_STATE/alloc-deleted"
           echo 'allocation.hpcburst.groundnuty.github.io "alpha-seedalloc-x7k2p" deleted' ;;
   "get allocations."*) [ -z "${STUB_K3S_FAIL:-}" ] || { echo "The connection to the server 127.0.0.1:29706 was refused" >&2; exit 1; }
@@ -224,8 +226,9 @@ func TestAnAllocationTheReleaseCannotSeeGoIsSaid(t *testing.T) {
 	}
 }
 
-// The release's bound is the test's own close's (internal/alpha, AllocationsGoneWait): read from the script and the package, never written beside
-// the script's number.
+// The release's bound is the longest of the test's own close's (internal/alpha, MaxAllocationsGoneWait, each profile's KillWait, epilog, lostGrace
+// or inflightWindow and passes), so that it holds whichever row was stopped: read from the script and the package, never written beside the script's
+// number.
 func TestTheReleasesBoundIsTheClosesWait(t *testing.T) {
 	b, err := os.ReadFile(scriptPath(t))
 	if err != nil {
@@ -236,8 +239,83 @@ func TestTheReleasesBoundIsTheClosesWait(t *testing.T) {
 		t.Fatal("the script has no ALLOCATIONS_GONE_SECONDS default")
 	}
 	seconds, _ := strconv.Atoi(string(m[1]))
-	if got := time.Duration(seconds) * time.Second; got != alpha.AllocationsGoneWait {
-		t.Errorf("the script's release waits %s for the run's Allocations, the test's close %s", got, alpha.AllocationsGoneWait)
+	got := time.Duration(seconds) * time.Second
+	if got != alpha.MaxAllocationsGoneWait {
+		t.Errorf("the script's release waits %s for the run's Allocations, the longest of the test's closes %s", got, alpha.MaxAllocationsGoneWait)
+	}
+	for _, r := range builtRows() {
+		if r.AllocationsGoneWait() > got {
+			t.Errorf("%s: its close waits %s for its Allocations, over the script's %s", r.Name, r.AllocationsGoneWait(), got)
+		}
+	}
+}
+
+// A stopped run's agents' logs are kept BEFORE the release deletes its Allocations, whose directories at the provider hold them (the delta review of
+// #903): the stub's Allocation directory holds the run's job's standard error, alloc/<tag>/job.err under the login node's $SCRATCH, and the stub k3s's
+// delete of the Allocations removes it, as the delete path does. The script copies it into the record directory's evidence directory first, mode 600,
+// says so by count and names neither the tag nor the path.
+func TestAStoppedRunsAgentLogsAreKeptBeforeTheRelease(t *testing.T) {
+	const row, tag, log = "alpha-athena-now-serve", "hb-alphaleft-aaaaaaaaaaaa", "agent: the image staged and verified\nagent: the engine started\n"
+	w := newAlphaWorld(t)
+	w.useStubK3s()
+	write(t, filepath.Join(w.state, "scratch-athena", "alloc", tag, "job.err"), log, 0o600)
+	res := w.run([]string{"STUB_ALPHA_MODE=stack-die", "LIVE_ALLOCATIONS_POLL_SECONDS=0", "LIVE_ALLOCATIONS_GONE_SECONDS=20"}, "--run", row, "--yes")
+	if res.code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", res.code, res.out)
+	}
+	w.noLeak(res.out)
+	w.contains(res, "cleanup: kept 1 agent log(s) of the run's Allocations in the record directory before their release (0 not there; 0 could not be read)", allocationsGone, downAnnounced)
+	if strings.Contains(res.out, tag) || strings.Contains(res.out, "job.err") {
+		t.Errorf("the output names the run's tag or the log's path:\n%s", res.out)
+	}
+	kept, _ := filepath.Glob(filepath.Join(w.out(), row+"-*", "evidence", "agent-*.log"))
+	if len(kept) != 1 {
+		t.Fatalf("the record directory keeps %d agent logs, want 1: %v", len(kept), kept)
+	}
+	b, err := os.ReadFile(kept[0])
+	if err != nil || string(b) != log {
+		t.Errorf("the kept agent log is %q (%v), want the job's standard error as it was before the release, %q", b, err, log)
+	}
+	if fi, err := os.Stat(kept[0]); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the kept agent log's mode: %v %v, want 600", fi, err)
+	}
+}
+
+// Where the script reads a stopped run's agents' logs is the run's Provider's staging root: a row whose Provider has its own (internal/alpha,
+// Row.ProviderStaging, the Sano rows') reads LIVE_SANO_STAGING_DIR, which env_alpha hands its test; every other stack row's profile, as shipped, has
+// $SCRATCH, which the script's root for it is.
+func TestTheStoppedRunsAgentLogsAreReadUnderTheProvidersStagingRoot(t *testing.T) {
+	b, err := os.ReadFile(scriptPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `case $n in alpha-sano-*|beta-sano-*) ACTIVE_STAGING=${S[LIVE_SANO_STAGING_DIR]:-} ;; *) ACTIVE_STAGING='$SCRATCH' ;; esac`) {
+		t.Fatal("the script's staging root for the agents' logs is not the one this test reads")
+	}
+	sano := regexp.MustCompile(`^(alpha|beta)-sano-`)
+	for _, r := range builtRows() {
+		if r.ProviderStaging != sano.MatchString(r.Name) {
+			t.Errorf("%s: its Provider's own staging directory %t, the script's Sano case %t", r.Name, r.ProviderStaging, sano.MatchString(r.Name))
+			continue
+		}
+		if r.ProviderStaging {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), "profiles", r.ProfileName()+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pp struct {
+			Spec struct {
+				StagingDir string `json:"stagingDir"`
+			} `json:"spec"`
+		}
+		if err := yaml.Unmarshal(raw, &pp); err != nil {
+			t.Fatal(err)
+		}
+		if pp.Spec.StagingDir != "$SCRATCH" {
+			t.Errorf("%s: its profile %s's stagingDir is %q, the script reads its agents' logs under $SCRATCH", r.Name, r.ProfileName(), pp.Spec.StagingDir)
+		}
 	}
 }
 
