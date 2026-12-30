@@ -57,8 +57,10 @@ func (t *transport) start(log *slog.Logger, name string, fn func(context.Context
 }
 
 // startTransport starts the transport for the job. The caller stops it,
-// whatever the error.
-func startTransport(job agent.Job, runDir, aid string, getenv func(string) string, stderr io.Writer, log *slog.Logger) (*transport, error) {
+// whatever the error. Each before, which only a test passes, runs on the built
+// transport before any of its parts that read it starts: Frpc.Run reads its
+// fields once it runs, so a field set after startTransport returns races it.
+func startTransport(job agent.Job, runDir, aid string, getenv func(string) string, stderr io.Writer, log *slog.Logger, before ...func(*transport)) (*transport, error) {
 	t := &transport{}
 	co := agent.ClientOptions{
 		Endpoint:        job.Config.Endpoint,
@@ -118,6 +120,9 @@ func startTransport(job agent.Job, runDir, aid string, getenv func(string) strin
 			agent.OnPortChange(ctx, control, func(int) { t.client.CloseIdle() })
 			return nil
 		})
+	}
+	for _, f := range before {
+		f(t)
 	}
 	// A refused frpc does not stop the agent: the Instance cannot be reached,
 	// and the controller ends it with TunnelNotConnected (HBEP-6, Path state).

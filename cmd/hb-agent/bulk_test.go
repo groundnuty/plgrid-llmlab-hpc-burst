@@ -189,7 +189,7 @@ type tRig struct {
 	root     string
 	runDir   string
 	tr       *transport
-	out      *bytes.Buffer
+	out      *syncWriter // the agent's log: read by the tests while the transport writes it
 	tokenSt  *startLog
 	bulkSt   *startLog
 	stopOnce sync.Once
@@ -267,9 +267,8 @@ func newTRig(t *testing.T, o rigOptions) *tRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &tRig{t: t, j: j, root: root, runDir: runDir, out: &bytes.Buffer{}, tokenSt: &startLog{}, bulkSt: &startLog{}}
-	logOut := &syncWriter{w: r.out}
-	log := slog.New(slog.NewTextHandler(logOut, nil))
+	r := &tRig{t: t, j: j, root: root, runDir: runDir, out: &syncWriter{w: &bytes.Buffer{}}, tokenSt: &startLog{}, bulkSt: &startLog{}}
+	log := slog.New(slog.NewTextHandler(r.out, nil))
 	getenv := func(k string) string {
 		switch k {
 		case "TMPDIR":
@@ -280,11 +279,9 @@ func newTRig(t *testing.T, o rigOptions) *tRig {
 		return ""
 	}
 	t.Setenv("HB_FAKE_SSH_LOG", j.sshLog)
-	tr, err := startTransport(aj, runDir, "aid", getenv, io.Discard, log)
-	if err != nil {
-		t.Fatalf("startTransport: %v", err)
-	}
-	r.tr = tr
+	// Everything the frpc's Run reads is set before it runs (startTransport's
+	// before): a field written after startTransport returns races Run, which
+	// starts with it (go test -race failed TestInstanceEndStopsBothFrpc on it).
 	// The recorders go in before the first Serve, which is what starts anything.
 	// They run after any hook the transport set, never in its place.
 	chain := func(prev func(agent.ProcessID), rec func(agent.ProcessID)) func(agent.ProcessID) {
@@ -295,23 +292,29 @@ func newTRig(t *testing.T, o rigOptions) *tRig {
 			rec(id)
 		}
 	}
-	tr.frpc.OnStart = chain(tr.frpc.OnStart, r.tokenSt.add)
-	if tr.bulk != nil {
-		tr.bulk.OnStart = chain(tr.bulk.OnStart, r.bulkSt.add)
-	}
-	if o.backoff > 0 {
-		tr.frpc.MinBackoff, tr.frpc.MaxBackoff = o.backoff, 4*o.backoff
+	tr, err := startTransport(aj, runDir, "aid", getenv, io.Discard, log, func(tr *transport) {
+		tr.frpc.OnStart = chain(tr.frpc.OnStart, r.tokenSt.add)
 		if tr.bulk != nil {
-			tr.bulk.MinBackoff, tr.bulk.MaxBackoff = o.backoff, 4*o.backoff
+			tr.bulk.OnStart = chain(tr.bulk.OnStart, r.bulkSt.add)
 		}
+		if o.backoff > 0 {
+			tr.frpc.MinBackoff, tr.frpc.MaxBackoff = o.backoff, 4*o.backoff
+			if tr.bulk != nil {
+				tr.bulk.MinBackoff, tr.bulk.MaxBackoff = o.backoff, 4*o.backoff
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("startTransport: %v", err)
 	}
+	r.tr = tr
 	t.Cleanup(func() {
 		r.stop()
 		if left := leftUnder(root); len(left) > 0 && !t.Failed() {
 			t.Errorf("processes left behind after the test: %q", left)
 		}
 		if t.Failed() {
-			t.Logf("agent log:\n%s", logOut.String())
+			t.Logf("agent log:\n%s", r.out.String())
 		}
 	})
 	return r

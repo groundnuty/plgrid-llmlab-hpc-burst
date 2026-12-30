@@ -249,12 +249,54 @@ func validEnvName(s string) bool {
 
 // writeChatTemplate writes the launch's chat template into the run directory,
 // where the engine finds it at agentapi.ContainerChatTemplate.
+//
+// The run directory is bound read-write into the engine's container (WorkerExec
+// RunDir), so the engine can leave anything at the template's path before the
+// next launch, and the agent, which owns files the engine's container cannot
+// see, must not write through it (#828's lesson, as ensureEngineHome). An entry
+// there that is not a regular file is refused. The template goes to a new file
+// of the directory (os.CreateTemp creates it exclusively, so it never opens a
+// link), which is renamed over the path: a rename replaces the entry itself and
+// follows no link, so a link, or a hard link to another file, put there between
+// the check and the rename costs nothing either, and the file it pointed at is
+// left as it was.
 func writeChatTemplate(runDir string, l agentapi.Launch) error {
 	if l.ChatTemplate == nil {
 		return nil
 	}
 	name := strings.TrimPrefix(agentapi.ContainerChatTemplate, agentapi.ContainerRunDir+"/")
-	return os.WriteFile(runDir+"/"+name, []byte(*l.ChatTemplate), 0o600)
+	path := runDir + "/" + name
+	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is %s, not a regular file: refused", path, fileKind(fi.Mode()))
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.CreateTemp(runDir, "."+name+".*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.WriteString(*l.ChatTemplate)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
+}
+
+// fileKind names what an entry that is not a regular file is, for a refusal.
+func fileKind(m fs.FileMode) string {
+	switch {
+	case m&fs.ModeSymlink != 0:
+		return "a symlink"
+	case m.IsDir():
+		return "a directory"
+	}
+	return "a special file (" + m.Type().String() + ")"
 }
 
 // ensureEngineHome makes the engine's home and checks it before every launch

@@ -8,11 +8,14 @@
 # group whose package is in these trees then runs on its own under -race and its own timeout, as run_group runs it: every
 # one of its tests must pass, and nothing in it may skip. A group of another package does not run here.
 #
+# ./cmd/hb-agent/... is the agent binary's own tests: its transport runs the frpc and ssh supervisors on goroutines of
+# their own, and the tests drive them from another.
+#
 # A race this finds is a finding: it gets its own fix, and no package or test leaves this list to make the job pass.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-trees=(./internal/front/... ./internal/agent/... ./internal/agentcli/... ./internal/slurm/... ./internal/providerctl/...)
+trees=(./cmd/hb-agent/... ./internal/front/... ./internal/agent/... ./internal/agentcli/... ./internal/slurm/... ./internal/providerctl/...)
 
 # The packages' run takes each package under go test's own 10-minute timeout, as hack/go-test.sh's packages mode does.
 # The group rows: "name|package|tests|timeout", one per line, from hack/go-test.sh.
