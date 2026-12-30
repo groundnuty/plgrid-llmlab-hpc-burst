@@ -341,9 +341,14 @@ func TestListModeRunsEachInstanceInItsOwnNamespace(t *testing.T) {
 		if got, want := argAfter(ex.Argv, "--home"), home+":/hpcburst/home"; got != want {
 			t.Errorf("%s's exec has --home %q, want %q", e.uid, got, want)
 		}
+		// The home the exec was given, wherever it is, is under no read-write bind's source (#828).
+		gotHome, ok := strings.CutSuffix(argAfter(ex.Argv, "--home"), ":/hpcburst/home")
+		if !ok || gotHome == "" {
+			t.Errorf("%s's exec gives the engine no home of its own: %q", e.uid, ex.Argv)
+		}
 		for _, bd := range execBinds(ex) {
-			if bd.opts != "ro" && isWithin(home, bd.src) {
-				t.Errorf("%s's home %s is inside the read-write bind %+v (#828)", e.uid, home, bd)
+			if bd.opts != "ro" && isWithin(gotHome, bd.src) {
+				t.Errorf("%s's home %s is inside the read-write bind %+v (#828)", e.uid, gotHome, bd)
 			}
 			if bd.dst == agentapi.ContainerModelDir {
 				ckpts[e.uid] = bd.src
