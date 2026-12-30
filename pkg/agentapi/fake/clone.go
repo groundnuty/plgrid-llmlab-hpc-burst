@@ -34,6 +34,7 @@ func cloneDesired(d agentapi.DesiredState) agentapi.DesiredState {
 		i.Launch = cloneLaunch(i.Launch)
 		i.Workers = slices.Clone(i.Workers)
 		i.Checks = clonePtr(i.Checks, cloneChecksRequest)
+		i.GPUIndex = clonePtr(i.GPUIndex, same[int32])
 		return i
 	})
 	return d

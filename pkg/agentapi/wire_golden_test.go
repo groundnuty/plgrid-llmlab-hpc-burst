@@ -27,6 +27,8 @@ func TestWireJSONIsUnchanged(t *testing.T) {
 	// The fields added since the golden files were written stay unset in the full population: with them unset, the
 	// bytes are today's. That each is omitted when unset is what the zero population's unchanged bytes show.
 	desired.Instances, report.Instances, reg.Instances = nil, nil, false
+	// B2's share and device (HBEP-259, phase 1): unset, as an unshared Instance's desired state carries them.
+	desired.Instance.Launch.ShareBytes, desired.Instance.GPUIndex = 0, nil
 	for name, v := range map[string]any{
 		"desired-full": desired, "desired-zero": DesiredState{},
 		"report-full": report, "report-zero": Report{},

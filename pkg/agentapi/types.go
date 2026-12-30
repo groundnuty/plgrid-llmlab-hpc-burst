@@ -51,8 +51,12 @@ type RegisterRequest struct {
 	// agent that sends true says it runs several, and only then may the
 	// controller list several in its desired state. Absent, which is false,
 	// the agent runs today's single Instance, so an older agent's registration
-	// means what it always meant. No agent of this build sends it, since
-	// sharing is not enabled.
+	// means what it always meant. The agent of this build sends it: it runs
+	// each listed Instance on its named device (DesiredInstance.GPUIndex),
+	// caps each engine that has a share at it (Launch.ShareBytes), builds the
+	// images one at a time before any engine starts, and starts the engines of
+	// one device one at a time (HBEP-259, phase 1, The cap; Start order and
+	// builds).
 	Instances bool `json:"instances,omitempty"`
 }
 
@@ -173,6 +177,19 @@ type DesiredInstance struct {
 	// KeyStored says the controller has stored the Instance's key; until it
 	// is true, every report carries the key (InstanceReport.Key).
 	KeyStored bool `json:"keyStored,omitempty"`
+
+	// GPUIndex, when set, names the Instance's device (HBEP-259, phase 1, The
+	// agent: Devices): the GPU of that Index in the agent's registration
+	// (RegisterRequest.GPUs), as the share record's gpuIndex does. The
+	// engine sees that device alone (CUDA_VISIBLE_DEVICES set to the index,
+	// replacing the launch's value and the job's), and two Instances may name
+	// the same one: their engines then start one at a time, each after the one
+	// before it answers its health check. A named device is one worker's one
+	// GPU, and a device the agent did not register fails the worker's start.
+	// Like the launch, it is fixed by the Instance's first desired state.
+	// Absent, the engine sees the launch's CUDA_VISIBLE_DEVICES, else the
+	// job's, as before.
+	GPUIndex *int32 `json:"gpuIndex,omitempty"`
 }
 
 // DesiredWorker is one engine process of an Instance.
@@ -228,6 +245,19 @@ type Launch struct {
 	// MaxNumSeqs is the --max-num-seqs that Command passes, recorded for
 	// reading; the agent runs Command as it is.
 	MaxNumSeqs int32 `json:"maxNumSeqs,omitempty"`
+	// ShareBytes is the Instance's share of its device, in bytes: the GPU
+	// memory its engine may use (spec.share.gpuMemory; HBEP-259, phase 1, The
+	// cap). The agent caps the engine at it by adding
+	// --gpu-memory-utilization=<cap> to Command, the cap being ShareBytes ÷
+	// the device's memory as the agent registered it (GPU.MemoryMiB × 2^20),
+	// rounded down to four decimals: a figure the framework sets outside the
+	// serving spec, so no deployment-ID input. A share needs a named device
+	// (DesiredInstance.GPUIndex), one worker and one GPU, and a Command that
+	// sets no cap of its own (gpu-memory-utilization or
+	// kv-cache-memory-bytes); a cap that is not above 0 and at most 1 fails the
+	// worker's start. 0, absent, is an Instance without a share, whose Command
+	// runs as it is.
+	ShareBytes int64 `json:"shareBytes,omitempty"`
 }
 
 // EnvVar is one environment variable.
