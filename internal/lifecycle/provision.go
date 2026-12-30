@@ -322,7 +322,7 @@ func (p *pass) releasePending(a *v1alpha1.Allocation) bool {
 	// owed and not yet made must not find a new Instance placed under it (HBEP-259; instsOn is this deployment's without a
 	// record).
 	for _, in := range p.instsOn(a.Name) {
-		if p.owesRelease(in) {
+		if p.owesRelease(in, a) {
 			return true
 		}
 	}

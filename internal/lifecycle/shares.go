@@ -225,28 +225,29 @@ func (p *pass) shareHeld(a *v1alpha1.Allocation, except types.UID) (bool, error)
 }
 
 // annotationEndedAlone, on an Instance, names the shared Allocation on which it failed while a co-tenant lived, so it
-// ended alone (endAlone): its failure owes that Allocation no release (owesRelease), and its deployment never places on
-// it again (neverBack). The lifecycle controller writes it once, on its own Instance, after the compare-and-swap that
-// removed the Instance's claim from the record; nothing removes it. An Instance of an Allocation without a share record
-// never carries it. It is a lifecycle-owned annotation, as the drain-started one is.
+// ended alone (endAlone). The lifecycle controller writes it once, on its own Instance, just before the compare-and-swap
+// that removes the Instance's claim from the record; nothing removes it. The two together say the Instance ended alone:
+// the mark, and its claim gone from the record (owesRelease). An Instance of an Allocation without a share record never
+// carries it. It is a lifecycle-owned annotation, as the drain-started one is.
 const annotationEndedAlone = v1alpha1.Group + "/ended-alone"
 
 // endAlone removes an ended Instance's claim from its Allocation's share record while the Allocation stays (HBEP-259,
 // phase 1, The share record: "An entry goes when its Instance ends"). For a failure whose release the gate held, a
-// co-tenant living, the Instance ends alone (Failures and release: "Otherwise it ends that Instance alone"): once the
-// claim's removal has landed, the Instance is marked so (annotationEndedAlone), and the release its failure would owe
-// is gone with it. The removal is a compare-and-swap on the Allocation, as every write of the record is, and the mark
-// comes only after it: two Instances failing at once in two passes, each seeing the other live, are decided one after
-// the other, since the second removal fails, its Instance stays unmarked and still owes the release, and its next pass,
-// reading again, finds no co-tenant and releases the Allocation. A failure with no co-tenant, or with no claim in the
-// record to remove (an Instance placed without one), is not marked: it owes its release as without a record, and the
-// tombstone makes it once nothing lives on the Allocation. It writes nothing without a record, or once the Allocation
-// is released or gone.
+// co-tenant living, the Instance ends alone (Failures and release: "Otherwise it ends that Instance alone"), and the
+// release its failure would owe goes with its claim: it is marked first (annotationEndedAlone), then its claim is removed
+// by a compare-and-swap on the Allocation, as every write of the record is, and only both together discharge it
+// (owesRelease). So a pass cut short between the two leaves a marked Instance whose claim is still there, which still
+// owes its release, and its tombstone either removes the claim (a co-tenant still lives) or makes the release (none
+// does); and two Instances failing at once in two passes, each seeing the other live, are decided one after the other:
+// the second removal fails, its Instance still owes, and its next pass, reading again, finds no co-tenant and releases the
+// Allocation. A failure with no co-tenant, or with no claim in the record (an Instance placed without one), is neither
+// marked nor discharged: it owes its release as without a record, and the tombstone makes it once nothing lives on the
+// Allocation. It writes nothing without a record, or once the Allocation is released or gone.
 func (p *pass) endAlone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
 	if alloc == nil || !alloc.DeletionTimestamp.IsZero() || !hasShareRecord(alloc) {
 		return nil
 	}
-	failed := p.owesRelease(in)
+	failed := p.owesRelease(in, alloc)
 	if failed && len(p.occupants(alloc.Name)) == 0 {
 		return nil
 	}
@@ -263,6 +264,16 @@ func (p *pass) endAlone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error
 	if len(kept) == len(entries) {
 		return nil
 	}
+	if failed && in.Annotations[annotationEndedAlone] != alloc.Name {
+		if err := p.setMeta(in, func(n *v1alpha1.Instance) {
+			if n.Annotations == nil {
+				n.Annotations = map[string]string{}
+			}
+			n.Annotations[annotationEndedAlone] = alloc.Name
+		}); err != nil {
+			return err
+		}
+	}
 	v, err := v1alpha1.EncodeShares(kept)
 	if err != nil {
 		return err
@@ -276,28 +287,46 @@ func (p *pass) endAlone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error
 		return fmt.Errorf("remove Instance %s's claim from the share record of Allocation %s: %w", in.Name, alloc.Name, err)
 	}
 	*alloc = *next
-	if !failed {
-		return nil
-	}
-	return p.setMeta(in, func(n *v1alpha1.Instance) {
-		if n.Annotations == nil {
-			n.Annotations = map[string]string{}
-		}
-		n.Annotations[annotationEndedAlone] = alloc.Name
-	})
+	return nil
 }
 
 // owesRelease reports whether an ended Instance's Allocation must be released for it (releaseRequired), unless the
-// Instance ended alone on a shared Allocation (annotationEndedAlone): its failure then owes no release, neither by its
-// tombstone nor as warm placement's pending release. Without a share record no Instance is marked, and it is
-// releaseRequired.
-func (p *pass) owesRelease(in *v1alpha1.Instance) bool {
-	return releaseRequired(in) && in.Annotations[annotationEndedAlone] == ""
+// Instance ended alone on that shared Allocation: it carries the mark naming it (annotationEndedAlone) and its claim is
+// gone from the Allocation's record (endAlone). Its failure then owes no release, neither by its tombstone nor as warm
+// placement's pending release. A marked Instance whose Allocation is gone owes nothing either: its failure released
+// nothing. Without a share record no Instance is marked, and it is releaseRequired.
+func (p *pass) owesRelease(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bool {
+	if !releaseRequired(in) || in.Annotations[annotationEndedAlone] == "" {
+		return releaseRequired(in)
+	}
+	if alloc == nil {
+		return false
+	}
+	if in.Annotations[annotationEndedAlone] != alloc.Name || !hasShareRecord(alloc) {
+		return true
+	}
+	entries, err := v1alpha1.DecodeShares(alloc.Annotations[v1alpha1.AnnotationShares])
+	if err != nil {
+		return true // the gate refuses an unreadable record anyway
+	}
+	for _, e := range entries {
+		if e.Instance == in.Name {
+			return true // marked, and its claim's removal has not landed: it still owes
+		}
+	}
+	return false
+}
+
+// keepsFinalizer reports whether an ended Instance keeps its drain finalizer for now: it owes its Allocation a release
+// that a co-tenant holds back (a shared Allocation, not released), so it must not vanish before the release is made
+// (HBEP-7, Release: the release is made durable before the finalizer goes). Without a share record it is false.
+func (p *pass) keepsFinalizer(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bool {
+	return alloc != nil && hasShareRecord(alloc) && alloc.DeletionTimestamp.IsZero() && p.owesRelease(in, alloc)
 }
 
 // neverBack reports whether this deployment may never place on the Allocation again (HBEP-259, phase 1, Failures and
 // release: "a deployment never places on an Allocation where its ended Instance failed (the tombstone says so)"): an
-// Instance of this deployment failed on it while a co-tenant lived and ended alone there (annotationEndedAlone). A
+// Instance of this deployment failed on it while a co-tenant lived and was marked to end alone there (annotationEndedAlone). A
 // failure that owes its release keeps the Allocation from warm placement anyway (releasePending), and a kept failure
 // is keep on failure's retry, which places on it by design. Without a share record it is false, so placement is as
 // before. The claim that turns sharing on refuses a claim by such a deployment on the same reading.

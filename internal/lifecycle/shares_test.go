@@ -338,9 +338,9 @@ func TestShareRecordAMembersFailureUnderTheCreator(t *testing.T) {
 }
 
 // TestShareRecordAClaimRacesTheRelease: a claim whose Instance is not made yet is no live Instance, so a record of one live
-// Instance and such a claim is released as before; and the claim and the release race by compare-and-swap: a claim
-// written after the pass read the Allocation fails the release cause's Update, nothing is written, and the next pass
-// decides again on a fresh read.
+// Instance and such a claim is released as before; and the claim and the release race by compare-and-swap: a claim (and
+// its Instance) written after the pass read the Allocation fails the release cause's Update, nothing is written, and the
+// next pass, deciding again on a fresh read, finds the co-tenant: x1 ends alone and the Allocation stays.
 func TestShareRecordAClaimRacesTheRelease(t *testing.T) {
 	mdx, mdz := shMD("md-x"), shMD("md-z")
 	f := newShFix(t, nil, mdx, mdz, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"), shEntry("md-z", "z1"))),
@@ -357,10 +357,13 @@ func TestShareRecordAClaimRacesTheRelease(t *testing.T) {
 	f = newShFix(t, nil, mdx, mdz, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"))),
 		shInst("x1", mdx, "alloc-a", v1alpha1.InstanceStarting))
 	p = f.pass("md-x", shT0)
-	// Another pass claims room on the Allocation after this one read it.
+	// Another pass claims room on the Allocation after this one read it, and makes its Instance.
 	claimed := f.alloc("alloc-a")
 	claimed.Annotations[shKey] = shRecord(shEntry("md-x", "x1"), shEntry("md-z", "z1"))
 	if err := f.c.Update(context.Background(), claimed); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Create(context.Background(), shInst("z1", mdz, "alloc-a", v1alpha1.InstanceStarting)); err != nil {
 		t.Fatal(err)
 	}
 	err := p.fail(ownInst(t, p, "x1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed")
@@ -374,8 +377,54 @@ func TestShareRecordAClaimRacesTheRelease(t *testing.T) {
 	if err := p.instances(); err != nil {
 		t.Fatal(err)
 	}
-	if a := f.alloc("alloc-a"); a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "Instance x1 failed: QualificationFailed" {
-		t.Errorf("the next pass, reading the claim: deleting %v, cause %q; want released by x1's failure, owed by its tombstone", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+	a := f.alloc("alloc-a")
+	if !a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "" {
+		t.Errorf("the next pass released the Allocation under md-z's z1 (cause %q)", a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+	if want := shRecord(shEntry("md-z", "z1")); a.Annotations[shKey] != want {
+		t.Errorf("share record %s, want %s", a.Annotations[shKey], want)
+	}
+	if m := f.inst("x1").Annotations[shEndedAlone]; m != "alloc-a" {
+		t.Errorf("x1's ended-alone mark %q, want alloc-a", m)
+	}
+}
+
+// TestShareRecordAnEndCutShortIsResumed: x1 failed under the live y1 and was marked as ended alone, and the pass stopped
+// before its claim's removal landed. Marked with its claim still there, x1 still owes its release and keeps its
+// finalizer; its tombstone resumes the end: with y1 live it removes the claim and lets the finalizer go, the Allocation
+// staying; with y1 ended meanwhile it releases the Allocation for x1's failure.
+func TestShareRecordAnEndCutShortIsResumed(t *testing.T) {
+	for _, coTenantLives := range []bool{true, false} {
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded)
+		x1.Status.EndReason, x1.Finalizers = v1alpha1.ReasonQualificationFailed, []string{v1alpha1.FinalizerDrain}
+		x1.Annotations = map[string]string{shEndedAlone: "alloc-a"}
+		yPh := v1alpha1.InstanceReady
+		if !coTenantLives {
+			yPh = v1alpha1.InstanceEnded
+		}
+		f := newShFix(t, nil, mdx, mdy, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"))),
+			x1, shInst("y1", mdy, "alloc-a", yPh))
+		p := f.pass("md-x", shT0)
+		if !p.owesRelease(ownInst(t, p, "x1"), p.allocNamed("alloc-a")) {
+			t.Fatal("marked with its claim still in the record, x1 owes nothing: the cut-short end would be lost")
+		}
+		if err := p.instances(); err != nil {
+			t.Fatal(err)
+		}
+		a := f.alloc("alloc-a")
+		if coTenantLives {
+			if !a.DeletionTimestamp.IsZero() || a.Annotations[shKey] != shRecord(shEntry("md-y", "y1")) {
+				t.Errorf("y1 lives: deleting %v, record %s; want the Allocation kept, x1's claim gone", !a.DeletionTimestamp.IsZero(), a.Annotations[shKey])
+			}
+			if fin := f.inst("x1").Finalizers; len(fin) != 0 {
+				t.Errorf("x1 ended alone and keeps its finalizers %v", fin)
+			}
+			continue
+		}
+		if a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "Instance x1 failed: QualificationFailed" {
+			t.Errorf("nothing lives on it: deleting %v, cause %q; want released by x1's failure", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+		}
 	}
 }
 
@@ -703,6 +752,9 @@ func TestShareRecordAnUnclaimedFailureOwesItsRelease(t *testing.T) {
 	if m := f.inst("x2").Annotations[shEndedAlone]; m != "" {
 		t.Fatalf("x2 marked as ended alone (%q) with no claim removed", m)
 	}
+	if fin := f.inst("x2").Finalizers; len(fin) != 1 || fin[0] != v1alpha1.FinalizerDrain {
+		t.Fatalf("x2 owes a release and its finalizers are %v: it could vanish before the release is made", fin)
+	}
 	y1 := f.inst("y1")
 	et := metav1.NewTime(shT0)
 	y1.Status.Phase, y1.Status.EndReason, y1.Status.EndTime = v1alpha1.InstanceEnded, v1alpha1.ReasonDrained, &et
@@ -715,6 +767,9 @@ func TestShareRecordAnUnclaimedFailureOwesItsRelease(t *testing.T) {
 	}
 	if a := f.alloc("alloc-a"); a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "Instance x2 failed: QualificationFailed" {
 		t.Errorf("nothing lives on it: deleting %v, cause %q; want released by x2's failure", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+	if fin := f.inst("x2").Finalizers; len(fin) != 0 {
+		t.Errorf("x2's release is made and it keeps its finalizers %v", fin)
 	}
 }
 
