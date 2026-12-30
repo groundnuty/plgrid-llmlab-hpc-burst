@@ -524,6 +524,7 @@ func TestASharedInstanceNeverStartsMoreWorkersUncapped(t *testing.T) {
 	d.Instance.Launch.ShareBytes = 40 * shGiB
 	h.set(d)
 	r := h.waitReport("the shared Instance running", 30*time.Second, running)
+	eventually(t, 30*time.Second, "the first worker's exec recorded", func() bool { return len(h.execs()) == 1 })
 	pid := worker0(r).PID
 	d = h.runState("", 1, 0, nil)
 	d.Instance.Workers = append(d.Instance.Workers, agentapi.DesiredWorker{
