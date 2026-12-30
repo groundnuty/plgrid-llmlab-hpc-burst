@@ -285,3 +285,68 @@ func TestAStoppingCoTenantHoldsTheDeviceUntilItsProcessGroupEnds(t *testing.T) {
 	}
 	h.waitReport("B's engine running", 30*time.Second, listRunning(lUIDB))
 }
+
+// A start and a stop in one desired state: every stop of a loop pass comes before any start (amended 2026-12-30: no
+// engine starts on a device while another engine there is ending). B, listed first, and A share device 0, both running;
+// A's engine ignores TERM and the stop grace is far longer than the test. B's engine is killed, whole group, so it has
+// exited and nothing of it is left. Then one desired state restarts B (its worker generation 1) and stops A's engine:
+// A no longer listed, or A's Instance generation raised (rung 2). In the pass that applies it, where an agent that ran
+// B's restart before A's stop would start B beside an A being stopped, B has not restarted and says it waits for A's
+// engine to end (EngineEnding, A), with A's group shown still running. Once the test kills A's group, B restarts.
+// Fails a pass that starts an engine and only then begins to stop another on its device.
+func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		next func(h *harness, a, b shEntry) agentapi.DesiredState
+	}{
+		{"A no longer listed", func(h *harness, a, b shEntry) agentapi.DesiredState { return h.sharedState(b) }},
+		{"A's Instance generation raised", func(h *harness, a, b shEntry) agentapi.DesiredState {
+			d := h.sharedState(b, a)
+			d.Instances[1].Generation = 2
+			return d
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, harnessOptions{hub: listHub(), gpus: []agentapi.GPU{{Index: 0, Name: "A100", MemoryMiB: 81920}}})
+			a := shEntry{entryA("ignore-term"), shDev(0), 40 * shGiB, shDigestA}
+			b := shEntry{entryB(""), shDev(0), 30 * shGiB, shDigestB}
+			long := func(d agentapi.DesiredState) agentapi.DesiredState {
+				d.Settings.StopGrace = agentapi.Duration(10 * time.Minute)
+				return d
+			}
+			h.set(long(h.sharedState(b, a)))
+			r := h.waitReport("both engines running", 30*time.Second, listRunning(lUIDA, lUIDB))
+			pgidA, pgidB := listWorker0(listInst(r, lUIDA)).PID, listWorker0(listInst(r, lUIDB)).PID
+			t.Cleanup(func() { _ = syscall.Kill(-pgidA, syscall.SIGKILL) })
+			eventually(t, 30*time.Second, "A's engine and its child logged", func() bool {
+				return strings.Contains(strings.Join(readLines(t, h.engLogOf(lUIDA)), "\n"), `"pids"`)
+			})
+			rest := listEnginePIDs(t, h, lUIDA)
+			if err := syscall.Kill(-pgidB, syscall.SIGKILL); err != nil {
+				t.Fatalf("killing B's group %d: %v", pgidB, err)
+			}
+			h.waitReport("B's engine exited", 30*time.Second, func(r agentapi.Report) bool {
+				w := listWorker0(listInst(r, lUIDB))
+				return w != nil && w.Phase == agentapi.PartExited
+			})
+			b.workerGen = 1
+			h.set(long(c.next(h, a, b)))
+			r = h.waitReport("A stopping", 30*time.Second, func(r agentapi.Report) bool {
+				w := listWorker0(listInst(r, lUIDA))
+				return w != nil && w.Phase == agentapi.PartStopping
+			})
+			stillRuns(t, append([]int{pgidA}, rest...))
+			if w := listWorker0(listInst(r, lUIDB)); w == nil || w.Phase != agentapi.PartExited || w.Generation != 0 {
+				t.Fatalf("in the pass that began A's stop, with A's group still running, B's worker is %+v: want its first process still exited, not restarted", w)
+			}
+			wantWait(t, "with A stopping and its group still running", r, lUIDB, "EngineEnding", lUIDA)
+			if err := syscall.Kill(-pgidA, syscall.SIGKILL); err != nil {
+				t.Fatalf("killing A's group %d: %v", pgidA, err)
+			}
+			h.waitReport("B restarted", 30*time.Second, func(r agentapi.Report) bool {
+				w := listWorker0(listInst(r, lUIDB))
+				return w != nil && w.Generation == 1 && w.Phase == agentapi.PartRunning
+			})
+		})
+	}
+}
