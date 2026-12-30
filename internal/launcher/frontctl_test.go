@@ -316,12 +316,20 @@ func TestStatusFrontClientKeysAndProbe(t *testing.T) {
 // TestUpgradeHealthCheckTakesAFrontWithoutKeys: upgrade's health check before anything stops
 // (realUpgradeOps.health, upgrade.go) passes on a host whose front answers /healthz with no keys member, as a
 // front built before v0.1.0-alpha.6 answers, while the keyless probe answers 401: the front's line says
-// KeysNotReported (the science agent's rulings of 30 Dec 2026, #145; every alpha.5 host was refused). A front
-// that states its keys with none in force is still refused, and so is a front without the member whose client
-// port serves a request with no key. The /healthz bodies are written here by hand, never by the front's code.
-// The check runs with --no-api and no GC probe, which reach k3s; upgrade passes neither.
+// KeysNotReported (the science agent's rulings of 30 Dec 2026, #145; every alpha.5 host was refused). That
+// holds with no last-up.json and with alpha.5's schema-1 one, which keeps no digests; a host whose last start
+// kept the front's digest (schema 2, a launcher from alpha.6 on) is still refused for the missing member. A
+// front that states its keys with none in force is still refused, and so is a front without the member whose
+// client port serves a request with no key. The /healthz bodies and the records are written here by hand,
+// never by the code under test. The check runs with --no-api and no GC probe, which reach k3s; upgrade passes
+// neither.
 func TestUpgradeHealthCheckTakesAFrontWithoutKeys(t *testing.T) {
-	host := func(t *testing.T, body string, code int) StatusOptions {
+	// alpha.5's last-up.json (schema 1, no digests), and one written from alpha.6 on (schema 2, the front's digest).
+	const lastUpAlpha5 = `{"schema":1,"written_by":"up","written_at":"2026-12-20T10:00:00Z","bin_dir":"/opt/hb/bin","port_base":29840,"front":{},"front_config":"/etc/hb/front.json","front_bin":"/opt/hpcburst-front"}`
+	lastUpAlpha6 := `{"schema":2,"written_by":"up","written_at":"2026-12-30T01:00:00Z","bin_dir":"/opt/hb/bin","port_base":29840,"front":{},"front_config":"/etc/hb/front.json","front_bin":"/opt/hpcburst-front",` +
+		`"builds":{"hpcburst":"` + strings.Repeat("a", 64) + `","front":"` + strings.Repeat("c", 64) + `","agent_builds":{}}}`
+	const noKeys = `{"synced":true,"viewAge":"1s","usage":{"state":"ok","lostRecords":0}}`
+	host := func(t *testing.T, body string, code int, lastUp ...string) StatusOptions {
 		t.Helper()
 		s := newSupervisedFakeHost(t)
 		*s.body = body
@@ -329,22 +337,39 @@ func TestUpgradeHealthCheckTakesAFrontWithoutKeys(t *testing.T) {
 		if err := s.l.saveState(s.st); err != nil {
 			t.Fatal(err)
 		}
+		for _, lu := range lastUp {
+			if err := os.WriteFile(filepath.Join(s.l.dir, "last-up.json"), []byte(lu), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		s.writeSupervisorFile(s.supRec, EntryRecord{Name: "front", Health: s.health, State: entryRunning, Proc: &s.childRec})
 		addr := clientStub(t, code)
 		return StatusOptions{StateDir: s.l.dir, NoAPI: true, NoGCProbe: true, FrontClientAddr: func(string) (string, error) { return addr, nil }}
 	}
-	t.Run("no keys member, 401: passes, keys not reported", func(t *testing.T) {
-		so := host(t, `{"synced":true,"viewAge":"1s","usage":{"state":"ok","lostRecords":0}}`, http.StatusUnauthorized)
-		if err := (realUpgradeOps{}).health(context.Background(), so); err != nil {
-			t.Fatalf("the health check before the upgrade refused a front with no keys member: %v", err)
-		}
-		rep, err := Status(context.Background(), so)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c := rep.Controllers[0]
-		if c.Name != "front" || c.KeysNote != KeysNotReported || c.Keys != nil || c.ClientProbe == nil || c.ClientProbe.Status != 401 {
-			t.Fatalf("front %+v, probe %+v", c, c.ClientProbe)
+	for _, c := range []struct {
+		name   string
+		lastUp []string
+	}{{"no last-up.json", nil}, {"alpha.5's last-up.json", []string{lastUpAlpha5}}} {
+		t.Run("no keys member, 401, "+c.name+": passes, keys not reported", func(t *testing.T) {
+			so := host(t, noKeys, http.StatusUnauthorized, c.lastUp...)
+			if err := (realUpgradeOps{}).health(context.Background(), so); err != nil {
+				t.Fatalf("the health check before the upgrade refused a front with no keys member: %v", err)
+			}
+			rep, err := Status(context.Background(), so)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := rep.Controllers[0]
+			if f.Name != "front" || f.KeysNote != KeysNotReported || f.Keys != nil || f.ClientProbe == nil || f.ClientProbe.Status != 401 {
+				t.Fatalf("front %+v, probe %+v", f, f.ClientProbe)
+			}
+		})
+	}
+	t.Run("no keys member, a last start that kept the front's digest: refused", func(t *testing.T) {
+		so := host(t, noKeys, http.StatusUnauthorized, lastUpAlpha6)
+		err := (realUpgradeOps{}).health(context.Background(), so)
+		if err == nil || !strings.Contains(err.Error(), "states no client keys (no keys member), though the host's last start kept the front's digest") {
+			t.Fatalf("the health check before the upgrade: %v", err)
 		}
 	})
 	t.Run("keys with none in force: refused", func(t *testing.T) {
@@ -355,7 +380,7 @@ func TestUpgradeHealthCheckTakesAFrontWithoutKeys(t *testing.T) {
 		}
 	})
 	t.Run("no keys member, keyless 200: refused", func(t *testing.T) {
-		so := host(t, `{"synced":true,"usage":{"state":"ok"}}`, http.StatusOK)
+		so := host(t, noKeys, http.StatusOK)
 		err := (realUpgradeOps{}).health(context.Background(), so)
 		if err == nil || !strings.Contains(err.Error(), "client keys are not enforced") {
 			t.Fatalf("the health check before the upgrade: %v", err)

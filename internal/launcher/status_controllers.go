@@ -87,8 +87,9 @@ type EntryHealth struct {
 	// did not answer 200 or stated none.
 	Keys *FrontKeys `json:"keys,omitempty"`
 	// KeysNote is KeysNotReported for a front whose /healthz answered 200 with no keys member, as a front
-	// built before v0.1.0-alpha.6 answers; it is shown and is never a reason. Empty for every other process,
-	// for a front that states its keys, and when checkFrontClient did not judge them.
+	// built before v0.1.0-alpha.6 answers, on a host that a launcher from before then last started; it is
+	// shown and is never a reason. Empty for every other process, for a front that states its keys, and when
+	// checkFrontClient did not judge them.
 	KeysNote string `json:"keys_note,omitempty"`
 	// healthzNotJSON is set for a front whose /healthz answered 200 with a body that is not JSON (cut at the
 	// read limit, or not JSON at all): its keys could not be read, which says nothing of its build.
@@ -121,19 +122,30 @@ const DegradedKeysRejected = "the keys file on disk was rejected, the front serv
 // KeysNotReported is EntryHealth.KeysNote for a front whose /healthz answered 200 with no keys member: a front
 // built before v0.1.0-alpha.6 has none, and serves its keys all the same. It is not a health problem: the host
 // stays healthy and status exits 0, so that upgrade's health check, made before anything stops, takes a host
-// that still runs such a front (the science agent's rulings of 30 Dec 2026, #145). The front's build is not
-// read: the running front's version is in neither its /healthz nor the record, so a later front that lost the
-// member through a bug shows the same line, and the keyless probe still says whether keys are enforced.
+// that still runs such a front (the science agent's rulings of 30 Dec 2026, #145). The running front's release
+// is in neither its /healthz nor the record, so the leniency is judged by the launcher that last started the
+// host (startKeptFrontDigest): one from before v0.1.0-alpha.6 kept no build digests, and its release's front
+// has no keys member. A host whose last start kept the front's digest keeps the old reason.
 const KeysNotReported = "keys not reported (a front built before v0.1.0-alpha.6)"
+
+// startKeptFrontDigest says whether the host's last successful start kept the front's digest in last-up.json
+// (schema 2): a launcher from v0.1.0-alpha.6 on, whose release's front states its keys (the digests came after
+// the keys member, #834). No file, one that can't be read, schema 1 and a file whose start could not read the
+// digests all say no, so a host that an older launcher started is never refused for a missing keys member.
+func startKeptFrontDigest(l layout) bool {
+	lu, err := l.readLastUp()
+	return err == nil && lu.Builds != nil && lu.Builds.Front != ""
+}
 
 // checkFrontClient judges the front's client keys from its /healthz and probes its client port with no key
 // (HBEP-11, the launcher; #834, amended 2026-12-29), when the command gave the reader of the front's
 // configuration and a front is configured. Both run only while the front's supervised process runs and has
 // answered /healthz; otherwise the front's existing reason stands. A keys member with a count below 1 is
 // unhealthy, and so is a body that is not JSON; a JSON body with no keys member is KeysNotReported, shown and
-// not a reason (amended 2026-12-30); a lastError with a set in force is degraded; the probe's 401 is healthy, and any other answer, or none, is unhealthy. Status
+// not a reason, unless the host's last start kept the front's digest (amended 2026-12-30); a lastError with a
+// set in force is degraded; the probe's 401 is healthy, and any other answer, or none, is unhealthy. Status
 // holds no client key: a keyed request is hpcburst check's.
-func checkFrontClient(st *State, rep *StatusReport, clientAddr func(string) (string, error), bad func(string, ...any)) {
+func checkFrontClient(l layout, st *State, rep *StatusReport, clientAddr func(string) (string, error), bad func(string, ...any)) {
 	if clientAddr == nil || st.FrontRun == nil {
 		return
 	}
@@ -155,6 +167,8 @@ func checkFrontClient(st *State, rep *StatusReport, clientAddr func(string) (str
 	switch k := eh.Keys; {
 	case k == nil && eh.healthzNotJSON:
 		bad("front: its /healthz answered with a body that is not JSON, so its client keys could not be read")
+	case k == nil && startKeptFrontDigest(l):
+		bad("front: its /healthz states no client keys (no keys member), though the host's last start kept the front's digest in %s, as a launcher from v0.1.0-alpha.6 on does, whose front states them", LastUpFileName)
 	case k == nil:
 		eh.KeysNote = KeysNotReported
 	case k.Count < 1:

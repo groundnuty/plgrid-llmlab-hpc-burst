@@ -236,7 +236,7 @@ func Status(ctx context.Context, o StatusOptions) (*StatusReport, error) {
 		now = time.Now
 	}
 	checkSupervision(l, st, sup, rep, now, bad)
-	checkFrontClient(st, rep, o.FrontClientAddr, bad)
+	checkFrontClient(l, st, rep, o.FrontClientAddr, bad)
 	checkFrpsNamesTheFront(l, st, bad)
 	checkFrpsBulkNamesTheFront(l, st, bad)
 	checkFrpsRecorded(st, rep, bad)
