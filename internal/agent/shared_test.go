@@ -294,6 +294,7 @@ func TestSharedEnginesStartAfterEveryImage(t *testing.T) {
 	}
 	st.release(shDigestB)
 	h.waitReport("both engines running", 30*time.Second, listRunning(lUIDA, lUIDB))
+	eventually(t, 30*time.Second, "the execs recorded", func() bool { return len(h.execs()) == 2 })
 	var order []string
 	for _, s := range h.appSteps() {
 		order = append(order, s.cmd)
@@ -348,6 +349,7 @@ func TestTwoEnginesOnOneDeviceStartOneAtATime(t *testing.T) {
 	}
 	probes.release(second)
 	h.waitReport("both engines running", 30*time.Second, listRunning(lUIDA, lUIDB))
+	eventually(t, 30*time.Second, "the execs recorded", func() bool { return len(h.execs()) == 2 })
 	execs := h.execs()
 	for _, c := range []struct{ uid, cap string }{{lUIDA, "--gpu-memory-utilization=0.5"}, {lUIDB, "--gpu-memory-utilization=0.375"}} {
 		ex := execOf(t, execs, filepath.Join(h.runDir, c.uid, "run"))
@@ -378,6 +380,8 @@ func TestEnginesOnTwoDevicesStartWithoutWaitingOnEachOther(t *testing.T) {
 			t.Fatalf("in the pass that found both staged, with both probes held, %s's engine is %+v: want started, starting", u, w)
 		}
 	}
+	// A started worker's exec is recorded by the fake Apptainer's own process, which may not have written it yet.
+	eventually(t, 30*time.Second, "both engines' execs recorded", func() bool { return len(h.execs()) == 2 })
 	execs := h.execs()
 	devs := map[string][]string{}
 	for _, u := range []string{lUIDA, lUIDB} {
@@ -410,6 +414,7 @@ func TestEachEngineSeesOnlyItsDeviceCappedAtItsShareOfIt(t *testing.T) {
 	d := h.sharedState(a, b)
 	h.set(d)
 	h.waitReport("both engines running", 30*time.Second, listRunning(lUIDA, lUIDB))
+	eventually(t, 30*time.Second, "the execs recorded", func() bool { return len(h.execs()) == 2 })
 	execs := h.execs()
 	for n, c := range []struct{ uid, dev, cap string }{
 		{lUIDA, "6", "--gpu-memory-utilization=0.6026"},
@@ -439,6 +444,7 @@ func TestAnUnsharedInstanceRunsItsCommandAsItIs(t *testing.T) {
 	d := h.runState("", 1, 0, nil)
 	h.set(d)
 	h.waitReport("the Instance running", 30*time.Second, running)
+	eventually(t, 30*time.Second, "the execs recorded", func() bool { return len(h.execs()) == 1 })
 	execs := h.execs()
 	if len(execs) != 1 {
 		t.Fatalf("%d execs, want 1", len(execs))
@@ -474,6 +480,7 @@ func TestALoneSharedInstanceIsCappedAndAnUnregisteredDeviceNeverStarts(t *testin
 	d.Instance.Launch.ShareBytes = 40 * shGiB
 	h.set(d)
 	h.waitReport("the Instance running", 30*time.Second, running)
+	eventually(t, 30*time.Second, "the execs recorded", func() bool { return len(h.execs()) == 1 })
 	execs := h.execs()
 	if len(execs) != 1 {
 		t.Fatalf("%d execs, want 1", len(execs))
