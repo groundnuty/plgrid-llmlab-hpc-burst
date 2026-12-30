@@ -318,8 +318,11 @@ func (p *pass) releasePending(a *v1alpha1.Allocation) bool {
 	if allocationFailed(a) {
 		return true // a job that failed or was lost, or a relay ended for good: retention releases it by its own reason
 	}
-	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == a.Name && p.owesRelease(in, a) {
+	// Every deployment's failed Instances on a shared Allocation, not this deployment's alone: a co-tenant's release that is
+	// owed and not yet made must not find a new Instance placed under it (HBEP-259; instsOn is this deployment's without a
+	// record).
+	for _, in := range p.instsOn(a.Name) {
+		if p.owesRelease(in) {
 			return true
 		}
 	}

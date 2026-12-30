@@ -223,7 +223,7 @@ func (p *pass) failEnd(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, reason
 	}
 	if d.cause != "" && alloc != nil {
 		// The bound's cause is recorded before the end, so a release cut short keeps it (failureReleaseCause).
-		if err := p.writeReleaseCause(alloc, d.cause); err != nil {
+		if err := p.writeReleaseCause(alloc, d.cause, in.UID); err != nil {
 			return err
 		}
 		return p.endCaused(in, alloc, reason, msg, d.cause)
@@ -327,7 +327,7 @@ func (p *pass) anchorIfLast(alloc *v1alpha1.Allocation) error {
 // tombstone handles an ended Instance: it stays while its Allocation exists, as
 // the record of what ran there, and is deleted once the Allocation is gone.
 func (p *pass) tombstone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
-	owes := alloc != nil && alloc.DeletionTimestamp.IsZero() && p.owesRelease(in, alloc)
+	owes := alloc != nil && alloc.DeletionTimestamp.IsZero() && p.owesRelease(in)
 	if owes && len(p.occupants(alloc.Name)) == 0 {
 		// The same cause as the release that failed or was cut short: the one already written, keep on failure's bound, or
 		// the failure's reason.

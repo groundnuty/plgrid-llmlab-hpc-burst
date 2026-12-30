@@ -192,10 +192,10 @@ func failureReleaseCause(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) stri
 // writeReleaseCause records the release cause on the Allocation before anything else of the release is written, so a
 // release cut short and retried by the tombstone keeps it (HBEP-7, Keep on failure, The bounds: its cause, naming the
 // bound, is recorded on the Allocation before the delete).
-func (p *pass) writeReleaseCause(a *v1alpha1.Allocation, why string) error {
+func (p *pass) writeReleaseCause(a *v1alpha1.Allocation, why string, failing types.UID) error {
 	// A release cause refuses every claim, so it is written only past the release gate (shareHeld), as deleteAllocation
-	// writes it; without a share record the gate holds nothing.
-	if held, err := p.shareHeld(a); held || err != nil {
+	// writes it, the failing Instance, not ended yet, aside; without a share record the gate holds nothing.
+	if held, err := p.shareHeld(a, failing); held || err != nil {
 		return err
 	}
 	cause := releaseCause(why)

@@ -928,7 +928,7 @@ func (p *pass) committedReleaseCause(a *v1alpha1.Allocation) (string, bool) {
 // (releaseRequired).
 func (p *pass) failureOn(alloc string) (reason, instance string, ok bool) {
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == alloc && p.owesRelease(in, p.allocNamed(alloc)) {
+		if in.Spec.AllocationRef.Name == alloc && p.owesRelease(in) {
 			return in.Status.EndReason, in.Name, true
 		}
 	}
