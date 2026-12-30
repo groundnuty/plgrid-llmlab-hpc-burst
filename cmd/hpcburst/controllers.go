@@ -101,7 +101,8 @@ func printSupervision(w io.Writer, r *launcher.StatusReport) {
 }
 
 // printFrontClient prints the front's client keys and its keyless probe (HBEP-11; #834): one line each, for
-// the front only, and none when no front is configured.
+// the front only, and none when no front is configured. A front whose /healthz states no keys member (one
+// built before v0.1.0-alpha.6) gets launcher.KeysNotReported in place of the keys line.
 func printFrontClient(w io.Writer, c launcher.EntryHealth) {
 	if k := c.Keys; k != nil {
 		line := fmt.Sprintf("front client keys: generation %d, %d in force (sha256 %.12s), %d reloads tried", k.Generation, k.Count, k.SHA256, k.Attempts)
@@ -109,6 +110,8 @@ func printFrontClient(w io.Writer, c launcher.EntryHealth) {
 			line += fmt.Sprintf(", the last refused: %s", k.LastError)
 		}
 		fmt.Fprintln(w, line)
+	} else if c.KeysNote != "" {
+		fmt.Fprintf(w, "front client %s\n", c.KeysNote)
 	}
 	p := c.ClientProbe
 	switch {
