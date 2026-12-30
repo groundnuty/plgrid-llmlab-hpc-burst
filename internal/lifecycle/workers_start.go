@@ -392,7 +392,9 @@ func (p *pass) workerVerifiedResult(in *v1alpha1.Instance, alloc *v1alpha1.Alloc
 	}
 	return p.failedVerification(in, alloc, name, data, st,
 		func() (bool, error) { return p.r.earlierWorkerRehashFailure(p.ctx, in, name) },
-		func() error { return p.restartWorker(in, alloc, signalVerifyRead, w, st, verificationNote(data.Cause)) })
+		func(signal string) error {
+			return p.restartWorker(in, alloc, signal, w, st, verificationNote(data.Cause))
+		})
 }
 
 // earlierWorkerRehashFailure reports whether an earlier verification of the Instance, of any of its

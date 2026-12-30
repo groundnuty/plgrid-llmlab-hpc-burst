@@ -31,6 +31,8 @@ func verificationNote(cause string) string {
 		return "the workload's shapes do not fit the context limit the engine reported"
 	case causeMissingRequired:
 		return "the engine did not report a setting that verification requires"
+	case causeCap:
+		return "the engine's reported gpu-memory-utilization is not the cap its share implies"
 	}
 	return "verification failed"
 }

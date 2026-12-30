@@ -314,6 +314,12 @@ func (p *pass) verified(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, v *ag
 		}
 		rehash := !isTrue(in.Status.Conditions, v1alpha1.ConditionQualified) // a worker restart keeps Qualified and skips the rehash
 		data = judgeVerify(d, v, rehash, sh)
+		// A shared Instance's record carries its share and injected cap, and its engine's cap is judged against it
+		// (HBEP-259, phase 1); an unshared Instance's is as before.
+		var wait bool
+		if data, wait, err = p.shareVerification(in, alloc, data, v); err != nil || wait {
+			return err
+		}
 		data.Instance, data.DeploymentID, data.Generation = in.Name, string(in.Spec.DeploymentID), gen
 		data.Restart = restartKind(in)
 		data.GPUType = p.gpuType(alloc)
@@ -337,14 +343,15 @@ func (p *pass) verified(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, v *ag
 	}
 	return p.failedVerification(in, alloc, name, data, st,
 		func() (bool, error) { return p.r.earlierRehashFailure(p.ctx, in, gen) },
-		func() error { return p.restart(in, alloc, signalVerifyRead, "", st, verificationNote(data.Cause)) })
+		func(signal string) error { return p.restart(in, alloc, signal, "", st, verificationNote(data.Cause)) })
 }
 
 // failedVerification acts on a failed verification record: a failed rehash restages through the
 // whole-Instance rung, once (earlier says whether a rehash failed before); a failed engine read verifies
-// again after retry, a worker restart; a settings contradiction or a shape that does not fit stops the
-// class; and the Instance fails.
-func (p *pass) failedVerification(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, name string, data verificationData, st settings, earlier func() (bool, error), retry func() error) error {
+// again after retry, a worker restart, with the restart signal it is given; so does a shared Instance's cap
+// mismatch, on its own ladder; a settings contradiction or a shape that does not fit stops the class; and
+// the Instance fails.
+func (p *pass) failedVerification(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, name string, data verificationData, st settings, earlier func() (bool, error), retry func(signal string) error) error {
 	switch data.Cause {
 	case causeRehash:
 		earlier, err := earlier()
@@ -364,7 +371,13 @@ func (p *pass) failedVerification(in *v1alpha1.Instance, alloc *v1alpha1.Allocat
 		// not a verdict on the engine: verify again after a worker restart,
 		// the ladder's first rung, which the restart limits bound (review of
 		// PR 88).
-		return retry()
+		return retry(signalVerifyRead)
+	case causeCap:
+		// A shared Instance's engine runs another cap than its share implies (HBEP-259, phase 1, The cap:
+		// Verification): that Instance's verification fails and it restarts on its own ladder, never the
+		// class-wide stop below, since the cap is no deployment-ID input and a stop keyed on the ID would hold
+		// every Instance of the class.
+		return retry(signalCapMismatch)
 	case causeContradiction, causeShape:
 		lifts := stopLifts(data.Cause, true)
 		// The Instance caused it, so it is the event's related object (HBEP-8, Events; as for CapacityDropped).
