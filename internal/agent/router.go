@@ -69,20 +69,23 @@ func (r *routerPart) alive() bool {
 // live reports whether a process of the router may still run.
 func (r *routerPart) live() bool { return r.alive() || r.phase == agentapi.PartStopping }
 
-// listener is the router's listener in the job's run directory: the forwarder's target.
-func (a *Agent) routerListener() string { return filepath.Join(a.o.RunDir, EnvoyListenerSocket) }
+// routerListener is the Instance's router's listener in its run directory: the forwarder's target.
+func (a *Agent) routerListener(in *instance) string {
+	return filepath.Join(a.runDir(in), EnvoyListenerSocket)
+}
 
 // convergeRouter starts, restarts and stops the router to match the desired Instance, and points the
 // forwarder at it. It runs after applyRun on every pass. An Instance with no router is alpha's: the
 // forwarder stays out of router mode, and nothing here touches it.
 func (a *Agent) convergeRouter(in *instance, i agentapi.DesiredInstance) {
 	r := in.router
+	fwd := a.fwdOf(in)
 	if i.Router == nil {
 		if r != nil {
 			a.stopRouter(r)
 		}
-		if a.fwd.Routed() && (r == nil || !r.live()) {
-			a.fwd.LeaveRouter()
+		if fwd.Routed() && (r == nil || !r.live()) {
+			fwd.LeaveRouter()
 		}
 		return
 	}
@@ -103,10 +106,10 @@ func (a *Agent) convergeRouter(in *instance, i agentapi.DesiredInstance) {
 	a.publishReadiness(in, i)
 	target := ""
 	if r != nil && r.phase == agentapi.PartRunning {
-		target = a.routerListener()
+		target = a.routerListener(in)
 	}
 	// Router mode from the first pass: no worker is ever the target, even before the router runs.
-	a.fwd.RouteTo(target)
+	fwd.RouteTo(target)
 }
 
 // startRouter starts the router asynchronously: Envoy's start waits for its sockets, which the loop
@@ -125,18 +128,19 @@ func (a *Agent) startRouter(in *instance, i agentapi.DesiredInstance) *routerPar
 	if a.o.EnvoyBinary == "" {
 		return fail(fmt.Errorf("no Envoy binary for %s is configured", runtime.GOARCH))
 	}
-	if a.ready == nil {
-		ready, err := NewReadiness()
-		if err != nil {
+	ready := a.readiness(in)
+	if ready == nil {
+		var err error
+		if ready, err = NewReadiness(); err != nil {
 			return fail(fmt.Errorf("the readiness endpoint: %w", err))
 		}
-		a.ready = ready
+		a.setReadiness(in, ready)
 		a.log.Info("readiness endpoint listening", "port", ready.Port())
 	}
-	cfg := EnvoyConfig{RunDir: a.o.RunDir, ReadinessPort: a.ready.Port()}
+	cfg := EnvoyConfig{RunDir: a.runDir(in), ReadinessPort: ready.Port()}
 	for _, dw := range i.Workers {
 		cfg.Workers = append(cfg.Workers, EnvoyWorker{
-			Name: dw.Name, Socket: filepath.Join(a.o.RunDir, strings.TrimPrefix(dw.EngineSocket, agentapi.ContainerRunDir+"/")),
+			Name: dw.Name, Socket: filepath.Join(a.runDir(in), strings.TrimPrefix(dw.EngineSocket, agentapi.ContainerRunDir+"/")),
 		})
 	}
 	bin, grace, now := a.o.EnvoyBinary, a.stopGrace, a.o.Now()
@@ -176,7 +180,7 @@ func (a *Agent) routerStarted(in *instance, r *routerPart, p *EnvoyProc, err err
 	} else {
 		r.phase = agentapi.PartRunning
 		a.log.Info("router is serving", "router", r.kind, "pid", p.Group.PID(), "generation", r.generation)
-		a.watchRouterHealth(r)
+		a.watchRouterHealth(in, r)
 	}
 	g := p.Group
 	a.wg.Add(2)
@@ -187,7 +191,7 @@ func (a *Agent) routerStarted(in *instance, r *routerPart, p *EnvoyProc, err err
 		case <-a.ctx.Done():
 			return // shutdown waits on the group itself
 		}
-		a.post(func() { a.routerExited(r) })
+		a.post(func() { a.routerExited(in, r) })
 	}()
 	go func() {
 		defer a.wg.Done()
@@ -202,13 +206,13 @@ func (a *Agent) routerStarted(in *instance, r *routerPart, p *EnvoyProc, err err
 
 // routerExited records the router's process leaving: unbidden, it is exited, whatever its code, and
 // the controller decides what follows (the router rung); the agent does not start it again.
-func (a *Agent) routerExited(r *routerPart) {
+func (a *Agent) routerExited(in *instance, r *routerPart) {
 	if r.phase != agentapi.PartRunning {
 		return
 	}
 	code := r.proc.Group.ExitCode()
 	r.phase, r.exitCode = agentapi.PartExited, &code
-	r.logTail = routerLogTail(a.o.RunDir, a.keys)
+	r.logTail = routerLogTail(a.runDir(in), a.keys)
 	a.log.Error("router exited without being told to", "router", r.kind, "pid", r.proc.Group.PID(), "exitCode", code)
 	r.proc.Group.Kill() // whatever is left of its group
 }
@@ -288,8 +292,8 @@ func (a *Agent) idleRouter(in *instance) {
 	if in.router != nil {
 		a.stopRouter(in.router)
 	}
-	if a.fwd.Routed() {
-		a.fwd.RouteTo("")
+	if fwd := a.fwdOf(in); fwd != nil && fwd.Routed() {
+		fwd.RouteTo("")
 	}
 }
 
@@ -297,18 +301,19 @@ func (a *Agent) idleRouter(in *instance) {
 // runs, for the desired Instance generation and its own desired generation, at the generation the
 // controller verified (DesiredWorker.VerifiedGeneration).
 func (a *Agent) publishReadiness(in *instance, i agentapi.DesiredInstance) {
-	if a.ready == nil {
+	ready := a.readiness(in)
+	if ready == nil {
 		return
 	}
 	ws := map[string]ReadyWorker{}
 	for _, dw := range i.Workers {
 		w := in.find(dw.Name)
-		rw := ReadyWorker{Socket: filepath.Join(a.o.RunDir, strings.TrimPrefix(dw.EngineSocket, agentapi.ContainerRunDir+"/"))}
+		rw := ReadyWorker{Socket: filepath.Join(a.runDir(in), strings.TrimPrefix(dw.EngineSocket, agentapi.ContainerRunDir+"/"))}
 		rw.Verified = w != nil && w.phase == agentapi.PartRunning && w.instGen == i.Generation && w.generation == dw.Generation &&
 			dw.VerifiedGeneration != nil && *dw.VerifiedGeneration == dw.Generation
 		ws[dw.Name] = rw
 	}
-	a.ready.Set(ws)
+	ready.Set(ws)
 }
 
 // closeReadiness stops the readiness endpoint at the agent's end.

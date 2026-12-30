@@ -14,10 +14,18 @@ import (
 // finding 7). Never set time.Local for this: it races.
 func (a *Agent) snapshot() agentapi.Report {
 	r := agentapi.Report{Time: a.o.Now().UTC()}
-	in := a.inst
-	if in == nil {
-		return r
+	if in := a.inst; in != nil {
+		r.Instance = a.instanceReport(in)
 	}
+	// The list mode (HBEP-259, phase 1): one report per Instance held, in a.listed's order.
+	for _, in := range a.listed {
+		r.Instances = append(r.Instances, *a.instanceReport(in))
+	}
+	return r
+}
+
+// instanceReport is one Instance's report, a copy of its state now.
+func (a *Agent) instanceReport(in *instance) *agentapi.InstanceReport {
 	st := in.staging
 	ir := &agentapi.InstanceReport{
 		UID:        in.uid,
@@ -66,12 +74,12 @@ func (a *Agent) snapshot() agentapi.Report {
 		ir.Workers = append(ir.Workers, wr)
 	}
 	if w := in.find(agentapi.WorkerName(0)); w != nil && w.phase == agentapi.PartRunning {
-		ir.ServingEndpoint = "unix:" + a.fwd.Path()
+		ir.ServingEndpoint = "unix:" + a.fwdOf(in).Path()
 	}
 	// Behind a router, the path is served once the router runs (router.go).
 	if in.routerDesired != nil {
 		if r := in.router; r != nil {
-			ir.Router = r.report(a.routerListener())
+			ir.Router = r.report(a.routerListener(in))
 		}
 		if in.router == nil || in.router.phase != agentapi.PartRunning {
 			ir.ServingEndpoint = ""
@@ -82,8 +90,7 @@ func (a *Agent) snapshot() agentapi.Report {
 		cutFreeText(&c)
 		ir.Checks = &c
 	}
-	r.Instance = ir
-	return r
+	return ir
 }
 
 // cloneChecks deep-copies check results through JSON: they hold only plain

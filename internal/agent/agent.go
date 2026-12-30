@@ -99,6 +99,26 @@ type Tunnel interface {
 	Serve(uid string)
 }
 
+// InstanceTunnel is a Tunnel that also serves the list mode's Instances (HBEP-259, phase 1), several at once, each
+// by tunnel processes of its own (HBEP-6 counts them per Instance), from its own serving socket. A Tunnel without it
+// serves one Instance: the agent then tells it none of the listed ones, which cannot be reached. *Frpc is one.
+type InstanceTunnel interface {
+	Tunnel
+	// ServeInstances sets the listed Instances the tunnel serves, apart from the one Serve names, replacing the last
+	// set; nil serves none. It never blocks.
+	ServeInstances([]TunnelInstance)
+}
+
+// TunnelInstance is one list-mode Instance a tunnel serves.
+type TunnelInstance struct {
+	// UID is the Instance's UID, which names its proxy.
+	UID string
+	// Socket is the Instance's own serving socket, its forwarder's.
+	Socket string
+	// Dir is the Instance's own directory, where its tunnel keeps its files; it is bound into no container.
+	Dir string
+}
+
 // ServingSocket is the agent's serving socket in the run directory: the
 // Forwarder listens on it, and frpc's proxy serves it.
 func ServingSocket(runDir string) string { return filepath.Join(runDir, "serve.sock") }
@@ -133,6 +153,11 @@ type Agent struct {
 	// engine log is appended to across Instances, so a LogTail is cleared of
 	// them all (readLogTail).
 	keys []string
+	// listed holds the list mode's Instances (instances.go), in the order of the reports: the last desired order,
+	// then those no longer desired that are still stopping. Never at once with inst.
+	listed []*instance
+	// madeSpaces holds every list-mode Instance directory this agent made (makeOwnSpace).
+	madeSpaces map[string]bool
 	// malformedLogged is the Version of the last malformed desired state
 	// logged, so one is logged once, not at every converge.
 	malformedLogged string
@@ -145,6 +170,10 @@ type Agent struct {
 	routerHold routerHold
 	// tunnelUID is the Instance the tunnel was last told to serve.
 	tunnelUID string
+	// tunnelListed is the list-mode Instances the tunnel was last told to serve (serveListed); tunnelListWarned: the
+	// agent has said that its tunnel cannot serve them.
+	tunnelListed     []TunnelInstance
+	tunnelListWarned bool
 	// settings from the newest desired state with an Action the agent knows.
 	stopGrace     time.Duration
 	probeInterval time.Duration
@@ -231,6 +260,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer fwd.Close()
 	defer a.closeReadiness()
 	defer a.serveTunnel("")
+	defer a.closeListed()
+	defer a.serveListed(nil)
 
 	loopCtx, cancelLoop := context.WithCancel(ctx)
 	defer cancelLoop()
@@ -269,7 +300,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		a.converge()
 		a.offer(false)
-		if a.stopping && (a.inst == nil || !a.inst.anyLive()) {
+		if a.stopping && !a.anyLive() {
 			a.log.Info("stopped on instruction; sending the last report")
 			cancelLoop()
 			err := a.sendLastReport(ctx, cancelRep)

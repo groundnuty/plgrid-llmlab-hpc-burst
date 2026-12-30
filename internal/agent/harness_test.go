@@ -121,6 +121,9 @@ type harnessOptions struct {
 	// baseEnv is added to the agent's own environment, after the test process's: the job's
 	// CUDA_VISIBLE_DEVICES, say.
 	baseEnv []string
+	// runDir, when set, is the agent's run directory (Options.RunDir) in place of <root>/run: a path of a
+	// length the test chose. The test makes and removes it.
+	runDir string
 }
 
 // newHarness starts a real agent against a fake Backend behind a fake Gate,
@@ -136,6 +139,9 @@ func newHarness(t *testing.T, o harnessOptions) *harness {
 	t.Cleanup(func() { os.RemoveAll(root) })
 	bin := filepath.Join(root, "bin")
 	h.runDir = filepath.Join(root, "run")
+	if o.runDir != "" {
+		h.runDir = o.runDir
+	}
 	h.stagingDir = filepath.Join(root, "staging")
 	for _, d := range []string{bin, h.runDir, h.stagingDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
@@ -79,6 +80,11 @@ type instance struct {
 	// workerCount is the number of the desired workers: above 1, each worker runs on its own socket and
 	// its own slice of the job's devices (workerLaunch, workerDevices).
 	workerCount int
+
+	// own is the Instance's own namespace in list mode (instances.go), nil in single mode, whose Instance keeps the
+	// flat layout. refused: a list-mode Instance whose namespace could not be made; it is reported and never runs.
+	own     *ownSpace
+	refused bool
 }
 
 // worker is one engine process of the Instance.
@@ -177,8 +183,14 @@ func (a *Agent) converge() {
 	}
 	a.takeSettings(d.Settings)
 	serve := ""
+	var listed []TunnelInstance
 	switch d.Action {
 	case agentapi.ActionRun:
+		if d.Instance == nil {
+			// The list mode (HBEP-259, phase 1): checkDesired has passed, so the desired state lists Instances.
+			listed = a.applyList(d.Instances)
+			break
+		}
 		a.applyRun(*d.Instance)
 		if a.inst != nil && a.inst.uid == d.Instance.UID {
 			a.convergeRouter(a.inst, *d.Instance)
@@ -196,6 +208,7 @@ func (a *Agent) converge() {
 		a.idle()
 	}
 	a.serveTunnel(serve)
+	a.serveListed(listed)
 }
 
 // serveTunnel tells the tunnel which Instance to serve, when that changed:
@@ -213,18 +226,64 @@ func (a *Agent) serveTunnel(uid string) {
 
 // checkDesired refuses a desired state the agent cannot act on.
 func checkDesired(d agentapi.DesiredState) error {
+	if len(d.Instances) > 0 {
+		return checkList(d)
+	}
 	if d.Action != agentapi.ActionRun {
 		return nil
 	}
 	if d.Instance == nil {
 		return fmt.Errorf("it runs an Instance but carries none")
 	}
-	if len(d.Instance.Workers) == 0 {
+	return checkInstance(*d.Instance, 1)
+}
+
+// uuidForm is a Kubernetes UID as the API server draws it, a lowercase RFC 4122 UUID. A listed Instance's UID names
+// its directories under the run and log directories (instances.go), so nothing else is accepted there: not a path,
+// and not the name of another entry of the Allocation's directory (agentapi.AllocationCacheDirName, say).
+var uuidForm = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// checkList refuses a list-mode desired state the agent cannot act on (HBEP-259, phase 1): one that also sets the
+// single form, or lists Instances with an Action other than run; a listed UID that is not a Kubernetes UID (uuidForm)
+// or that is listed twice; a listed Instance with more than one worker, which phase 1
+// excludes (each worker's device slice is the job's, by its index, so two Instances' workers would meet on one); and
+// any listed Instance that checkInstance refuses, with the warm-up bounds divided among the Instances, so that a
+// report of them all stays within agentapi.MaxBodyBytes.
+func checkList(d agentapi.DesiredState) error {
+	if d.Instance != nil {
+		return fmt.Errorf("it sets both instance and instances")
+	}
+	if d.Action != agentapi.ActionRun {
+		return fmt.Errorf("it lists Instances with action %q; only %q carries them", d.Action, agentapi.ActionRun)
+	}
+	seen := map[string]bool{}
+	for _, i := range d.Instances {
+		if !uuidForm.MatchString(i.UID) {
+			return fmt.Errorf("a listed Instance's UID %q is not a Kubernetes UID", i.UID)
+		}
+		if seen[i.UID] {
+			return fmt.Errorf("Instance %s is listed twice", i.UID)
+		}
+		seen[i.UID] = true
+		if len(i.Workers) > 1 {
+			return fmt.Errorf("listed Instance %s has %d workers; a listed Instance runs one", i.UID, len(i.Workers))
+		}
+		if err := checkInstance(i, len(d.Instances)); err != nil {
+			return fmt.Errorf("listed Instance %s: %w", i.UID, err)
+		}
+	}
+	return nil
+}
+
+// checkInstance refuses a desired Instance the agent cannot run, one of instances in its desired state: the warm-up
+// bounds are that many Instances' share of agentapi.MaxTargetSessions (with one, all of it).
+func checkInstance(in agentapi.DesiredInstance, instances int) error {
+	if len(in.Workers) == 0 {
 		return fmt.Errorf("its Instance has no worker")
 	}
-	n := len(d.Instance.Workers)
+	n := len(in.Workers)
 	seen := map[string]bool{}
-	for _, w := range d.Instance.Workers {
+	for _, w := range in.Workers {
 		if w.EngineSocket != agentapi.ContainerEngineSocket(w.Name) {
 			return fmt.Errorf("worker %q's engine socket %q is not %q", w.Name, w.EngineSocket, agentapi.ContainerEngineSocket(w.Name))
 		}
@@ -235,14 +294,20 @@ func checkDesired(d agentapi.DesiredState) error {
 		}
 		seen[w.Name] = true
 		if c := w.Checks; c != nil && c.WarmUp != nil {
-			if t, most := c.WarmUp.TargetSessions, agentapi.MaxWorkerTargetSessions(n); t < 1 || t > most {
+			if t, most := c.WarmUp.TargetSessions, agentapi.MaxWorkerTargetSessions(n*instances); t < 1 || t > most {
+				if instances > 1 {
+					return fmt.Errorf("worker %q's warm-up targetSessions %d is outside 1..%d, its share of %d among %d workers of %d Instances", w.Name, t, most, agentapi.MaxTargetSessions, n, instances)
+				}
 				return fmt.Errorf("worker %q's warm-up targetSessions %d is outside 1..%d, its share of %d among %d workers", w.Name, t, most, agentapi.MaxTargetSessions, n)
 			}
 		}
 	}
-	if c := d.Instance.Checks; c != nil && c.WarmUp != nil {
-		if n := c.WarmUp.TargetSessions; n < 1 || n > agentapi.MaxTargetSessions {
-			return fmt.Errorf("warm-up targetSessions %d is outside 1..%d", n, agentapi.MaxTargetSessions)
+	if c := in.Checks; c != nil && c.WarmUp != nil {
+		if t, most := c.WarmUp.TargetSessions, agentapi.MaxWorkerTargetSessions(instances); t < 1 || t > most {
+			if instances > 1 {
+				return fmt.Errorf("warm-up targetSessions %d is outside 1..%d, its share of %d among %d Instances", t, most, agentapi.MaxTargetSessions, instances)
+			}
+			return fmt.Errorf("warm-up targetSessions %d is outside 1..%d", t, agentapi.MaxTargetSessions)
 		}
 	}
 	return nil
@@ -264,13 +329,16 @@ func (a *Agent) takeSettings(s agentapi.AgentSettings) {
 	}
 }
 
-// idle stops every part and every task; the Instance stays as the one last
-// run, for the reports (HBEP-7, After the Instance).
+// idle stops every part and every task of every Instance the agent holds; each
+// stays as one last run, for the reports (HBEP-7, After the Instance).
 func (a *Agent) idle() {
-	in := a.inst
-	if in == nil {
-		return
+	for _, in := range a.instances() {
+		a.idleInstance(in)
 	}
+}
+
+// idleInstance stops every part and every task of one Instance.
+func (a *Agent) idleInstance(in *instance) {
 	a.stopWorkers(in)
 	a.idleRouter(in)
 	a.cancelStaging(in)
@@ -280,6 +348,10 @@ func (a *Agent) idle() {
 
 // applyRun converges on the desired Instance.
 func (a *Agent) applyRun(i agentapi.DesiredInstance) {
+	// The list mode's Instances are replaced as an Instance of another UID is, once their processes are gone.
+	if !a.dropListed() {
+		return
+	}
 	if a.inst != nil && a.inst.uid != i.UID {
 		// A new Instance replaces the old one once the old one's processes are
 		// gone; until then the reports keep showing the old one.
@@ -287,20 +359,33 @@ func (a *Agent) applyRun(i agentapi.DesiredInstance) {
 		if a.inst.anyLive() {
 			return
 		}
-		a.fwd.SetTarget("")
+		a.fwdOf(a.inst).SetTarget("")
 		a.inst = nil
 	}
 	if a.inst == nil {
-		key, err := agentapi.NewKey()
-		if err != nil {
-			a.log.Error("cannot draw the Instance's key", "err", err)
+		in := a.newInstance(i)
+		if in == nil {
 			return
 		}
-		a.keys = append(a.keys, key)
-		a.inst = &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
-		a.log.Info("new Instance", "instance", i.Name, "uid", i.UID, "generation", i.Generation)
+		a.inst = in
 	}
-	in := a.inst
+	a.runInstance(a.inst, i)
+}
+
+// newInstance draws a new Instance's key and returns its state, or nil when no key can be drawn.
+func (a *Agent) newInstance(i agentapi.DesiredInstance) *instance {
+	key, err := agentapi.NewKey()
+	if err != nil {
+		a.log.Error("cannot draw the Instance's key", "err", err)
+		return nil
+	}
+	a.keys = append(a.keys, key)
+	a.log.Info("new Instance", "instance", i.Name, "uid", i.UID, "generation", i.Generation)
+	return &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
+}
+
+// runInstance converges one Instance the agent holds on its desired state.
+func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 	if !in.launchWarned && !reflect.DeepEqual(in.launch, i.Launch) {
 		in.launchWarned = true
 		a.log.Warn("the desired state carries another launch for the same Instance; the original launch keeps running", "uid", in.uid)
@@ -505,12 +590,12 @@ func (a *Agent) startStaging(in *instance) {
 	launch, token, format := in.launch, in.hubToken, a.imageFormat
 	loadFormat := LoadFormat(launch.Command)
 	msg := buildMessage(launch)
-	current := func() bool { return a.inst == in && in.stageGen == gen && in.stageRunning }
+	current := func() bool { return a.holds(in) && in.stageGen == gen && in.stageRunning }
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		buildCtx := WithImageBuild(ctx, func(tmpDir string) {
-			a.announceBuild(ctx, current, msg, tmpDir)
+			a.announceBuild(ctx, in, current, msg, tmpDir)
 		})
 		imgRes, err := a.o.Stager.Image(buildCtx, launch.Image, launch.ImageDigest, format)
 		// The build is over, written or failed: its message goes, and its
@@ -540,7 +625,7 @@ func (a *Agent) startStaging(in *instance) {
 				LoadFormat: loadFormat,
 				Progress: func(done, total int64) {
 					a.post(func() {
-						if a.inst == in && in.stageGen == gen && in.stageRunning {
+						if a.holds(in) && in.stageGen == gen && in.stageRunning {
 							in.staging.BytesDone, in.staging.BytesTotal = done, total
 						}
 					})
@@ -560,14 +645,14 @@ func (a *Agent) startStaging(in *instance) {
 // leaves its announcement delivered (PR #138 review, Astra B3). With the
 // endpoint unreachable it waits at most BuildReportTimeout, then lets the
 // build start.
-func (a *Agent) announceBuild(ctx context.Context, current func() bool, msg, tmpDir string) {
+func (a *Agent) announceBuild(ctx context.Context, in *instance, current func() bool, msg, tmpDir string) {
 	seqc := make(chan uint64, 1)
 	a.post(func() {
 		if !current() {
 			close(seqc)
 			return
 		}
-		a.inst.staging.Message = msg
+		in.staging.Message = msg
 		seqc <- a.offerNow()
 	})
 	var seq uint64
@@ -587,7 +672,7 @@ func (a *Agent) announceBuild(ctx context.Context, current func() bool, msg, tmp
 }
 
 func (a *Agent) stagingDone(in *instance, gen int64, img ImageResult, ck CheckpointResult, files []agentapi.FileDigest, err error) {
-	if a.inst != in || in.stageGen != gen || !in.stageRunning {
+	if !a.holds(in) || in.stageGen != gen || !in.stageRunning {
 		return
 	}
 	in.stageRunning = false

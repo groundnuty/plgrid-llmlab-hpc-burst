@@ -16,6 +16,18 @@ func (d DesiredState) Redacted() DesiredState {
 		}
 		d.Instance = &inst
 	}
+	if d.Instances != nil {
+		// The several-Instance list (HBEP-259, phase 1): each Instance's Hub token, in a copy of the list, so the
+		// caller's list is never written.
+		insts := make([]DesiredInstance, len(d.Instances))
+		copy(insts, d.Instances)
+		for i := range insts {
+			if insts[i].HubToken != "" {
+				insts[i].HubToken = RedactedValue
+			}
+		}
+		d.Instances = insts
+	}
 	return d
 }
 
@@ -30,6 +42,17 @@ func (r Report) Redacted() Report {
 			inst.Key = RedactedValue
 		}
 		r.Instance = &inst
+	}
+	if r.Instances != nil {
+		// Each Instance's key, in a copy of the list (HBEP-259, phase 1).
+		insts := make([]InstanceReport, len(r.Instances))
+		copy(insts, r.Instances)
+		for i := range insts {
+			if insts[i].Key != "" {
+				insts[i].Key = RedactedValue
+			}
+		}
+		r.Instances = insts
 	}
 	return r
 }

@@ -176,6 +176,17 @@ func (ts tunnels) Serve(uid string) {
 	}
 }
 
+// ServeInstances passes the list mode's Instances (HBEP-259, phase 1) to every tunnel that serves them
+// (agent.InstanceTunnel), so each listed Instance gets its token frpc and, with the bulk path, its bulk frpc; none
+// blocks.
+func (ts tunnels) ServeInstances(list []agent.TunnelInstance) {
+	for _, t := range ts {
+		if it, ok := t.(agent.InstanceTunnel); ok {
+			it.ServeInstances(list)
+		}
+	}
+}
+
 // tunnel is what the agent's convergence loop tells which Instance to serve
 // (agent.Options.Tunnel): frpc, and with the bulk path the bulk frpc as well,
 // so the Instance's end stops both. Without the bulk frpc it is the token frpc

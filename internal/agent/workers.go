@@ -36,7 +36,7 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 		phase:      agentapi.PartStarting,
 		generation: dw.Generation,
 		instGen:    instGen,
-		socket:     filepath.Join(a.o.RunDir, strings.TrimPrefix(dw.EngineSocket, agentapi.ContainerRunDir+"/")),
+		socket:     filepath.Join(a.runDir(in), strings.TrimPrefix(dw.EngineSocket, agentapi.ContainerRunDir+"/")),
 	}
 	now := a.o.Now()
 	fail := func(err error) *worker {
@@ -56,19 +56,19 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 		return fail(fmt.Errorf("cache directory: %w", err))
 	}
 	// The engine's own home, bound as its HOME (WorkerExec.Args), checked before every launch.
-	if err := ensureEngineHome(a.o.HomeDir); err != nil {
+	if err := ensureEngineHome(a.homeDir(in)); err != nil {
 		return fail(fmt.Errorf("engine home directory: %w", err))
 	}
-	if err := writeChatTemplate(a.o.RunDir, in.launch); err != nil {
+	if err := writeChatTemplate(a.runDir(in), in.launch); err != nil {
 		return fail(fmt.Errorf("chat template: %w", err))
 	}
 	ex := WorkerExec{
 		Apptainer:     a.o.Apptainer,
 		Image:         in.imagePath,
 		CheckpointDir: in.ckptDir,
-		RunDir:        a.o.RunDir,
+		RunDir:        a.runDir(in),
 		CacheDir:      a.o.CacheDir,
-		HomeDir:       a.o.HomeDir,
+		HomeDir:       a.homeDir(in),
 		Launch:        in.launch,
 		Key:           in.key,
 		BaseEnv:       a.o.BaseEnv,
@@ -92,12 +92,12 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 	if err != nil {
 		return fail(err)
 	}
-	logf, err := os.OpenFile(engineLogPath(a.o.LogDir, dw.Name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logf, err := os.OpenFile(engineLogPath(a.logDir(in), dw.Name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fail(fmt.Errorf("engine log: %w", err))
 	}
 	fmt.Fprintf(logf, "---- %s start: instance %s, instance generation %d, worker generation %d\n", now.UTC().Format(time.RFC3339), in.uid, instGen, dw.Generation)
-	g, err := procgroup.Start(procgroup.Spec{Path: a.o.Apptainer, Args: ex.Args(), Env: env, Dir: a.o.RunDir, Stdout: logf, Stderr: logf}, now)
+	g, err := procgroup.Start(procgroup.Spec{Path: a.o.Apptainer, Args: ex.Args(), Env: env, Dir: a.runDir(in), Stdout: logf, Stderr: logf}, now)
 	if err != nil {
 		logf.Close()
 		return fail(err)
@@ -211,7 +211,7 @@ func (a *Agent) sampled(in *instance, g *procgroup.Group, now time.Time, perr er
 		w.phase = agentapi.PartRunning
 		a.log.Info("worker is serving", "worker", w.name, "pid", g.PID())
 		if w.name == agentapi.WorkerName(0) {
-			a.fwd.SetTarget(w.socket)
+			a.fwdOf(in).SetTarget(w.socket)
 		}
 	}
 	if w.phase != agentapi.PartRunning {
@@ -234,7 +234,7 @@ func cloneCounts(m map[string]int64) map[string]int64 {
 // workerOf returns the worker whose current process group is g, or nil when g
 // is no longer any worker's (a stale event).
 func (a *Agent) workerOf(in *instance, g *procgroup.Group) *worker {
-	if a.inst != in {
+	if !a.holds(in) {
 		return nil
 	}
 	for _, w := range in.workers {
@@ -264,7 +264,7 @@ func (a *Agent) leaderExited(in *instance, g *procgroup.Group) {
 		w.stopProbe()
 	}
 	if w.name == agentapi.WorkerName(0) {
-		a.fwd.SetTarget("")
+		a.fwdOf(in).SetTarget("")
 	}
 	a.cancelUnitsFor(in, w.name) // its process is gone; a result from it is never used
 	if w.phase == agentapi.PartStopping || w.phase == agentapi.PartStopped {
@@ -279,7 +279,7 @@ func (a *Agent) leaderExited(in *instance, g *procgroup.Group) {
 	if w.downAt.IsZero() {
 		w.downAt = w.exitedAt
 	}
-	w.logTail = readLogTail(engineLogPath(a.o.LogDir, w.name), a.keys)
+	w.logTail = readLogTail(engineLogPath(a.logDir(in), w.name), a.keys)
 	a.log.Warn("worker exited without being told to", "worker", w.name, "pid", g.PID(), "exitCode", code)
 	select {
 	case <-g.Done():
@@ -327,7 +327,7 @@ func (a *Agent) terminate(w *worker) {
 		return
 	}
 	if w.name == agentapi.WorkerName(0) {
-		a.fwd.SetTarget("")
+		a.fwdOf(a.instanceOf(w)).SetTarget("")
 	}
 	w.phase = agentapi.PartStopping
 	w.health = nil
@@ -375,20 +375,22 @@ func (a *Agent) shutdown() {
 			}
 		}
 	}()
-	in := a.inst
-	if in == nil {
+	insts := a.instances()
+	if len(insts) == 0 {
 		return
 	}
 	var groups []*procgroup.Group
-	for _, w := range in.workers {
-		if w.live() && w.proc != nil {
-			w.proc.Stop(a.stopGrace)
-			groups = append(groups, w.proc)
+	for _, in := range insts {
+		for _, w := range in.workers {
+			if w.live() && w.proc != nil {
+				w.proc.Stop(a.stopGrace)
+				groups = append(groups, w.proc)
+			}
 		}
-	}
-	if r := in.router; r != nil && r.live() && r.proc != nil {
-		r.proc.Group.Stop(a.stopGrace)
-		groups = append(groups, r.proc.Group)
+		if r := in.router; r != nil && r.live() && r.proc != nil {
+			r.proc.Group.Stop(a.stopGrace)
+			groups = append(groups, r.proc.Group)
+		}
 	}
 	deadline := time.NewTimer(a.stopGrace + shutdownMargin)
 	defer deadline.Stop()
@@ -399,17 +401,19 @@ func (a *Agent) shutdown() {
 			a.log.Error("a worker's process group outlived the stop grace and its KILL", "pid", g.PID())
 		}
 	}
-	for _, w := range in.workers {
-		if w.proc != nil && w.live() {
-			code := w.proc.ExitCode()
-			w.exitCode = &code
-			w.phase = agentapi.PartStopped
-			w.cleaning = false
+	for _, in := range insts {
+		for _, w := range in.workers {
+			if w.proc != nil && w.live() {
+				code := w.proc.ExitCode()
+				w.exitCode = &code
+				w.phase = agentapi.PartStopped
+				w.cleaning = false
+			}
 		}
-	}
-	if r := in.router; r != nil && r.proc != nil && r.live() {
-		code := r.proc.Group.ExitCode()
-		r.exitCode, r.phase = &code, agentapi.PartStopped
+		if r := in.router; r != nil && r.proc != nil && r.live() {
+			code := r.proc.Group.ExitCode()
+			r.exitCode, r.phase = &code, agentapi.PartStopped
+		}
 	}
 }
 

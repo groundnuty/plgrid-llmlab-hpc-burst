@@ -6,6 +6,7 @@ package agent
 // (HBEP-7, Test plan), so each check here names the one device each worker gets, and that they differ.
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -186,5 +187,68 @@ func TestCheckDesiredRefusesBadWorkers(t *testing.T) {
 		if err := checkDesired(c.d); (err == nil) != c.ok {
 			t.Errorf("%s: %v, want accepted %v", c.name, err, c.ok)
 		}
+	}
+}
+
+// The list mode's desired state (HBEP-259, phase 1) is checked as a whole: a list of valid Instances passes, and
+// one is malformed when it also sets the single form, lists Instances with another Action, lists a UID twice or one
+// that cannot name a directory, lists an Instance with several workers (phase 1 excludes them, and each worker's
+// device slice is the job's by its index, so two Instances' worker-0 would meet on one device) or with no worker,
+// or asks a warm-up above its share of agentapi.MaxTargetSessions among the listed Instances. The single form is
+// checked as before: all of MaxTargetSessions for its one Instance.
+func TestCheckDesiredChecksTheListMode(t *testing.T) {
+	inst := func(uid string, workers int, sessions int32) agentapi.DesiredInstance {
+		i := agentapi.DesiredInstance{UID: uid}
+		for n := 0; n < workers; n++ {
+			name := agentapi.WorkerName(n)
+			i.Workers = append(i.Workers, agentapi.DesiredWorker{Name: name, EngineSocket: agentapi.ContainerEngineSocket(name)})
+		}
+		if sessions > 0 {
+			i.Checks = &agentapi.Checks{WarmUp: &agentapi.WarmUpRequest{TargetSessions: sessions}}
+		}
+		return i
+	}
+	const a, b = "a1a1a1a1-0000-4000-8000-00000000000a", "b2b2b2b2-0000-4000-8000-00000000000b"
+	run := func(is ...agentapi.DesiredInstance) agentapi.DesiredState {
+		return agentapi.DesiredState{Action: agentapi.ActionRun, Instances: is}
+	}
+	one := inst(a, 1, 0)
+	for _, tc := range []struct {
+		name string
+		d    agentapi.DesiredState
+		want string // "" passes; else a part of the refusal
+	}{
+		{"two Instances", run(inst(a, 1, 0), inst(b, 1, 0)), ""},
+		{"one listed Instance", run(one), ""},
+		{"both forms", agentapi.DesiredState{Action: agentapi.ActionRun, Instance: &one, Instances: []agentapi.DesiredInstance{one}}, "both"},
+		{"a list with idle", agentapi.DesiredState{Action: agentapi.ActionIdle, Instances: []agentapi.DesiredInstance{one}}, "action"},
+		{"a list with stop", agentapi.DesiredState{Action: agentapi.ActionStop, Instances: []agentapi.DesiredInstance{one}}, "action"},
+		{"a UID twice", run(inst(a, 1, 0), inst(a, 1, 0)), "twice"},
+		{"a UID that climbs out of the run directory", run(inst("../x", 1, 0)), "not a Kubernetes UID"},
+		{"an empty UID", run(inst("", 1, 0)), "not a Kubernetes UID"},
+		{"a UID that names another entry of the Allocation's directory", run(inst(agentapi.AllocationCacheDirName, 1, 0)), "not a Kubernetes UID"},
+		{"an upper-case UID", run(inst(strings.ToUpper(a), 1, 0)), "not a Kubernetes UID"},
+		{"two workers", run(inst(a, 2, 0), inst(b, 1, 0)), "2 workers"},
+		{"no worker", run(inst(a, 0, 0)), "no worker"},
+		{"a warm-up at the share of two", run(inst(a, 1, 512), inst(b, 1, 512)), ""},
+		{"a warm-up above the share of two", run(inst(a, 1, 513), inst(b, 1, 1)), "share of 1024 among 2 Instances"},
+		{"a warm-up at the whole for one listed", run(inst(a, 1, agentapi.MaxTargetSessions)), ""},
+	} {
+		err := checkDesired(tc.d)
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: %v, want a refusal naming %q", tc.name, err, tc.want)
+		}
+	}
+	// The single form, as before: its one Instance gets all of MaxTargetSessions, and no more.
+	single := inst(a, 1, agentapi.MaxTargetSessions)
+	if err := checkDesired(agentapi.DesiredState{Action: agentapi.ActionRun, Instance: &single}); err != nil {
+		t.Errorf("a single Instance at MaxTargetSessions: %v", err)
+	}
+	single = inst(a, 1, agentapi.MaxTargetSessions+1)
+	if err := checkDesired(agentapi.DesiredState{Action: agentapi.ActionRun, Instance: &single}); err == nil || err.Error() != fmt.Sprintf("warm-up targetSessions %d is outside 1..%d", agentapi.MaxTargetSessions+1, agentapi.MaxTargetSessions) {
+		t.Errorf("a single Instance above MaxTargetSessions: %v", err)
 	}
 }
