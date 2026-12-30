@@ -188,6 +188,9 @@ type diskReader interface {
 	// Size is the bytes the tree at path takes on disk (blocks allocated, as du reports); 0 when
 	// path does not exist.
 	Size(path string) (int64, error)
+	// Total is the size in bytes of the file system holding path, which the upgrade's floor without the
+	// event log takes its 1% from.
+	Total(path string) (int64, error)
 }
 
 // osDisk reads the real file system.
@@ -199,6 +202,20 @@ func (osDisk) Free(path string) (int64, error) {
 		return 0, fmt.Errorf("statfs %s: %w", path, err)
 	}
 	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// Total reads the size of the file system as logrotate's osLogSpace does: the blocks in the fragment size, the
+// block size where a file system leaves it 0.
+func (osDisk) Total(path string) (int64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, fmt.Errorf("statfs %s: %w", path, err)
+	}
+	unit := int64(st.Frsize)
+	if unit <= 0 {
+		unit = int64(st.Bsize)
+	}
+	return int64(st.Blocks) * unit, nil
 }
 
 func (osDisk) Size(path string) (int64, error) {

@@ -98,42 +98,92 @@ func refusedBeforeStop(t *testing.T, r *upgradeRig, err error, says ...string) {
 	}
 }
 
+// The floor without the event log is log rotation's: the larger of 256 MiB and 1% of the file system, which the tests
+// write out for both of its arms. A 10 GiB file system has 1% = 107,374,182 bytes (about 102 MiB), under 256 MiB, so
+// its floor is 256 MiB; a 100 GiB one has 1% = 1 GiB exactly, over 256 MiB, so its floor is 1 GiB.
+const (
+	smallFS, smallFloor = 10 << 30, 256 << 20
+	bigFS, bigFloor     = 100 << 30, 1 << 30
+)
+
+// stateDirDisk is a fake disk that answers the state directory's free space and its file system's size, and nothing
+// else: a path that is not the state directory's fails the test.
+func stateDirDisk(r *upgradeRig, free, total int64) *fakeDisk {
+	d := newFakeDisk()
+	d.set(map[string]int64{r.l.dir: free}, nil)
+	d.setTotal(map[string]int64{r.l.dir: total})
+	return d
+}
+
 // Without the event log, the state directory's file system must hold the store's backup (8 MiB) and the agent builds'
-// copies: free − store − backup − refresh < 0 refuses, naming each size. With no agent builds to copy, the store's
-// backup alone decides; with new agents, the store's 8 MiB, the 3 MiB backup copy and the 5 MiB refreshed copy are
-// 16 MiB: exactly that fits, one byte less refuses. The fake disk answers the state directory's free space alone.
+// copies and still leave the floor: free − store − backup − refresh < floor refuses, naming each size and the floor.
+// With no agent builds to copy, the store's backup alone counts; with new agents, the store's 8 MiB, the 3 MiB backup
+// copy and the 5 MiB refreshed copy are 16 MiB. On a 10 GiB file system, whose floor is 256 MiB, exactly the sizes and
+// the floor fits and one byte less refuses; so does a disk that would end exactly at zero, or one byte above it, since
+// the old rule stopped at zero and left a shared disk empty. On a 100 GiB file system the floor is 1 GiB: 256 MiB left
+// is refused, and exactly 1 GiB runs. The fake disk answers the state directory's free space and file system size
+// alone.
 func TestUpgradeSpaceCountsTheStoreBackup(t *testing.T) {
 	const ran, live = 3 << 20, 5 << 20
-	disk := func(r *upgradeRig, free int64) diskReader {
-		d := newFakeDisk()
-		d.set(map[string]int64{r.l.dir: free}, nil)
-		return d
-	}
-	t.Run("no agent builds, one byte short of the store's backup", func(t *testing.T) {
+	const floorWords = "the larger of 256 MiB and 1% of the file system"
+	t.Run("no agent builds, one byte short of the store's backup and the floor", func(t *testing.T) {
 		r := spaceRig(t, "none")
-		err := r.upgradeOn(t, disk(r, sizedStoreBytes-1))
-		refusedBeforeStop(t, r, err, "do not fit", "8 MiB for the backup of the API store", "0 B for the backup's copy", "0 B for the refreshed copy")
+		err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+smallFloor-1, smallFS))
+		refusedBeforeStop(t, r, err, "do not fit", "8 MiB for the backup of the API store", "0 B for the backup's copy", "0 B for the refreshed copy",
+			"under the floor of 256.0 MiB", floorWords)
 	})
-	t.Run("no agent builds, room for the store's backup", func(t *testing.T) {
+	t.Run("no agent builds, room for the store's backup and the floor", func(t *testing.T) {
 		r := spaceRig(t, "none")
-		if err := r.upgradeOn(t, disk(r, sizedStoreBytes)); err != nil {
-			t.Fatalf("refused with room for the store's backup: %v", err)
+		if err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+smallFloor, smallFS)); err != nil {
+			t.Fatalf("refused with room for the store's backup and the floor: %v", err)
 		}
 	})
-	t.Run("the same agents, room for their copy but not the store's backup", func(t *testing.T) {
+	t.Run("no agent builds, one byte above zero left, under the floor", func(t *testing.T) {
+		r := spaceRig(t, "none")
+		err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+1, smallFS))
+		refusedBeforeStop(t, r, err, "do not fit", "8 MiB for the backup of the API store", "is 1 B,", "under the floor of 256.0 MiB", floorWords)
+	})
+	t.Run("no agent builds, exactly zero left", func(t *testing.T) {
+		r := spaceRig(t, "none")
+		err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes, smallFS))
+		refusedBeforeStop(t, r, err, "do not fit", "is 0 B,", "under the floor of 256.0 MiB", floorWords)
+	})
+	t.Run("the same agents, room for their copy and the floor but not the store's backup", func(t *testing.T) {
 		r := spaceRig(t, "same")
-		err := r.upgradeOn(t, disk(r, ran))
-		refusedBeforeStop(t, r, err, "do not fit", "8 MiB for the backup of the API store", "3 MiB for the backup's copy")
+		err := r.upgradeOn(t, stateDirDisk(r, ran+smallFloor, smallFS))
+		refusedBeforeStop(t, r, err, "do not fit", "8 MiB for the backup of the API store", "3 MiB for the backup's copy", "under the floor of 256.0 MiB")
 	})
-	t.Run("new agents, one byte short of the store's backup and both copies", func(t *testing.T) {
+	t.Run("new agents, one byte short of the store's backup, both copies and the floor", func(t *testing.T) {
 		r := spaceRig(t, "new")
-		err := r.upgradeOn(t, disk(r, sizedStoreBytes+ran+live-1))
-		refusedBeforeStop(t, r, err, "do not fit", "8 MiB for the backup of the API store", "3 MiB for the backup's copy", "5 MiB for the refreshed copy")
+		err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+ran+live+smallFloor-1, smallFS))
+		refusedBeforeStop(t, r, err, "do not fit", "8 MiB for the backup of the API store", "3 MiB for the backup's copy", "5 MiB for the refreshed copy",
+			"under the floor of 256.0 MiB", floorWords)
 	})
-	t.Run("new agents, room for the store's backup and both copies", func(t *testing.T) {
+	t.Run("new agents, room for the store's backup, both copies and the floor", func(t *testing.T) {
 		r := spaceRig(t, "new")
-		if err := r.upgradeOn(t, disk(r, sizedStoreBytes+ran+live)); err != nil {
-			t.Fatalf("refused with room for the store's backup and both copies: %v", err)
+		if err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+ran+live+smallFloor, smallFS)); err != nil {
+			t.Fatalf("refused with room for the store's backup, both copies and the floor: %v", err)
+		}
+	})
+	t.Run("new agents, one byte above zero left, under the floor", func(t *testing.T) {
+		r := spaceRig(t, "new")
+		err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+ran+live+1, smallFS))
+		refusedBeforeStop(t, r, err, "do not fit", "is 1 B,", "under the floor of 256.0 MiB", floorWords)
+	})
+	t.Run("a 100 GiB file system, the floor is 1 GiB: 256 MiB left is refused", func(t *testing.T) {
+		r := spaceRig(t, "none")
+		err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+smallFloor, bigFS))
+		refusedBeforeStop(t, r, err, "do not fit", "under the floor of 1.0 GiB", floorWords)
+	})
+	t.Run("a 100 GiB file system, one byte short of 1 GiB left", func(t *testing.T) {
+		r := spaceRig(t, "none")
+		err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+bigFloor-1, bigFS))
+		refusedBeforeStop(t, r, err, "do not fit", "under the floor of 1.0 GiB", floorWords)
+	})
+	t.Run("a 100 GiB file system, exactly 1 GiB left", func(t *testing.T) {
+		r := spaceRig(t, "none")
+		if err := r.upgradeOn(t, stateDirDisk(r, sizedStoreBytes+bigFloor, bigFS)); err != nil {
+			t.Fatalf("refused with exactly the 1 GiB floor left: %v", err)
 		}
 	})
 }

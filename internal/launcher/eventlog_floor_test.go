@@ -157,6 +157,15 @@ func TestTheOSDiskReadsTheRealFileSystem(t *testing.T) {
 	if free, err := (osDisk{}).Free(dir); err != nil || free <= 0 {
 		t.Fatalf("free space of %s: %d, %v", dir, free, err)
 	}
+	// The file system's size is the one Free is a part of, and a path that does not exist has none.
+	if total, err := (osDisk{}).Total(dir); err != nil || total <= 0 {
+		t.Fatalf("size of the file system of %s: %d, %v", dir, total, err)
+	} else if free, _ := (osDisk{}).Free(dir); total < free {
+		t.Fatalf("the file system of %s is %d bytes and has %d free", dir, total, free)
+	}
+	if _, err := (osDisk{}).Total(filepath.Join(dir, "absent")); err == nil {
+		t.Error("the file system's size of a path that does not exist was read")
+	}
 	if size, err := (osDisk{}).Size(filepath.Join(dir, "absent")); err != nil || size != 0 {
 		t.Fatalf("size of a path that does not exist: %d, %v, want 0", size, err)
 	}

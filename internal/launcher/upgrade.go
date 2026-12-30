@@ -207,8 +207,10 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	}
 	// The space, refused before anything stops: the backup of the API store (its files and the server token, as
 	// backupStore will copy them) and the agent builds' two copies (the backup's, and the refreshed copy of the builds
-	// that ran when they changed) must fit; with the durable log, the upgrade also replaces its copy of the log's
-	// store, and the floor counts all of it (HBEP-8, Retention, In the durable log; HBEP-11, amended 2026-12-30).
+	// that ran when they changed) must fit and leave the floor: without the durable log, log rotation's, the larger of
+	// 256 MiB and 1% of the file system (checkUpgradeCopiesFit); with it, the upgrade also replaces its copy of the
+	// log's store, and the log's floor counts all of it (HBEP-8, Retention, In the durable log; HBEP-11, amended
+	// 2026-12-30).
 	disk := o.disk
 	if disk == nil {
 		disk = osDisk{}
