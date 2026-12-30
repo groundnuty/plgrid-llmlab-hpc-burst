@@ -90,6 +90,12 @@ func (a *Agent) instanceReport(in *instance) *agentapi.InstanceReport {
 		cutFreeText(&c)
 		ir.Checks = &c
 	}
+	// What a listed Instance waits for, this loop pass (shared.go; HBEP-259, phase 1, A waiting Instance says why).
+	if in.wait.Reason != "" {
+		w := in.wait
+		w.Message = agentapi.TruncateUTF8(w.Message, agentapi.MaxMessageBytes)
+		ir.Waiting = &w
+	}
 	return ir
 }
 

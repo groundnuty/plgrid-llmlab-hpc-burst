@@ -78,6 +78,7 @@ func cloneReport(r agentapi.Report) agentapi.Report {
 			i.Workers = workers
 		}
 		i.Checks = clonePtr(i.Checks, cloneCheckResults)
+		i.Waiting = clonePtr(i.Waiting, same[agentapi.Wait])
 		return i
 	})
 	return r

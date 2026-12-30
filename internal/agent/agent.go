@@ -158,9 +158,10 @@ type Agent struct {
 	listed []*instance
 	// madeSpaces holds every list-mode Instance directory this agent made (makeOwnSpace).
 	madeSpaces map[string]bool
-	// buildsRunning counts the stagings whose image step (Stager.Image) has not returned, a cancelled one's too: a
-	// listed Instance starts its staging only at 0, so image builds run one at a time (shared.go).
-	buildsRunning int
+	// building holds the UID of the Instance of each staging whose image step (Stager.Image) has not returned, a
+	// cancelled one's too, in the order they started: a listed Instance starts its staging only while it is empty, so
+	// image builds run one at a time, and one that waits names the first as the Instance it waits on (shared.go).
+	building []string
 	// malformedLogged is the Version of the last malformed desired state
 	// logged, so one is logged once, not at every converge.
 	malformedLogged string

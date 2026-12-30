@@ -46,10 +46,14 @@ func TestAWaitEndsWhenACoTenantsStagingFails(t *testing.T) {
 	h.waitReport("A's engine running", 30*time.Second, listRunning(lUIDA))
 }
 
-// A co-tenant's engine fails its start: the engine waiting on it, on the same device, starts. Both engines' health
-// probes are held, so the first started stays starting and the second waits; the first's process is then killed,
-// and the pass that finds it exited starts the second. Fails a wait that counts an exited engine as one still
-// starting (an exited engine stays so until the controller raises its generation, so such a wait would never end).
+// A co-tenant's engine fails its start: the engine waiting on it, on the same device, starts once the failed engine's
+// process group has ended. Both engines' health probes are held, so the first started stays starting and the second
+// waits; the first's leader is then killed. The rest of its group, its engine, honours the TERM the agent then sends,
+// so the group ends soon after (amended 2026-12-30: the wait holds until the group has ended, which
+// shared_wait_test.go pins with a group that lives on). Every report that shows the first exited and the second not
+// yet started says the second waits for the first's engine to end, and the second starts, beside the first exited.
+// Fails a wait that counts an exited engine as one still starting (an exited engine stays so until the controller
+// raises its generation, so such a wait would never end).
 func TestAWaitEndsWhenACoTenantsEngineFailsItsStart(t *testing.T) {
 	probes := newHeldProbes(lUIDA, lUIDB)
 	h := newHarness(t, harnessOptions{hub: listHub(), gpus: []agentapi.GPU{{Index: 0, Name: "A100", MemoryMiB: 81920}},
@@ -72,12 +76,23 @@ func TestAWaitEndsWhenACoTenantsEngineFailsItsStart(t *testing.T) {
 	if err := syscall.Kill(w.PID, syscall.SIGKILL); err != nil {
 		t.Fatalf("killing the first engine's process %d: %v", w.PID, err)
 	}
-	r = h.waitReport("the first engine exited", 30*time.Second, func(r agentapi.Report) bool {
+	firstExited := func(r agentapi.Report) bool {
 		w := listWorker0(listInst(r, first))
 		return w != nil && w.Phase == agentapi.PartExited
+	}
+	r = h.waitReport("the second engine started", 30*time.Second, func(r agentapi.Report) bool {
+		return listWorker0(listInst(r, second)) != nil
 	})
-	if w := listWorker0(listInst(r, second)); w == nil {
-		t.Fatalf("in the pass that found the first engine exited, the second did not start: %+v", listInst(r, second))
+	if !firstExited(r) {
+		t.Fatalf("the second engine started beside a first that is %+v: want it exited", listWorker0(listInst(r, first)))
+	}
+	for _, r := range reportsFrom(h, firstExited) {
+		if listWorker0(listInst(r, second)) != nil {
+			break
+		}
+		if w := listWait(r, second); w == nil || w.Reason != "EngineEnding" || w.Instance != first {
+			t.Fatalf("with the first engine exited and the second not started, the second reports the wait %+v: want EngineEnding on %s", w, first)
+		}
 	}
 	probes.release(second)
 	h.waitReport("the second engine running", 30*time.Second, listRunning(second))

@@ -54,11 +54,14 @@ func TestTheCapIsTheShareOverTheRegisteredDeviceRoundedDown(t *testing.T) {
 	}
 }
 
-// A desired Instance's device and share are checked with the rest of the desired state (checkDesired): a share
-// needs a named device; a device or a share is one worker's one GPU; a launch with a share does not cap its engine
-// itself, in either spelling of either flag; a negative index or share is refused. Each refusal names its reason,
-// and the control beside them, a share on a named device, is accepted, as is device 0. Fails a share run on no
-// device (the whole job's devices, the cap divided by nothing it names), and an engine given two caps.
+// A desired Instance's device and share are checked with the rest of the desired state (checkDesired; HBEP-259,
+// phase 1, The agent: Two kinds of failure): a share needs a named device, and a named device a share (shareBytes 0,
+// absent, is malformed beside a device; amended 2026-12-30); a device or a share is one worker's one GPU; a launch
+// with a share does not cap its engine itself, in either spelling of either flag; a negative index or share is
+// refused. Each refusal names its reason, and the control beside them, a share on a named device, is accepted, as is
+// device 0; neither a device nor a share, an unshared Instance, is accepted too. Fails a share run on no device (the
+// whole job's devices, the cap divided by nothing it names), a named device run uncapped, and an engine given two
+// caps.
 func TestADesiredShareNeedsItsDeviceAndNoCapOfItsOwn(t *testing.T) {
 	const share = int64(30) << 30
 	dev := func(i int32) *int32 { return &i }
@@ -78,8 +81,8 @@ func TestADesiredShareNeedsItsDeviceAndNoCapOfItsOwn(t *testing.T) {
 	if err := checkDesired(inst(func(*agentapi.DesiredInstance) {})); err != nil {
 		t.Fatalf("a share on device 0 is refused: %v", err)
 	}
-	if err := checkDesired(inst(func(i *agentapi.DesiredInstance) { i.Launch.ShareBytes = 0; i.GPUIndex = dev(3) })); err != nil {
-		t.Errorf("a named device without a share is refused: %v", err)
+	if err := checkDesired(inst(func(i *agentapi.DesiredInstance) { i.Launch.ShareBytes = 0; i.GPUIndex = nil })); err != nil {
+		t.Errorf("an Instance with neither a device nor a share is refused: %v", err)
 	}
 	for _, c := range []struct {
 		name string
@@ -87,6 +90,8 @@ func TestADesiredShareNeedsItsDeviceAndNoCapOfItsOwn(t *testing.T) {
 		why  string
 	}{
 		{"a share on no device", func(i *agentapi.DesiredInstance) { i.GPUIndex = nil }, "names no device"},
+		{"device 3 with no share", func(i *agentapi.DesiredInstance) { i.Launch.ShareBytes = 0; i.GPUIndex = dev(3) }, "it names device 3 and has no share"},
+		{"device 0 with no share", func(i *agentapi.DesiredInstance) { i.Launch.ShareBytes = 0 }, "it names device 0 and has no share"},
 		{"its own gpu-memory-utilization", func(i *agentapi.DesiredInstance) {
 			i.Launch.Command = append(i.Launch.Command, "--gpu-memory-utilization=0.9")
 		}, "caps its engine itself"},

@@ -21,15 +21,20 @@ import (
 // In list mode the engines start in turn, because concurrent starts corrupt vLLM's memory profiling, which reads
 // the device's free memory (spike 0, case (b)), and a build's peak in the RAM-disk TMPDIR must never meet a loaded
 // engine:
-//   - the images are built one at a time: a listed Instance starts its staging only while no image build of any
-//     Instance runs (Agent.buildsRunning), and reports itself queued until then (msgBuildQueued);
+//   - the images are built one at a time: a listed Instance starts its staging only while no image step of any
+//     Instance runs (Agent.building), and reports itself queued until then (msgBuildQueued);
 //   - no engine starts while a listed Instance the desired state runs still has its image to stage (buildPending);
 //   - on one device the engines start one at a time: an engine starts only while no other Instance's engine on
-//     that device is starting, that is, has not yet answered its health probe (engineWait).
+//     that device is starting, that is, has not yet answered its health probe, and none is ending: told to stop,
+//     crashed or failed at its start, with its process group not yet ended (engineWait);
+//   - no image is built beside a loaded engine: a whole-Instance restart (rung 2) whose image must be built again
+//     while another Instance's engine in the job is loaded is refused, and its staging fails and says why
+//     (refuseBuild). A restage whose image is cached builds nothing, and restages in place.
 //
 // Each wait is a predicate over the loop's state, evaluated again at every converge, so nothing holds a place that
 // a cancelled staging, a removed Instance or a switch of mode could leak: a wait ends when what it waits for has
-// run, failed, been refused, been stopped or is no longer desired.
+// run, failed, been refused, been stopped or is no longer desired. While a wait holds a listed Instance back, its
+// report says what for and on which Instance (instance.wait, InstanceReport.Waiting; amended 2026-12-30).
 
 // msgBuildQueued is a listed Instance's staging message while it waits for another image build to end.
 const msgBuildQueued = "image build queued: another Instance's image build runs, and builds run one at a time"
@@ -122,6 +127,50 @@ func (a *Agent) deviceLaunch(in *instance) ([]string, agentapi.Launch, error) {
 	return []string{strconv.Itoa(int(idx))}, l, nil
 }
 
+// buildWait is the wait of a listed Instance whose staging is queued behind the image step of Instance uid.
+func buildWait(uid string) agentapi.Wait {
+	return agentapi.Wait{Reason: agentapi.WaitImageBuild, Instance: uid,
+		Message: "Instance " + uid + "'s image step runs, and images are built one at a time"}
+}
+
+// buildEnded records that the image step of a staging of Instance uid has returned (Agent.building).
+func (a *Agent) buildEnded(uid string) {
+	if n := slices.Index(a.building, uid); n >= 0 {
+		a.building = slices.Delete(a.building, n, n+1)
+	}
+}
+
+// refuseBuild returns why the image build of in's staging may not run, or "" when it may (HBEP-259, phase 1,
+// Failures and release: A restage that needs a build; amended 2026-12-30). It is asked only when Stager.Image is
+// about to build (WithImageBuild: a pull or a sandbox build, on a cache miss or a failed check), so a restage whose
+// image is cached, or that stages checkpoint files only, is never refused. A build is refused for a whole-Instance
+// restart (restage, rung 2) of a listed Instance while another Instance's engine in the job is loaded: started and
+// its process group not yet ended, whether it starts, serves or is being stopped (engineLoaded), on any device,
+// since a build's peak in the RAM-disk TMPDIR counts against the job's memory, which that engine shares. The agent
+// only refuses and reports it (Staging.Reason); taking the Instance to rung 3 is the controller's.
+func (a *Agent) refuseBuild(in *instance, restage bool) string {
+	if !restage || in.own == nil {
+		return ""
+	}
+	for _, x := range a.instances() {
+		if x != in && x.engineLoaded() {
+			return fmt.Sprintf("image build refused: this whole-Instance restart needs its image built again, and Instance %s's engine is loaded in the job; no image is built beside a loaded co-tenant", x.uid)
+		}
+	}
+	return ""
+}
+
+// engineLoaded reports whether a worker of x has started and its process group has not ended: starting, running,
+// being stopped, or exited with the rest of its group still being stopped (worker.live).
+func (x *instance) engineLoaded() bool {
+	for _, w := range x.workers {
+		if w.live() {
+			return true
+		}
+	}
+	return false
+}
+
 // buildPending reports whether x is a listed Instance the desired state runs whose image is still to be staged for
 // its current generation: not refused, not staged, its staging not failed, and its image step not over (imageDone).
 // One waiting for its file list, or queued behind another build, is pending.
@@ -139,40 +188,72 @@ func (x *instance) engineStarting() bool {
 	return false
 }
 
-// engineWait returns why a worker of in may not start now, or "" when it may. A single-mode Instance, the only one,
-// never waits. A listed one waits while any other listed Instance the desired state runs has its image to stage,
-// and, when it names a device, while another Instance's engine on that device is starting.
-func (a *Agent) engineWait(in *instance) string {
-	if in.own == nil {
-		return ""
-	}
-	for _, x := range a.listed {
-		if x != in && x.buildPending() {
-			return "Instance " + x.uid + "'s image is still to be staged: every image is staged before any engine starts"
+// engineEnding reports whether a worker of x is ending: told to stop, or exited by itself (a crash, a failed start),
+// and its process group not yet ended (worker.live, and not starting or running).
+func (x *instance) engineEnding() bool {
+	for _, w := range x.workers {
+		if w.live() && !w.alive() {
+			return true
 		}
 	}
-	if in.gpuIndex == nil {
-		return ""
-	}
-	for _, x := range a.listed {
-		if x != in && x.gpuIndex != nil && *x.gpuIndex == *in.gpuIndex && x.engineStarting() {
-			return fmt.Sprintf("Instance %s's engine on device %d has not yet answered its health check: engines on one device start one at a time", x.uid, *in.gpuIndex)
-		}
-	}
-	return ""
+	return false
 }
 
-// mayStartEngine reports whether a worker of in may start now (engineWait), and logs a wait when it begins and
-// when it ends.
+// engineWait returns what a worker of in waits for before it may start, the zero Wait when it may. A single-mode
+// Instance, the only one, never waits. A listed one waits while any other listed Instance the desired state runs has
+// its image to stage (or, before that, its file list), and, when it names a device, while another Instance's engine
+// on that device is starting or ending.
+//
+// An ending engine holds the wait until its process group has ended (amended 2026-12-30), so the next engine never
+// profiles the device's free memory beside one being torn down. That end is the signal the agent has: the GPU driver
+// frees a process's memory when the process exits, and the agent checks no more than that the process group has
+// ended (procgroup's Done), never that the device's memory is free.
+func (a *Agent) engineWait(in *instance) agentapi.Wait {
+	if in.own == nil {
+		return agentapi.Wait{}
+	}
+	for _, x := range a.listed {
+		if x == in || !x.buildPending() {
+			continue
+		}
+		if !x.haveFiles || x.filesGen != x.stageGen {
+			return agentapi.Wait{Reason: agentapi.WaitFileList, Instance: x.uid,
+				Message: "Instance " + x.uid + "'s image is still to be staged, and its staging waits for its file list: every image is staged before any engine starts"}
+		}
+		return agentapi.Wait{Reason: agentapi.WaitImage, Instance: x.uid,
+			Message: "Instance " + x.uid + "'s image is still to be staged: every image is staged before any engine starts"}
+	}
+	if in.gpuIndex == nil {
+		return agentapi.Wait{}
+	}
+	for _, x := range a.listed {
+		if x == in || x.gpuIndex == nil || *x.gpuIndex != *in.gpuIndex {
+			continue
+		}
+		if x.engineStarting() {
+			return agentapi.Wait{Reason: agentapi.WaitEngineStarting, Instance: x.uid,
+				Message: fmt.Sprintf("Instance %s's engine on device %d has not yet answered its health check: engines on one device start one at a time", x.uid, *in.gpuIndex)}
+		}
+		if x.engineEnding() {
+			return agentapi.Wait{Reason: agentapi.WaitEngineEnding, Instance: x.uid,
+				Message: fmt.Sprintf("Instance %s's engine on device %d is ending, and its process group has not yet ended", x.uid, *in.gpuIndex)}
+		}
+	}
+	return agentapi.Wait{}
+}
+
+// mayStartEngine reports whether a worker of in may start now (engineWait), keeps what it waits for for its report,
+// and logs a wait when it begins and when it ends.
 func (a *Agent) mayStartEngine(in *instance) bool {
-	why := a.engineWait(in)
-	if why != in.engineWaitWhy {
-		if why != "" {
-			a.log.Info("engine start waits", "uid", in.uid, "for", why)
+	w := a.engineWait(in)
+	in.wait = w
+	if w.Message != in.engineWaitWhy {
+		if w.Reason != "" {
+			a.log.Info("engine start waits", "uid", in.uid, "for", w.Message)
 		} else {
 			a.log.Info("engine start no longer waits", "uid", in.uid)
 		}
-		in.engineWaitWhy = why
+		in.engineWaitWhy = w.Message
 	}
-	return why == ""
+	return w.Reason == ""
 }

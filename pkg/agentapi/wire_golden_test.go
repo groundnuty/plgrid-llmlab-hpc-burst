@@ -29,6 +29,9 @@ func TestWireJSONIsUnchanged(t *testing.T) {
 	desired.Instances, report.Instances, reg.Instances = nil, nil, false
 	// B2's share and device (HBEP-259, phase 1): unset, as an unshared Instance's desired state carries them.
 	desired.Instance.Launch.ShareBytes, desired.Instance.GPUIndex = 0, nil
+	// The amendment's report fields (HBEP-259, phase 1, amended 2026-12-30): a listed Instance's wait and the reason
+	// code of a refused restage's staging, unset, as a single Instance's report carries them.
+	report.Instance.Waiting, report.Instance.Staging.Reason = nil, ""
 	for name, v := range map[string]any{
 		"desired-full": desired, "desired-zero": DesiredState{},
 		"report-full": report, "report-zero": Report{},
