@@ -36,7 +36,8 @@ const (
 	// logRotateEvery is how often the supervisor checks the logs.
 	logRotateEvery = 5 * time.Minute
 	// logFloorMin and logFloorDivisor make the floor never crossed: the larger of 256 MiB and 1% of the
-	// log's file system (the science agent's ruling, 29 Dec 2026).
+	// log's file system (the science agent's ruling, 29 Dec 2026). The upgrade's check without the event log
+	// keeps the same floor on the state directory's file system (checkUpgradeCopiesFit; 30 Dec 2026).
 	logFloorMin     = 256 << 20
 	logFloorDivisor = 100
 	// logTailWhole: when more than this follows a pass's last newline (a writer that writes no newline,
@@ -421,6 +422,13 @@ func (r *logRotator) copyRange(ctx context.Context, w io.Writer, f *os.File, fro
 	return nil
 }
 
+// spaceFloor is the floor for a file system of total bytes: the larger of floorMin and total/floorDivisor. The
+// rotation and the upgrade's check without the event log both take it from here, with logFloorMin and
+// logFloorDivisor.
+func spaceFloor(total, floorMin, floorDivisor int64) int64 {
+	return max(floorMin, total/floorDivisor)
+}
+
 // checkFloor reads the free space on dir's file system against the floor: a rotation starts only above
 // it, and a copy stops once the free space falls under it.
 func (r *logRotator) checkFloor(dir string, start bool) error {
@@ -428,7 +436,7 @@ func (r *logRotator) checkFloor(dir string, start bool) error {
 	if err != nil {
 		return fmt.Errorf("the free space could not be read: %w", err)
 	}
-	floor := max(r.floorMin, total/r.floorDivisor)
+	floor := spaceFloor(total, r.floorMin, r.floorDivisor)
 	switch {
 	case start && free <= floor:
 		return fmt.Errorf("free space %s is not above the floor %s (the larger of 256 MiB and 1%% of the file system)", approxBytes(free), approxBytes(floor))

@@ -205,9 +205,12 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if err := checkGrace(st, o.Grace); err != nil {
 		return nil, err
 	}
-	// The space, refused before anything stops: the agent builds' two copies (the backup's, and the refreshed copy of
-	// the builds that ran when they changed) must fit; with the durable log, the upgrade also replaces its copy of the
-	// store, and the floor counts all of it (HBEP-8, Retention, In the durable log).
+	// The space, refused before anything stops: the backup of the API store (its files and the server token, as
+	// backupStore will copy them) and the agent builds' two copies (the backup's, and the refreshed copy of the builds
+	// that ran when they changed) must fit and leave the floor: without the durable log, log rotation's, the larger of
+	// 256 MiB and 1% of the file system (checkUpgradeCopiesFit); with it, the upgrade also replaces its copy of the
+	// log's store, and the log's floor counts all of it (HBEP-8, Retention, In the durable log; HBEP-11, amended
+	// 2026-12-30).
 	disk := o.disk
 	if disk == nil {
 		disk = osDisk{}
@@ -216,11 +219,14 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	if copies.store, err = storeBackupSize(l); err != nil {
+		return nil, fmt.Errorf("refusing to upgrade, nothing was stopped: the size of the store's backup: %w", err)
+	}
 	if st.EventLog != nil {
 		if err := checkUpgradeFloor(disk, l, *st.EventLog, copies); err != nil {
 			return nil, err
 		}
-	} else if err := checkBuildCopiesFit(disk, l, copies); err != nil {
+	} else if err := checkUpgradeCopiesFit(disk, l, copies); err != nil {
 		return nil, err
 	}
 	// Only a healthy host is upgraded: the snapshot below needs the API, and a host that is
@@ -607,8 +613,59 @@ const (
 	backupAgentBuildsDir = "agent-builds"
 )
 
+// storeFile is one file of the API store that backupStore copies: its name, its path, and its apparent size.
+type storeFile struct {
+	name, path string
+	size       int64
+}
+
+// storeFiles lists the files of the API store that backupStore copies: every regular file of data/server/db, with its
+// apparent size, which the copy writes whole (copyFileSync streams it). A symbolic link or a directory there is
+// neither copied nor counted. A store with no file is an error, as it is for the backup. The upgrade's space check
+// sizes the backup from this same list (storeBackupSize), so the two cannot drift apart.
+func storeFiles(l layout) ([]storeFile, error) {
+	ents, err := os.ReadDir(l.sqliteDir())
+	if err != nil {
+		return nil, err
+	}
+	var files []storeFile
+	for _, e := range ents {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, storeFile{name: e.Name(), path: filepath.Join(l.sqliteDir(), e.Name()), size: fi.Size()})
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("no store files found in %s", l.sqliteDir())
+	}
+	return files, nil
+}
+
+// storeBackupSize is the bytes backupStore writes for the API store, which the upgrade's space check counts before
+// anything stops: the apparent sizes of storeFiles and of the server token, followed as the copy follows it. It reads
+// the store as it is then, running.
+func storeBackupSize(l layout) (int64, error) {
+	files, err := storeFiles(l)
+	if err != nil {
+		return 0, err
+	}
+	var n int64
+	for _, f := range files {
+		n += f.size
+	}
+	tok, err := os.Stat(l.tokenFile())
+	if err != nil {
+		return 0, fmt.Errorf("the server token: %w", err)
+	}
+	return n + tok.Size(), nil
+}
+
 // backupStore copies the store as k3s left it to a new directory under backups/: every file of
-// data/server/db, and the server token, without which k3s cannot read a restored store (k3s's
+// data/server/db (storeFiles), and the server token, without which k3s cannot read a restored store (k3s's
 // backup and restore documentation), and the agent builds (backupAgentBuildsTo). Each file is
 // streamed and synced to disk, and backup.json names the release that wrote the store. The
 // directory gets its final name only once it is complete. The store must not be in use.
@@ -629,7 +686,9 @@ func backupStore(l layout, version string) (string, error) {
 	if err := os.MkdirAll(filepath.Join(tmp, "db"), 0o700); err != nil {
 		return "", err
 	}
-	ents, err := os.ReadDir(l.sqliteDir())
+	// Listed again here, with the host stopped, not taken from the space check's listing: the store's -wal and -shm
+	// files can change between the two.
+	files, err := storeFiles(l)
 	if err != nil {
 		return "", err
 	}
@@ -639,17 +698,11 @@ func backupStore(l layout, version string) (string, error) {
 		return "", err
 	}
 	info.StackID = id
-	for _, e := range ents {
-		if !e.Type().IsRegular() {
-			continue
-		}
-		if err := copyFileSync(filepath.Join(l.sqliteDir(), e.Name()), filepath.Join(tmp, "db", e.Name())); err != nil {
+	for _, f := range files {
+		if err := copyFileSync(f.path, filepath.Join(tmp, "db", f.name)); err != nil {
 			return "", err
 		}
-		info.Files = append(info.Files, "db/"+e.Name())
-	}
-	if len(info.Files) == 0 {
-		return "", fmt.Errorf("no store files found in %s", l.sqliteDir())
+		info.Files = append(info.Files, "db/"+f.name)
 	}
 	if err := copyFileSync(l.tokenFile(), filepath.Join(tmp, "token")); err != nil {
 		return "", fmt.Errorf("the server token: %w", err)
