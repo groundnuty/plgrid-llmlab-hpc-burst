@@ -212,9 +212,12 @@ func (p *pass) warmOf(pv *providerView) []*v1alpha1.Allocation {
 	var out []*v1alpha1.Allocation
 	for _, a := range p.allocs {
 		if a.Labels[v1alpha1.LabelProvider] != pv.name || !a.DeletionTimestamp.IsZero() ||
-			a.Status.AtProvider.Phase != v1alpha1.AllocationRunning || len(p.liveOn(a.Name)) > 0 ||
-			p.releasePending(a) || relayEnded(a) || p.committedForRelease(a) || a.Annotations[v1alpha1.AnnotationFairShareStep] != "" {
-			continue // a fair-share cap's marked Allocation is never warm capacity (HBEP-7, Fair yielding, The step mark)
+			a.Status.AtProvider.Phase != v1alpha1.AllocationRunning || len(p.occupants(a.Name)) > 0 ||
+			p.releasePending(a) || relayEnded(a) || p.committedForRelease(a) || a.Annotations[v1alpha1.AnnotationFairShareStep] != "" ||
+			p.neverBack(a) {
+			// A fair-share cap's marked Allocation is never warm capacity (HBEP-7, Fair yielding, The step mark), nor is a
+			// shared one where an Instance of this deployment failed (HBEP-259, neverBack).
+			continue
 		}
 		out = append(out, a)
 	}
@@ -316,7 +319,7 @@ func (p *pass) releasePending(a *v1alpha1.Allocation) bool {
 		return true // a job that failed or was lost, or a relay ended for good: retention releases it by its own reason
 	}
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == a.Name && releaseRequired(in) {
+		if in.Spec.AllocationRef.Name == a.Name && p.owesRelease(in, a) {
 			return true
 		}
 	}

@@ -29,7 +29,7 @@ func (p *pass) instances() error {
 }
 
 func (p *pass) instance(in *v1alpha1.Instance) error {
-	alloc := p.allocs[in.Spec.AllocationRef.Name]
+	alloc := p.allocNamed(in.Spec.AllocationRef.Name)
 	if ended(in) {
 		return p.tombstone(in, alloc)
 	}
@@ -284,6 +284,11 @@ func (p *pass) endReleasing(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, r
 	} else if err := p.anchorIfLast(alloc); err != nil {
 		return err
 	}
+	// On a shared Allocation that stays (the gate held the release, a co-tenant living, or none was asked for) the
+	// Instance's claim goes from the share record as it ends (HBEP-259; endAlone writes nothing without a record).
+	if err := p.endAlone(in, alloc); err != nil {
+		return err
+	}
 	return p.removeDrainFinalizer(in)
 }
 
@@ -301,15 +306,15 @@ func releaseRequired(in *v1alpha1.Instance) bool {
 // Instance and carries none yet: the latest EndTime of its Instances
 // (v1alpha1.SetIdleSince).
 func (p *pass) anchorIfLast(alloc *v1alpha1.Allocation) error {
-	if alloc == nil || !alloc.DeletionTimestamp.IsZero() || len(p.liveOn(alloc.Name)) > 0 {
+	if alloc == nil || !alloc.DeletionTimestamp.IsZero() || len(p.occupants(alloc.Name)) > 0 {
 		return nil
 	}
 	if _, ok, err := v1alpha1.IdleSince(alloc); err == nil && ok {
 		return nil
 	}
 	var latest time.Time
-	for _, o := range p.insts {
-		if o.Spec.AllocationRef.Name == alloc.Name && o.Status.EndTime != nil && o.Status.EndTime.After(latest) {
+	for _, o := range p.instsOn(alloc.Name) {
+		if o.Status.EndTime != nil && o.Status.EndTime.After(latest) {
 			latest = o.Status.EndTime.Time
 		}
 	}
@@ -322,13 +327,20 @@ func (p *pass) anchorIfLast(alloc *v1alpha1.Allocation) error {
 // tombstone handles an ended Instance: it stays while its Allocation exists, as
 // the record of what ran there, and is deleted once the Allocation is gone.
 func (p *pass) tombstone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
-	if alloc != nil && alloc.DeletionTimestamp.IsZero() && releaseRequired(in) && len(p.liveOn(alloc.Name)) == 0 {
+	owes := alloc != nil && alloc.DeletionTimestamp.IsZero() && p.owesRelease(in, alloc)
+	if owes && len(p.occupants(alloc.Name)) == 0 {
 		// The same cause as the release that failed or was cut short: the one already written, keep on failure's bound, or
 		// the failure's reason.
 		if err := p.deleteAllocation(alloc, failureReleaseCause(in, alloc)); err != nil {
 			return err
 		}
 	} else if err := p.anchorIfLast(alloc); err != nil {
+		return err
+	}
+	// An end on a shared Allocation that was cut short before its claim went, or a failure the gate holds now (a
+	// co-tenant lives, or a claim's Instance is still to be made): its claim goes (HBEP-259; endAlone writes nothing
+	// without a record, or once the Allocation is released).
+	if err := p.endAlone(in, alloc); err != nil {
 		return err
 	}
 	if err := p.removeDrainFinalizer(in); err != nil {

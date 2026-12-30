@@ -208,7 +208,7 @@ func (p *pass) resumeFairShareSteps() error {
 // replacementStillServes reports whether the primary has a replacement that serves in its place, by the pass's reads.
 func (p *pass) replacementStillServes(in *v1alpha1.Instance, opUIDs map[types.UID]bool) bool {
 	for _, r := range p.replacementMembers(in) {
-		if replacementServes(r, p.allocs[r.Spec.AllocationRef.Name], opUIDs) {
+		if replacementServes(r, p.allocNamed(r.Spec.AllocationRef.Name), opUIDs) {
 			return true
 		}
 	}

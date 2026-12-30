@@ -40,7 +40,7 @@ func (p *pass) retention() error {
 				return err
 			}
 		}
-		if len(p.liveOn(a.Name)) > 0 {
+		if len(p.occupants(a.Name)) > 0 {
 			if _, idle, _ := v1alpha1.IdleSince(a); idle {
 				if err := p.writeIdleSince(a, nil); err != nil {
 					return err
@@ -78,6 +78,9 @@ func (p *pass) clearKeptWarm(a *v1alpha1.Allocation) error {
 // idle anchor's annotation write (idleAnchor), made only once the earlier rules left the decision open, as
 // before, and the requeue (p.at).
 func (p *pass) releaseEmpty(a *v1alpha1.Allocation) (bool, string, error) {
+	if sv := p.shares[a.Name]; sv != nil {
+		return p.releaseEmptyShared(a, sv) // every deployment on it decides, at the latest of them (HBEP-259)
+	}
 	view := p.retentionView(a)
 	release, at, why, needIdle := retentionFate(a, view, p.now, nil)
 	if needIdle {
@@ -141,6 +144,9 @@ type fateView struct {
 	keptIdle     time.Duration
 	keptProvider string
 }
+
+// deletedCause is the release cause of an empty Allocation whose deployment is gone or being deleted.
+const deletedCause = "its deployment was deleted"
 
 // unusableCause is the release cause of an Allocation released under releaseWhenUnusable (HBEP-7, Retention,
 // Release when nothing can use it).
@@ -374,7 +380,7 @@ func retentionFate(a *v1alpha1.Allocation, v fateView, now time.Time, emptiedAt 
 		// #503, 13 Nov 2026): release-when-idle's limit, like keep's date, is for a deployment that still exists. Before this, only
 		// keep was cut by the deletion (keepUntil), and a release-when-idle job ran on for its whole idle limit, 30 minutes in the
 		// example, holding the owner's shared slot.
-		return true, time.Time{}, "its deployment was deleted", false
+		return true, time.Time{}, deletedCause, false
 	}
 	if obs.HardEnd != nil && !now.Before(obs.HardEnd.Time) {
 		return true, time.Time{}, "its hard end passed", false
@@ -485,10 +491,7 @@ func (p *pass) idleAnchor(a *v1alpha1.Allocation) (time.Time, error) {
 	}
 	anchor := time.Time{}
 	hosted := false
-	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name != a.Name {
-			continue
-		}
+	for _, in := range p.instsOn(a.Name) {
 		hosted = true
 		if in.Status.EndTime != nil && in.Status.EndTime.After(anchor) {
 			anchor = in.Status.EndTime.Time

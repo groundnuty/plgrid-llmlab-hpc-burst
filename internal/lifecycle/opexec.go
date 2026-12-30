@@ -639,7 +639,7 @@ func (p *pass) actOnTarget(op *v1alpha1.Operation, t v1alpha1.CommittedTarget) e
 		if in == nil || ended(in) {
 			return nil
 		}
-		alloc := p.allocs[in.Spec.AllocationRef.Name]
+		alloc := p.allocNamed(in.Spec.AllocationRef.Name)
 		if scaleAboveZero(op) && startedSinceCommit(t, alloc) {
 			// Under a Scale above zero a CancelPending Instance whose job started since the commit is not taken: ending or draining
 			// it is a release nobody approved. It keeps starting and serving, fails JobStartedSinceCommit with its Allocation
@@ -675,7 +675,7 @@ func (p *pass) actOnTarget(op *v1alpha1.Operation, t v1alpha1.CommittedTarget) e
 			// carries the mark since before the first act (markBeforeActing), so no other rule releases it either.
 			return nil
 		}
-		if len(p.liveOn(a.Name)) > 0 {
+		if len(p.occupants(a.Name)) > 0 {
 			// An Instance still runs on it (a drain that has not finished): its release waits until it has ended,
 			// as retention's would.
 			return nil
@@ -928,7 +928,7 @@ func (p *pass) committedReleaseCause(a *v1alpha1.Allocation) (string, bool) {
 // (releaseRequired).
 func (p *pass) failureOn(alloc string) (reason, instance string, ok bool) {
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == alloc && releaseRequired(in) {
+		if in.Spec.AllocationRef.Name == alloc && p.owesRelease(in, p.allocNamed(alloc)) {
 			return in.Status.EndReason, in.Name, true
 		}
 	}

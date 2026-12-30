@@ -183,7 +183,7 @@ func (p *pass) finalFailure(op *v1alpha1.Operation, t v1alpha1.CommittedTarget, 
 		if acted && p.lastReadyScaleTarget(op, t, p.instanceByUID(t.UID)) {
 			return reasonLastReadySinceCommit, lastReadyMessage, true, nil
 		}
-		if in := p.instanceByUID(t.UID); acted && in != nil && !ended(in) && scaleAboveZero(op) && startedSinceCommit(t, p.allocs[in.Spec.AllocationRef.Name]) {
+		if in := p.instanceByUID(t.UID); acted && in != nil && !ended(in) && scaleAboveZero(op) && startedSinceCommit(t, p.allocNamed(in.Spec.AllocationRef.Name)) {
 			return reasonJobStartedSinceCommit, "its job started after the Operation was committed, and the approval covered cancelling a queued one: under a Scale above zero the Instance is not taken, ending it would be a release nobody approved, and it keeps starting and serving; its count is given back", true, nil
 		}
 	case v1alpha1.TargetKindAllocation:

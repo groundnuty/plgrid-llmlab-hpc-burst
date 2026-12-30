@@ -1,0 +1,643 @@
+package lifecycle
+
+// Every deployment on an Allocation, and the release rules of a shared one (HBEP-259, phase 1; PR C). Nothing in this
+// build writes a claim, so each row seeds the share record itself, as JSON written here with every field, under the
+// annotation's literal key: never through the codec or the index under test. The release table runs every row with no
+// record, with a record of one live Instance, and with a record of two deployments' live Instances on one Allocation;
+// the first two must decide exactly as before the record existed.
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	pfake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider/fake"
+)
+
+// shKey is the share record's annotation key, spelled out (HBEP-259, phase 1, The share record).
+const shKey = "hpcburst.groundnuty.github.io/shares"
+
+var shT0 = time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+
+// shEntry is one claim of a share record as its JSON: every field, the quantities as strings.
+func shEntry(md, inst string) string {
+	return `{"deployment":"` + md + `","instance":"` + inst + `","gpuIndex":0,"gpuMemory":"24Gi","cpusPerGpu":4,"memPerGpu":"32Gi"}`
+}
+
+func shRecord(entries ...string) string { return "[" + strings.Join(entries, ",") + "]" }
+
+func shMD(name string) *v1alpha1.ModelDeployment {
+	md := mdSpec(name)
+	md.UID = newUID()
+	return md
+}
+
+// shAlloc is an Allocation the deployment creator created, with a finalizer, so a release leaves it in the store with
+// its deletion timestamp and its release cause to read. record "" is none.
+func shAlloc(name, creator string, phase v1alpha1.AllocationPhase, record string) *v1alpha1.Allocation {
+	a := &v1alpha1.Allocation{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rigNS, UID: newUID(), Finalizers: []string{"test.example/hold"},
+			Labels:      map[string]string{v1alpha1.LabelModelDeployment: v1alpha1.LabelValue(creator), v1alpha1.LabelProvider: rigProvider},
+			Annotations: map[string]string{}},
+		Spec: v1alpha1.AllocationSpec{ModelDeploymentRef: &v1alpha1.ObjectReference{Name: creator}},
+	}
+	a.Status.AtProvider.Phase = phase
+	if phase == v1alpha1.AllocationRunning {
+		st := metav1.NewTime(shT0.Add(-2 * time.Hour))
+		a.Status.AtProvider.StartTime = &st
+	}
+	he := metav1.NewTime(shT0.Add(24 * time.Hour))
+	a.Status.AtProvider.HardEnd = &he
+	if record != "" {
+		a.Annotations[shKey] = record
+	}
+	return a
+}
+
+// shInst is an Instance of md on the Allocation; an ended one ended cleanly, half an hour ago.
+func shInst(name string, md *v1alpha1.ModelDeployment, alloc string, phase v1alpha1.InstancePhase) *v1alpha1.Instance {
+	in := &v1alpha1.Instance{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rigNS, UID: newUID(), CreationTimestamp: metav1.NewTime(shT0.Add(-time.Hour)),
+			Labels:     map[string]string{v1alpha1.LabelModelDeployment: v1alpha1.LabelValue(md.Name), v1alpha1.LabelProvider: rigProvider},
+			Finalizers: []string{v1alpha1.FinalizerDrain},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: v1alpha1.GroupVersion.String(), Kind: "ModelDeployment", Name: md.Name,
+				UID: md.UID, Controller: ptrTo(true)}}},
+		Spec: v1alpha1.InstanceSpec{AllocationRef: v1alpha1.ObjectReference{Name: alloc}},
+	}
+	in.Status.Phase = phase
+	if phase == v1alpha1.InstanceEnded {
+		et := metav1.NewTime(shT0.Add(-30 * time.Minute))
+		in.Status.EndReason, in.Status.EndTime, in.Finalizers = v1alpha1.ReasonDrained, &et, nil
+	}
+	return in
+}
+
+type shFix struct {
+	t *testing.T
+	c client.WithWatch
+	r *Reconciler
+}
+
+func newShFix(t *testing.T, funcs *interceptor.Funcs, objs ...client.Object) *shFix {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	b := clientfake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithStatusSubresource(&v1alpha1.ModelDeployment{}, &v1alpha1.Instance{}, &v1alpha1.Allocation{})
+	if funcs != nil {
+		b = b.WithInterceptorFuncs(*funcs)
+	}
+	c := b.Build()
+	clock := pfake.NewClock(shT0)
+	dir := t.TempDir()
+	r := &Reconciler{Client: c, Reader: c, Clock: clock, Recorder: &MemoryRecorder{},
+		Backend: &Backend{Reader: c, Clock: clock, CredentialsDir: dir}, Config: Config{CredentialsDir: dir}}
+	return &shFix{t: t, c: c, r: r}
+}
+
+// passOf is a pass of the deployment through observe, at now; err is observe's.
+func (f *shFix) passOf(name string, now time.Time) (*pass, error) {
+	f.t.Helper()
+	p := &pass{r: f.r, ctx: context.Background(), key: types.NamespacedName{Namespace: rigNS, Name: name}, mem: f.r.memory()}
+	var md v1alpha1.ModelDeployment
+	switch err := f.c.Get(p.ctx, p.key, &md); {
+	case err == nil:
+		p.md = &md
+	case !apierrors.IsNotFound(err):
+		f.t.Fatal(err)
+	}
+	err := p.observe()
+	p.now = now
+	return p, err
+}
+
+func (f *shFix) pass(name string, now time.Time) *pass {
+	f.t.Helper()
+	p, err := f.passOf(name, now)
+	if err != nil {
+		f.t.Fatalf("observe %s: %v", name, err)
+	}
+	return p
+}
+
+func (f *shFix) alloc(name string) *v1alpha1.Allocation {
+	f.t.Helper()
+	var a v1alpha1.Allocation
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: rigNS, Name: name}, &a); err != nil {
+		f.t.Fatalf("get Allocation %s: %v", name, err)
+	}
+	return &a
+}
+
+func (f *shFix) inst(name string) *v1alpha1.Instance {
+	f.t.Helper()
+	var in v1alpha1.Instance
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: rigNS, Name: name}, &in); err != nil {
+		f.t.Fatalf("get Instance %s: %v", name, err)
+	}
+	return &in
+}
+
+// ownInst is the pass's own Instance of that name (the object the pass writes).
+func ownInst(t *testing.T, p *pass, name string) *v1alpha1.Instance {
+	t.Helper()
+	for _, in := range p.insts {
+		if in.Name == name {
+			return in
+		}
+	}
+	t.Fatalf("the pass of %s has no Instance %s", p.key.Name, name)
+	return nil
+}
+
+func keepOnFailureView() *providerView {
+	return &providerView{name: rigProvider, prov: &v1alpha1.Provider{Spec: v1alpha1.ProviderSpec{KeepOnFailure: &v1alpha1.KeepOnFailure{}}},
+		profile: &v1alpha1.PlatformProfile{}, hasClass: true, class: v1alpha1.AcceleratorClass{GPUModel: rigGPU, CPUArch: rigArch}}
+}
+
+// TestShareRecordReleaseTable is HBEP-259's release, keep and cancel table (phase 1, Failures and release), each row run
+// with no record (another deployment's live Instance sits on the Allocation all the same, unseen, as before), with a
+// record of one live Instance, and with a record of two deployments' live Instances. The creator's Instance x1 fails,
+// is cancelled, or its deployment is deleted, while the member's y1 lives: with no record or one live Instance the
+// Allocation is released or kept exactly as today; shared, x1 ends alone, the Allocation stays, unkept, with no release
+// cause, and x1's claim leaves the record.
+func TestShareRecordReleaseTable(t *testing.T) {
+	type variant struct{ name, record string }
+	variants := []variant{
+		{"no record", ""},
+		{"one live Instance", shRecord(shEntry("md-x", "x1"))},
+		{"shared", shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"))},
+	}
+	type outcome struct {
+		released bool
+		cause    string
+		kept     bool
+		record   string // the record after the row; "" none
+	}
+	rows := []struct {
+		name      string
+		allocPh   v1alpha1.AllocationPhase
+		xPh, yPh  v1alpha1.InstancePhase
+		xDeleted  bool // md-x is gone
+		act       func(t *testing.T, p *pass)
+		unshared  outcome
+		sharedOut outcome
+	}{
+		{
+			name: "a failed check releases it at once", allocPh: v1alpha1.AllocationRunning, xPh: v1alpha1.InstanceStarting, yPh: v1alpha1.InstanceReady,
+			act: func(t *testing.T, p *pass) {
+				if err := p.fail(ownInst(t, p, "x1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			unshared:  outcome{released: true, cause: "Instance x1 failed: QualificationFailed"},
+			sharedOut: outcome{record: shRecord(shEntry("md-y", "y1"))},
+		},
+		{
+			name: "keep on failure keeps it", allocPh: v1alpha1.AllocationRunning, xPh: v1alpha1.InstanceStarting, yPh: v1alpha1.InstanceReady,
+			act: func(t *testing.T, p *pass) {
+				p.pvByName = map[string]*providerView{rigProvider: keepOnFailureView()}
+				if err := p.fail(ownInst(t, p, "x1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			unshared:  outcome{kept: true},
+			sharedOut: outcome{record: shRecord(shEntry("md-y", "y1"))},
+		},
+		{
+			name: "a pending Allocation is cancelled", allocPh: v1alpha1.AllocationPending, xPh: v1alpha1.InstancePending, yPh: v1alpha1.InstancePending,
+			act: func(t *testing.T, p *pass) {
+				p.shutdown = true
+				if err := p.shutdownInstance(ownInst(t, p, "x1"), p.allocNamed("alloc-a")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			unshared:  outcome{released: true, cause: "Instance x1 ended: the deployment is shutting down"},
+			sharedOut: outcome{record: shRecord(shEntry("md-y", "y1"))},
+		},
+		{
+			name: "a deleted deployment's Allocation is released", allocPh: v1alpha1.AllocationRunning, xPh: v1alpha1.InstanceEnded, yPh: v1alpha1.InstanceReady,
+			xDeleted: true,
+			act: func(t *testing.T, p *pass) {
+				if err := p.retention(); err != nil {
+					t.Fatal(err)
+				}
+			},
+			unshared:  outcome{released: true, cause: "its deployment was deleted"},
+			sharedOut: outcome{record: shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"))},
+		},
+	}
+	for _, row := range rows {
+		for _, v := range variants {
+			t.Run(row.name+"/"+v.name, func(t *testing.T) {
+				mdx, mdy := shMD("md-x"), shMD("md-y")
+				objs := []client.Object{mdy, shAlloc("alloc-a", "md-x", row.allocPh, v.record), shInst("x1", mdx, "alloc-a", row.xPh)}
+				if !row.xDeleted {
+					objs = append(objs, mdx)
+				}
+				if v.name != "one live Instance" {
+					objs = append(objs, shInst("y1", mdy, "alloc-a", row.yPh)) // the member's Instance on the same Allocation
+				}
+				f := newShFix(t, nil, objs...)
+				p := f.pass("md-x", shT0)
+				row.act(t, p)
+				want := row.unshared
+				switch v.name {
+				case "shared":
+					want = row.sharedOut
+				case "one live Instance":
+					if !want.released {
+						want.record = "[]" // kept: x1's claim goes as it ends, and the Allocation stays
+					}
+				}
+				a := f.alloc("alloc-a")
+				if got := !a.DeletionTimestamp.IsZero(); got != want.released {
+					t.Errorf("Allocation released = %v, want %v (release cause %q)", got, want.released, a.Annotations[v1alpha1.AnnotationReleaseCause])
+				}
+				if got := a.Annotations[v1alpha1.AnnotationReleaseCause]; got != want.cause {
+					t.Errorf("release cause %q, want %q", got, want.cause)
+				}
+				if got := a.Annotations[kfLitKept] != ""; got != want.kept {
+					t.Errorf("kept after the failure = %v, want %v (mark %q)", got, want.kept, a.Annotations[kfLitKept])
+				}
+				if want.record != "" || v.record != "" && !want.released {
+					if got := a.Annotations[shKey]; got != want.record {
+						t.Errorf("share record\n  %s\nwant\n  %s", got, want.record)
+					}
+				}
+				if !ended(f.inst("x1")) {
+					t.Errorf("x1 is %q, want ended", f.inst("x1").Status.Phase)
+				}
+				if v.name != "one live Instance" && ended(f.inst("y1")) {
+					t.Error("the member's Instance y1 ended: no pass of md-y ran")
+				}
+			})
+		}
+	}
+}
+
+// TestShareRecordAMembersFailureUnderTheCreator is the other direction: the member md-y's Instance y1, on the Allocation
+// md-x created, fails while x1 lives. md-y's pass reads that Allocation by its Instance (with no record it finds none, as
+// before), the gate holds the release, y1 ends alone and its claim goes; nothing keeps the Allocation for md-y.
+func TestShareRecordAMembersFailureUnderTheCreator(t *testing.T) {
+	for _, record := range []string{"", shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"))} {
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		f := newShFix(t, nil, mdx, mdy, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, record),
+			shInst("x1", mdx, "alloc-a", v1alpha1.InstanceReady), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceStarting))
+		p := f.pass("md-y", shT0)
+		y1 := ownInst(t, p, "y1")
+		if record == "" {
+			if a := p.allocOf(y1); a != nil {
+				t.Fatalf("with no record md-y's pass found Allocation %s, which md-x created: want none, as before", a.Name)
+			}
+			continue
+		}
+		a := p.allocOf(y1)
+		if a == nil || a.Name != "alloc-a" {
+			t.Fatalf("md-y's pass reads Allocation %v for y1, want alloc-a", a)
+		}
+		p.pvByName = map[string]*providerView{rigProvider: keepOnFailureView()}
+		if err := p.fail(y1, a, v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+			t.Fatal(err)
+		}
+		got := f.alloc("alloc-a")
+		if !got.DeletionTimestamp.IsZero() || got.Annotations[v1alpha1.AnnotationReleaseCause] != "" || got.Annotations[kfLitKept] != "" {
+			t.Errorf("md-y's failure released or kept md-x's Allocation under x1: deleting %v, cause %q, mark %q",
+				!got.DeletionTimestamp.IsZero(), got.Annotations[v1alpha1.AnnotationReleaseCause], got.Annotations[kfLitKept])
+		}
+		if want := shRecord(shEntry("md-x", "x1")); got.Annotations[shKey] != want {
+			t.Errorf("share record %s, want %s", got.Annotations[shKey], want)
+		}
+	}
+}
+
+// TestShareRecordAPendingClaimHoldsTheRelease: a claim whose Instance is not made yet holds the release as a live
+// Instance does, while its deployment exists; a claim of a deployment that is gone holds nothing. And the two writes
+// race by compare-and-swap: a claim written after the pass read the Allocation fails the release cause's Update, and the
+// next pass, reading again, finds the claim and leaves the Allocation to it.
+func TestShareRecordAPendingClaimHoldsTheRelease(t *testing.T) {
+	for _, claimant := range []bool{true, false} {
+		mdx, mdz := shMD("md-x"), shMD("md-z")
+		objs := []client.Object{mdx, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"), shEntry("md-z", "z1"))),
+			shInst("x1", mdx, "alloc-a", v1alpha1.InstanceStarting)}
+		if claimant {
+			objs = append(objs, mdz)
+		}
+		f := newShFix(t, nil, objs...)
+		p := f.pass("md-x", shT0)
+		if err := p.fail(ownInst(t, p, "x1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+			t.Fatal(err)
+		}
+		a := f.alloc("alloc-a")
+		if released := !a.DeletionTimestamp.IsZero(); released == claimant {
+			t.Errorf("claimant exists = %v: released = %v, want %v", claimant, released, !claimant)
+		}
+	}
+
+	mdx, mdz := shMD("md-x"), shMD("md-z")
+	f := newShFix(t, nil, mdx, mdz, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"))),
+		shInst("x1", mdx, "alloc-a", v1alpha1.InstanceStarting))
+	p := f.pass("md-x", shT0)
+	// Another pass claims room on the Allocation after this one read it.
+	claimed := f.alloc("alloc-a")
+	claimed.Annotations[shKey] = shRecord(shEntry("md-x", "x1"), shEntry("md-z", "z1"))
+	if err := f.c.Update(context.Background(), claimed); err != nil {
+		t.Fatal(err)
+	}
+	err := p.fail(ownInst(t, p, "x1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed")
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("the release over a claim written since the read returned %v, want a conflict", err)
+	}
+	if a := f.alloc("alloc-a"); !a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "" {
+		t.Fatalf("the losing release wrote: deleting %v, cause %q", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+	p = f.pass("md-x", shT0.Add(10*time.Second))
+	if err := p.instances(); err != nil {
+		t.Fatal(err)
+	}
+	a := f.alloc("alloc-a")
+	if !a.DeletionTimestamp.IsZero() {
+		t.Errorf("the next pass released the Allocation under md-z's claim (cause %q)", a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+	if want := shRecord(shEntry("md-z", "z1")); a.Annotations[shKey] != want {
+		t.Errorf("share record %s, want %s: the failed x1 ended alone", a.Annotations[shKey], want)
+	}
+}
+
+// TestShareRecordTwoFailuresAtOnceReleaseIt: x1 and y1 fail in two passes that each read the other live. Each gate holds
+// the release; md-x's write of its record lands, md-y's fails on the changed Allocation, and md-y's next pass, reading
+// again, finds nothing live and releases it with y1's failure. Without the compare-and-swap both would end alone and the
+// failed Allocation would stay.
+func TestShareRecordTwoFailuresAtOnceReleaseIt(t *testing.T) {
+	mdx, mdy := shMD("md-x"), shMD("md-y")
+	f := newShFix(t, nil, mdx, mdy, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"))),
+		shInst("x1", mdx, "alloc-a", v1alpha1.InstanceStarting), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceStarting))
+	px, py := f.pass("md-x", shT0), f.pass("md-y", shT0)
+	if err := px.fail(ownInst(t, px, "x1"), px.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+		t.Fatal(err)
+	}
+	err := py.fail(ownInst(t, py, "y1"), py.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed")
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("md-y's write of the record over md-x's returned %v, want a conflict", err)
+	}
+	if a := f.alloc("alloc-a"); !a.DeletionTimestamp.IsZero() {
+		t.Fatal("released before md-y's pass read again")
+	}
+	py = f.pass("md-y", shT0.Add(10*time.Second))
+	if err := py.instances(); err != nil {
+		t.Fatal(err)
+	}
+	a := f.alloc("alloc-a")
+	if a.DeletionTimestamp.IsZero() {
+		t.Fatalf("both failed, and the Allocation stays (record %s)", a.Annotations[shKey])
+	}
+	if want := "Instance y1 failed: QualificationFailed"; a.Annotations[v1alpha1.AnnotationReleaseCause] != want {
+		t.Errorf("release cause %q, want %q", a.Annotations[v1alpha1.AnnotationReleaseCause], want)
+	}
+}
+
+// TestShareRecordNeverBack: md-y created the Allocation, and y1 failed on it while md-x's x1 lived, so y1 ended alone and
+// its claim went. Once x1 ends too, the Allocation is Running, empty and owes no release, yet warm placement never puts
+// md-y on it again (HBEP-259: "a deployment never places on an Allocation where its ended Instance failed"). Controls:
+// had y1 ended cleanly, the same Allocation is warm for md-y; and with no record a failure's Allocation owes its release.
+func TestShareRecordNeverBack(t *testing.T) {
+	setup := func(t *testing.T) *shFix {
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		f := newShFix(t, nil, mdx, mdy, shAlloc("alloc-a", "md-y", v1alpha1.AllocationRunning, shRecord(shEntry("md-y", "y1"), shEntry("md-x", "x1"))),
+			shInst("x1", mdx, "alloc-a", v1alpha1.InstanceReady), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceStarting))
+		return f
+	}
+	endX := func(t *testing.T, f *shFix) {
+		x1 := f.inst("x1")
+		et := metav1.NewTime(shT0)
+		x1.Status.Phase, x1.Status.EndReason, x1.Status.EndTime = v1alpha1.InstanceEnded, v1alpha1.ReasonDrained, &et
+		if err := f.c.Status().Update(context.Background(), x1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	warm := func(p *pass) bool {
+		for _, a := range p.warmOf(&providerView{name: rigProvider}) {
+			if a.Name == "alloc-a" {
+				return true
+			}
+		}
+		return false
+	}
+
+	f := setup(t)
+	p := f.pass("md-y", shT0)
+	if err := p.fail(ownInst(t, p, "y1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+		t.Fatal(err)
+	}
+	if a := f.alloc("alloc-a"); !a.DeletionTimestamp.IsZero() || a.Annotations[shKey] != shRecord(shEntry("md-x", "x1")) {
+		t.Fatalf("y1's failure under x1: deleting %v, record %s; want kept for x1, y1's claim gone", !a.DeletionTimestamp.IsZero(), a.Annotations[shKey])
+	}
+	endX(t, f)
+	p = f.pass("md-y", shT0.Add(time.Minute))
+	a := p.allocNamed("alloc-a")
+	if len(p.occupants("alloc-a")) != 0 || p.releasePending(a) {
+		t.Fatalf("the fixture must leave only the never-back rule: occupants %d, release pending %v", len(p.occupants("alloc-a")), p.releasePending(a))
+	}
+	if warm(p) {
+		t.Error("md-y's warm placement takes the shared Allocation where its Instance failed: never back")
+	}
+
+	// Control: y1 ended cleanly instead (a scale-down), so md-y may place on it again.
+	f = setup(t)
+	p = f.pass("md-y", shT0)
+	if err := p.end(ownInst(t, p, "y1"), p.allocNamed("alloc-a"), v1alpha1.ReasonDrained, "scaled down", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.alloc("alloc-a").Annotations[shKey], shRecord(shEntry("md-x", "x1")); got != want {
+		t.Errorf("after y1's clean end the record is %s, want %s: an entry goes when its Instance ends", got, want)
+	}
+	endX(t, f)
+	if p = f.pass("md-y", shT0.Add(time.Minute)); !warm(p) {
+		t.Error("an Allocation where md-y's Instance ended cleanly is not warm for md-y")
+	}
+}
+
+// TestShareRecordRetentionAtTheLatest: an empty Allocation with a record is released at the latest of its deployments'
+// release times (HBEP-259, phase 1, Retention). md-x created it under ReleaseWhenIdle 10m; md-y keeps until 10:00. Idle
+// since 07:00, at 08:00 md-x alone would release it: md-y keeps it, and the pass asks to look again at 10:00. Past 10:00
+// it goes, naming both. The reverse (the creator keeps, the member would release) keeps it too; a deletion releases it
+// only once every deployment on it is gone.
+func TestShareRecordRetentionAtTheLatest(t *testing.T) {
+	until := metav1.NewTime(shT0.Add(2 * time.Hour))
+	keep := &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, Until: &until}
+	idle := &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: dur(10 * time.Minute)}
+	fixture := func(t *testing.T, creatorPol, memberPol *v1alpha1.RetentionPolicy, creatorGone bool) *shFix {
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		mdy.Spec.RetentionPolicy = memberPol
+		a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1")))
+		a.Spec.RetentionPolicy = creatorPol
+		v1alpha1.SetIdleSince(a, shT0.Add(-time.Hour))
+		objs := []client.Object{mdy, a, shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceEnded)}
+		if !creatorGone {
+			objs = append(objs, mdx)
+		}
+		return newShFix(t, nil, objs...)
+	}
+	retain := func(t *testing.T, f *shFix, at time.Time) (*pass, *v1alpha1.Allocation) {
+		p := f.pass("md-x", at)
+		if err := p.retention(); err != nil {
+			t.Fatal(err)
+		}
+		return p, f.alloc("alloc-a")
+	}
+
+	f := fixture(t, idle, keep, false)
+	p, a := retain(t, f, shT0)
+	if !a.DeletionTimestamp.IsZero() {
+		t.Fatalf("released at 08:00 (%q): md-y keeps it until 10:00", a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+	if !p.next.Equal(until.Time) {
+		t.Errorf("the next pass is asked for %s, want %s, md-y's release time", p.next.Format(time.RFC3339), until.Time.Format(time.RFC3339))
+	}
+	_, a = retain(t, f, until.Add(time.Second))
+	want := "md-x: released when idle, after 10m0s; md-y: kept until 2026-12-30T10:00:00Z"
+	if a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != want {
+		t.Errorf("past 10:00: deleting %v, cause %q; want released, %q", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause], want)
+	}
+
+	f = fixture(t, keep, idle, false)
+	if _, a = retain(t, f, shT0); !a.DeletionTimestamp.IsZero() {
+		t.Errorf("released at 08:00 (%q): the creator keeps it until 10:00", a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+
+	f = fixture(t, keep, keep, true)
+	if _, a = retain(t, f, shT0); !a.DeletionTimestamp.IsZero() {
+		t.Errorf("released at 08:00 (%q) with md-x gone: md-y still exists and keeps it", a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+	var y v1alpha1.ModelDeployment
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: rigNS, Name: "md-y"}, &y); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Delete(context.Background(), &y); err != nil {
+		t.Fatal(err)
+	}
+	if _, a = retain(t, f, shT0.Add(time.Minute)); a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "its deployment was deleted" {
+		t.Errorf("every deployment gone: deleting %v, cause %q; want released, its deployment was deleted", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+}
+
+// TestShareRecordAllocationEventsMapToEveryDeployment: an event of an Allocation with a record reaches every deployment
+// on it (HBEP-259, phase 1, Who sees whom): the creator, each one its record names, and each one with an Instance on it
+// (md-w's ended one included); an Instance on another Allocation adds nothing. Without a record it reaches the creator
+// alone, as before, with no read.
+func TestShareRecordAllocationEventsMapToEveryDeployment(t *testing.T) {
+	lists := 0
+	funcs := interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*v1alpha1.InstanceList); ok {
+			lists++
+		}
+		return c.List(ctx, list, opts...)
+	}}
+	shared := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"), shEntry("md-z", "z1")))
+	plain := shAlloc("alloc-b", "md-v", v1alpha1.AllocationRunning, "")
+	f := newShFix(t, &funcs, shared, plain, shInst("w1", shMD("md-w"), "alloc-a", v1alpha1.InstanceEnded),
+		shInst("v1", shMD("md-v"), "alloc-b", v1alpha1.InstanceReady))
+	names := func(a *v1alpha1.Allocation) string {
+		var out []string
+		for _, r := range allocationToDeployments(f.c)(context.Background(), a) {
+			if r.Namespace != rigNS {
+				t.Errorf("request %s in another namespace", r)
+			}
+			out = append(out, r.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	if got, want := names(shared), "md-w,md-x,md-y,md-z"; got != want {
+		t.Errorf("the shared Allocation's event maps to %s, want %s", got, want)
+	}
+	lists = 0
+	if got, want := names(plain), "md-v"; got != want || lists != 0 {
+		t.Errorf("the unshared Allocation's event maps to %s with %d Instance lists, want %s with none", got, lists, want)
+	}
+}
+
+// TestNoShareRecordReadsNoCoTenant: with no record on any Allocation, observe reads exactly what it read before (its
+// two labelled lists) and nothing of another deployment. With a record, the same fixture reads the namespace's Instances
+// and the co-tenant deployment: the check sees the reads it forbids.
+func TestNoShareRecordReadsNoCoTenant(t *testing.T) {
+	for _, record := range []string{"", shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"))} {
+		var reads []string
+		funcs := interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				lo := (&client.ListOptions{}).ApplyOptions(opts)
+				reads = append(reads, fmt.Sprintf("list %T labelled=%v", list, lo.LabelSelector != nil && !lo.LabelSelector.Empty()))
+				return c.List(ctx, list, opts...)
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				reads = append(reads, fmt.Sprintf("get %T %s", obj, key.Name))
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		f := newShFix(t, &funcs, mdx, mdy, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, record),
+			shInst("x1", mdx, "alloc-a", v1alpha1.InstanceReady), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceReady))
+		p := &pass{r: f.r, ctx: context.Background(), key: types.NamespacedName{Namespace: rigNS, Name: "md-x"}, mem: f.r.memory(), md: mdx}
+		reads = nil
+		if err := p.observe(); err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(reads, "; ")
+		if record == "" {
+			want := "list *v1alpha1.AllocationList labelled=true; list *v1alpha1.InstanceList labelled=true"
+			if got != want || p.shares != nil || p.foreign != nil {
+				t.Errorf("no record: observe read %q (shares %v, foreign %v), want %q and nothing indexed", got, p.shares, p.foreign, want)
+			}
+			continue
+		}
+		if !strings.Contains(got, "list *v1alpha1.InstanceList labelled=false") || !strings.Contains(got, "get *v1alpha1.ModelDeployment md-y") {
+			t.Errorf("with a record observe read %q: the co-tenant reads are missing, so the no-record check proves nothing", got)
+		}
+	}
+}
+
+// TestShareRecordUnreadableHoldsTheRelease: a record that does not decode fails the pass before anything acts, and
+// releases nothing; and a release of an Allocation whose record the pass did not read with its co-tenants is refused
+// with an error. An unreadable record is never an Allocation with no co-tenant.
+func TestShareRecordUnreadableHoldsTheRelease(t *testing.T) {
+	mdx := shMD("md-x")
+	f := newShFix(t, nil, mdx, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, `[{"deployment":"md-x","instance":"x1"}]`),
+		shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded))
+	if _, err := f.passOf("md-x", shT0); err == nil || !strings.Contains(err.Error(), "alloc-a") {
+		t.Fatalf("observe over an unreadable record returned %v, want an error naming alloc-a", err)
+	}
+	if _, err := f.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rigNS, Name: "md-x"}}); err == nil {
+		t.Error("a pass over an unreadable record succeeded")
+	}
+	if a := f.alloc("alloc-a"); !a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "" {
+		t.Errorf("an unreadable record let the Allocation go: deleting %v, cause %q", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+
+	mdx = shMD("md-x")
+	f = newShFix(t, nil, mdx, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, ""), shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded))
+	p := f.pass("md-x", shT0)
+	a := p.allocNamed("alloc-a")
+	if a.Annotations == nil {
+		a.Annotations = map[string]string{}
+	}
+	a.Annotations[shKey] = shRecord(shEntry("md-x", "x1")) // a record the pass's reads never saw
+	if err := p.deleteAllocation(a, "a test's release"); err == nil {
+		t.Error("the release of an Allocation whose record the pass did not read returned no error")
+	}
+	if got := f.alloc("alloc-a"); !got.DeletionTimestamp.IsZero() || got.Annotations[v1alpha1.AnnotationReleaseCause] != "" {
+		t.Errorf("released anyway: deleting %v, cause %q", !got.DeletionTimestamp.IsZero(), got.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+}

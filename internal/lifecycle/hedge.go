@@ -211,7 +211,7 @@ func drainEndReason(in *v1alpha1.Instance) string {
 
 // allocOf is the pass's Allocation of an Instance, or nil.
 func (p *pass) allocOf(in *v1alpha1.Instance) *v1alpha1.Allocation {
-	return p.allocs[in.Spec.AllocationRef.Name]
+	return p.allocNamed(in.Spec.AllocationRef.Name)
 }
 
 // primaryCandidates are the Instances that count towards capacity, each member of a hedge apart (primaryCandidatesOf).
