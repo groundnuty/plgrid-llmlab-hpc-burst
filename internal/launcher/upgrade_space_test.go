@@ -188,67 +188,137 @@ func TestUpgradeSpaceCountsTheStoreBackup(t *testing.T) {
 	})
 }
 
+// With the durable log and new agents, spaceRig's upgrade writes beside the 8 MiB store's backup a 3 MiB copy of the
+// agent builds that ran and a 5 MiB refreshed copy, and copies the log's store, which is 2 MiB.
+const logStoreBytes, ranCopyBytes, liveCopyBytes = 2 << 20, 3 << 20, 5 << 20
+
+// upgradeWithLog runs spaceRig's upgrade (new agents) on a host with the durable log, whose floor is logFloor, the
+// previous copy prevCopy bytes, and the log's store's file system total bytes with free bytes of them left; the fake
+// disk answers the log's paths alone, as the floor reads them.
+func upgradeWithLog(t *testing.T, logFloor, total, free, prevCopy int64) (*upgradeRig, error) {
+	t.Helper()
+	r := spaceRig(t, "new")
+	st := r.state(t)
+	ports, err := st.Ports.WithEventLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Ports, st.EventLog = ports, &EventLogConfig{Floor: logFloor}
+	if err := r.l.saveState(st); err != nil {
+		t.Fatal(err)
+	}
+	// The log's store as the copy after the stop finds it.
+	if err := os.MkdirAll(filepath.Join(r.l.eventLogDir(), "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.l.eventLogDir(), "jetstream", "1.blk"), []byte("an event"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := newFakeDisk()
+	d.set(map[string]int64{r.l.eventLogDir(): free}, map[string]int64{r.l.eventLogDir(): logStoreBytes, r.l.eventLogCopyDir(): prevCopy})
+	d.setTotal(map[string]int64{r.l.eventLogDir(): total})
+	return r, r.upgradeOn(t, d)
+}
+
+func ranUpgrade(t *testing.T, r *upgradeRig, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("refused with exactly the floor left: %v", err)
+	}
+	if !slices.Contains(r.ops.steps, "stop") {
+		t.Errorf("the upgrade ran %v, without the stop", r.ops.steps)
+	}
+}
+
 // With the durable log, the floor counts the store's backup on top of the log store's copy and the agent builds'
 // copies: free + previous copy − log store − API store's backup − backup copy − refreshed copy, under the floor,
-// refuses. With a 1 GiB floor, a 2 MiB log store, a 1 MiB previous copy, the 8 MiB store and new agents (3 MiB and
-// 5 MiB), the upgrade needs 1 GiB + 2 MiB − 1 MiB + 8 MiB + 3 MiB + 5 MiB free: exactly that runs, one byte less is
-// refused before anything stops, naming the store's backup. And the backup is written before the previous copy is
-// removed, so a previous copy larger than the log's store earns no credit against it: with a 64 MiB previous copy
-// and 1 GiB + 11 MiB − 1 free, the end state is 64 − 2 − 8 − 3 − 5 = 46 MiB over the free space, well over the
-// floor, but the store's 8 MiB and the backup's 3 MiB copy, written first, leave one byte under it; that is refused,
-// and 1 GiB + 11 MiB runs. The fake disk answers the log's paths alone, as the floor reads them.
+// refuses. With a 1 GiB log floor on a 10 GiB file system (whose shared-disk floor, 256 MiB, is the lower), a 2 MiB
+// log store, a 1 MiB previous copy, the 8 MiB store and new agents (3 MiB and 5 MiB), the upgrade needs
+// 1 GiB + 2 MiB − 1 MiB + 8 MiB + 3 MiB + 5 MiB free: exactly that runs, one byte less is refused before anything
+// stops, naming the store's backup. And the backup is written before the previous copy is removed, so a previous
+// copy larger than the log's store earns no credit against it: with a 64 MiB previous copy and 1 GiB + 11 MiB − 1
+// free, the end state is 64 − 2 − 8 − 3 − 5 = 46 MiB over the free space, well over the floor, but the store's 8 MiB
+// and the backup's 3 MiB copy, written first, leave one byte under it; that is refused, and 1 GiB + 11 MiB runs.
 func TestUpgradeFloorCountsTheStoreBackup(t *testing.T) {
-	const floor, logStore, ran, live = 1 << 30, 2 << 20, 3 << 20, 5 << 20
-	run := func(t *testing.T, free, prevCopy int64) (*upgradeRig, error) {
+	const floor = 1 << 30
+	const smallPrev = 1 << 20
+	const need = floor + logStoreBytes - smallPrev + sizedStoreBytes + ranCopyBytes + liveCopyBytes
+	t.Run("one byte short", func(t *testing.T) {
+		r, err := upgradeWithLog(t, floor, smallFS, need-1, smallPrev)
+		refusedBeforeStop(t, r, err, "8 MiB for the backup of the API store", "3 MiB for the backup's copy", "5 MiB for the refreshed copy", "under the floor of 1 GiB")
+	})
+	t.Run("exactly the floor left", func(t *testing.T) {
+		r, err := upgradeWithLog(t, floor, smallFS, need, smallPrev)
+		ranUpgrade(t, r, err)
+	})
+	const bigPrev = 64 << 20
+	const needFirst = floor + sizedStoreBytes + ranCopyBytes
+	t.Run("a large previous copy, one byte short before its removal", func(t *testing.T) {
+		r, err := upgradeWithLog(t, floor, smallFS, needFirst-1, bigPrev)
+		refusedBeforeStop(t, r, err, "before the previous copy of the event log's store is removed", "8 MiB for the backup of the API store", "3 MiB for the backup's copy", "under the floor of 1 GiB")
+	})
+	t.Run("a large previous copy, exactly the floor left before its removal", func(t *testing.T) {
+		r, err := upgradeWithLog(t, floor, smallFS, needFirst, bigPrev)
+		ranUpgrade(t, r, err)
+	})
+}
+
+// With the durable log, the floor is the larger of the log's own and the shared-disk floor (the larger of 256 MiB and
+// 1% of the file system), in both bounds: an operator's low --event-log-floor never lets the upgrade go under the
+// shared disk's. On a 100 GiB file system the shared-disk floor is 1 GiB (1% = 1 GiB exactly); the log floor here is
+// 100 MiB, so the end state needs 1 GiB + 2 MiB − 1 MiB + 8 MiB + 3 MiB + 5 MiB = 1 GiB + 17 MiB free (the log floor
+// alone would need 100 MiB + 17 MiB): one byte under that is refused naming both floors, and exactly that runs, with
+// the 100 MiB log floor far below it. The same holds before the previous copy's removal, with a 64 MiB previous copy:
+// 1 GiB + 8 MiB + 3 MiB = 1 GiB + 11 MiB free runs and one byte less is refused. And a large log floor still governs:
+// 15 GB on a 10 GiB file system (shared-disk floor 256 MiB) needs 15 GB + 17 MiB free. The file system's size is read
+// of the log's store, and one that cannot be read is refused before anything stops.
+func TestUpgradeFloorIsTheLargerOfTheLogsAndTheSharedDisks(t *testing.T) {
+	const lowLogFloor, hugeLogFloor = 100 << 20, 15_000_000_000
+	const smallPrev, bigPrev = 1 << 20, 64 << 20
+	const endNeed = logStoreBytes - smallPrev + sizedStoreBytes + ranCopyBytes + liveCopyBytes // beyond the floor: 17 MiB
+	const midNeed = sizedStoreBytes + ranCopyBytes                                             // beyond the floor: 11 MiB
+	both := []string{"the larger of the event log's floor (100 MiB) and the shared-disk floor (1.0 GiB, the larger of 256 MiB and 1% of the file system)", "under the floor of 1.0 GiB"}
+	t.Run("the shared-disk floor, one byte short at the end", func(t *testing.T) {
+		r, err := upgradeWithLog(t, lowLogFloor, bigFS, bigFloor+endNeed-1, smallPrev)
+		refusedBeforeStop(t, r, err, both...)
+		if strings.Contains(err.Error(), "lower --event-log-floor") {
+			t.Errorf("the refusal tells the operator to lower the log's floor, which is not the one that binds: %v", err)
+		}
+	})
+	t.Run("the shared-disk floor, exactly left at the end", func(t *testing.T) {
+		r, err := upgradeWithLog(t, lowLogFloor, bigFS, bigFloor+endNeed, smallPrev)
+		ranUpgrade(t, r, err)
+	})
+	t.Run("the shared-disk floor, one byte short before the previous copy's removal", func(t *testing.T) {
+		r, err := upgradeWithLog(t, lowLogFloor, bigFS, bigFloor+midNeed-1, bigPrev)
+		refusedBeforeStop(t, r, err, append([]string{"before the previous copy of the event log's store is removed"}, both...)...)
+	})
+	t.Run("the shared-disk floor, exactly left before the previous copy's removal", func(t *testing.T) {
+		r, err := upgradeWithLog(t, lowLogFloor, bigFS, bigFloor+midNeed, bigPrev)
+		ranUpgrade(t, r, err)
+	})
+	t.Run("a large log floor still governs, one byte short", func(t *testing.T) {
+		r, err := upgradeWithLog(t, hugeLogFloor, smallFS, hugeLogFloor+endNeed-1, smallPrev)
+		refusedBeforeStop(t, r, err, "the larger of the event log's floor (15 GB) and the shared-disk floor (256.0 MiB, the larger of 256 MiB and 1% of the file system)", "under the floor of 15 GB", "lower --event-log-floor")
+	})
+	t.Run("a large log floor still governs, exactly left", func(t *testing.T) {
+		r, err := upgradeWithLog(t, hugeLogFloor, smallFS, hugeLogFloor+endNeed, smallPrev)
+		ranUpgrade(t, r, err)
+	})
+	t.Run("a file system whose size cannot be read", func(t *testing.T) {
 		r := spaceRig(t, "new")
 		st := r.state(t)
 		ports, err := st.Ports.WithEventLog()
 		if err != nil {
 			t.Fatal(err)
 		}
-		st.Ports, st.EventLog = ports, &EventLogConfig{Floor: floor}
+		st.Ports, st.EventLog = ports, &EventLogConfig{Floor: lowLogFloor}
 		if err := r.l.saveState(st); err != nil {
 			t.Fatal(err)
 		}
-		// The log's store as the copy after the stop finds it.
-		if err := os.MkdirAll(filepath.Join(r.l.eventLogDir(), "jetstream"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(r.l.eventLogDir(), "jetstream", "1.blk"), []byte("an event"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		d := newFakeDisk()
-		d.set(map[string]int64{r.l.eventLogDir(): free}, map[string]int64{r.l.eventLogDir(): logStore, r.l.eventLogCopyDir(): prevCopy})
-		return r, r.upgradeOn(t, d)
-	}
-	ranUpgrade := func(t *testing.T, r *upgradeRig, err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatalf("refused with exactly the floor left: %v", err)
-		}
-		if !slices.Contains(r.ops.steps, "stop") {
-			t.Errorf("the upgrade ran %v, without the stop", r.ops.steps)
-		}
-	}
-	const smallPrev = 1 << 20
-	const need = floor + logStore - smallPrev + sizedStoreBytes + ran + live
-	t.Run("one byte short", func(t *testing.T) {
-		r, err := run(t, need-1, smallPrev)
-		refusedBeforeStop(t, r, err, "8 MiB for the backup of the API store", "3 MiB for the backup's copy", "5 MiB for the refreshed copy", "under the floor of 1 GiB")
-	})
-	t.Run("exactly the floor left", func(t *testing.T) {
-		r, err := run(t, need, smallPrev)
-		ranUpgrade(t, r, err)
-	})
-	const bigPrev = 64 << 20
-	const needFirst = floor + sizedStoreBytes + ran
-	t.Run("a large previous copy, one byte short before its removal", func(t *testing.T) {
-		r, err := run(t, needFirst-1, bigPrev)
-		refusedBeforeStop(t, r, err, "before the previous copy of the event log's store is removed", "8 MiB for the backup of the API store", "3 MiB for the backup's copy", "under the floor of 1 GiB")
-	})
-	t.Run("a large previous copy, exactly the floor left before its removal", func(t *testing.T) {
-		r, err := run(t, needFirst, bigPrev)
-		ranUpgrade(t, r, err)
+		d.set(map[string]int64{r.l.eventLogDir(): 1 << 40}, map[string]int64{r.l.eventLogDir(): logStoreBytes, r.l.eventLogCopyDir(): smallPrev})
+		refusedBeforeStop(t, r, r.upgradeOn(t, d), "the size of the event log's store's file system")
 	})
 }
 

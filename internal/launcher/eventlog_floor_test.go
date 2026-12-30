@@ -122,6 +122,9 @@ func TestUpgradeRefusesAtTheFloorAndNamesTheFourSizes(t *testing.T) {
 	cfg := EventLogConfig{Caps: eventlog.Caps{Events: 2 * gib, Usage: 2 * gib}, Floor: floor15gb}
 	d := newFakeDisk()
 	d.set(map[string]int64{l.eventLogDir(): 18 * gb}, map[string]int64{l.eventLogDir(): 4 * gib, l.eventLogCopyDir(): gib})
+	// A 100 GiB file system, whose shared-disk floor (1 GiB) is well under the log's 15 GB: the log's floor is the one
+	// this row is about.
+	d.setTotal(map[string]int64{l.eventLogDir(): 100 * gib})
 	err := checkUpgradeFloor(d, l, cfg, buildCopies{})
 	if err == nil {
 		t.Fatal("an upgrade at 18 GB free, with a 1 GiB copy and a 4 GiB store, was not refused")

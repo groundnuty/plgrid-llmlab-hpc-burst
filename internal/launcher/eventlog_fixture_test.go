@@ -43,8 +43,8 @@ func newFakeDisk() *fakeDisk {
 	return &fakeDisk{free: map[string]int64{}, size: map[string]int64{}, total: map[string]int64{}}
 }
 
-// setTotal sets the size of the file system holding each path. Nothing but the upgrade's floor without the event
-// log reads it, so a test of the log's floor sets none.
+// setTotal sets the size of the file system holding each path. Only the upgrade's checks read it (the shared-disk
+// floor, alone without the event log and with the log's own beside it), so a test of the log's start gate sets none.
 func (d *fakeDisk) setTotal(total map[string]int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

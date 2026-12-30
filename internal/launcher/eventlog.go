@@ -188,8 +188,8 @@ type diskReader interface {
 	// Size is the bytes the tree at path takes on disk (blocks allocated, as du reports); 0 when
 	// path does not exist.
 	Size(path string) (int64, error)
-	// Total is the size in bytes of the file system holding path, which the upgrade's floor without the
-	// event log takes its 1% from.
+	// Total is the size in bytes of the file system holding path, which the upgrade's shared-disk floor takes its
+	// 1% from (without the event log it is the floor; with it, the larger of it and the log's own).
 	Total(path string) (int64, error)
 }
 
@@ -323,10 +323,20 @@ func (s *State) eventLogGate(l layout, d diskReader) func() (bool, string) {
 // backup is written before the previous copy is removed (replaceHost: backupStore, then
 // backupEventLog), so it also refuses when free − builds.store − builds.backup < floor: a previous
 // copy larger than the log's store must not pass a backup that runs out of space before its removal.
+//
+// The floor, in both bounds, is the larger of the log's own (c.Floor, --event-log-floor) and the shared-disk
+// floor (spaceFloor, logFloorMin and logFloorDivisor: the larger of 256 MiB and 1% of the file system, the
+// one the upgrade without the log keeps), so a low log floor never lets an upgrade go under what the
+// other writers on the disk need; the file system's size is read of the same path as its free space, the log's
+// store (HBEP-8, Retention, In the durable log; HBEP-11, amended 2026-12-30).
 func checkUpgradeFloor(d diskReader, l layout, c EventLogConfig, builds buildCopies) error {
 	free, err := d.Free(l.eventLogDir())
 	if err != nil {
 		return fmt.Errorf("the free space of the event log's store: %w", err)
+	}
+	total, err := d.Total(l.eventLogDir())
+	if err != nil {
+		return fmt.Errorf("refusing to upgrade, nothing was stopped: the size of the event log's store's file system: %w", err)
 	}
 	store, err := d.Size(l.eventLogDir())
 	if err != nil {
@@ -336,7 +346,15 @@ func checkUpgradeFloor(d diskReader, l layout, c EventLogConfig, builds buildCop
 	if err != nil {
 		return fmt.Errorf("the size of the previous upgrade's copy of the event log's store: %w", err)
 	}
-	if left := free + prev - store - builds.store - builds.backup - builds.refresh; left < c.Floor {
+	shared := spaceFloor(total, logFloorMin, logFloorDivisor)
+	// The way out: the log's floor can be lowered only when it is the one that binds.
+	floor, floorText, advice := c.Floor, FormatByteSize(c.Floor), "Free space, or lower --event-log-floor with down and up"
+	if shared > c.Floor {
+		floor, floorText, advice = shared, approxBytes(shared), "Free space"
+	}
+	floorText += fmt.Sprintf(", the larger of the event log's floor (%s) and the shared-disk floor (%s, the larger of 256 MiB and 1%% of the file system)",
+		FormatByteSize(c.Floor), approxBytes(shared))
+	if left := free + prev - store - builds.store - builds.backup - builds.refresh; left < floor {
 		api, agents := "", ""
 		if builds.store > 0 {
 			api = fmt.Sprintf(", less %s for the backup of the API store and the server token", FormatByteSize(builds.store))
@@ -344,12 +362,12 @@ func checkUpgradeFloor(d diskReader, l layout, c EventLogConfig, builds buildCop
 		if builds.backup+builds.refresh > 0 {
 			agents = fmt.Sprintf(", less %s for the backup's copy of the agent builds that ran and %s for the refreshed copy of the builds that run after the upgrade", FormatByteSize(builds.backup), FormatByteSize(builds.refresh))
 		}
-		return fmt.Errorf("refusing to upgrade: the copy of the event log's store and the backup would leave %s free (%s free on the store's file system, plus the previous copy's %s, less the store's %s%s%s), under the floor of %s; nothing was stopped. Free space, or lower --event-log-floor with down and up",
-			FormatByteSize(left), FormatByteSize(free), FormatByteSize(prev), FormatByteSize(store), api, agents, FormatByteSize(c.Floor))
+		return fmt.Errorf("refusing to upgrade: the copy of the event log's store and the backup would leave %s free (%s free on the store's file system, plus the previous copy's %s, less the store's %s%s%s), under the floor of %s; nothing was stopped. %s",
+			FormatByteSize(left), FormatByteSize(free), FormatByteSize(prev), FormatByteSize(store), api, agents, floorText, advice)
 	}
-	if mid := free - builds.store - builds.backup; mid < c.Floor {
-		return fmt.Errorf("refusing to upgrade: the backup would leave %s free before the previous copy of the event log's store is removed (%s free on the store's file system, less %s for the backup of the API store and the server token, less %s for the backup's copy of the agent builds that ran), under the floor of %s; nothing was stopped. Free space, or lower --event-log-floor with down and up",
-			FormatByteSize(mid), FormatByteSize(free), FormatByteSize(builds.store), FormatByteSize(builds.backup), FormatByteSize(c.Floor))
+	if mid := free - builds.store - builds.backup; mid < floor {
+		return fmt.Errorf("refusing to upgrade: the backup would leave %s free before the previous copy of the event log's store is removed (%s free on the store's file system, less %s for the backup of the API store and the server token, less %s for the backup's copy of the agent builds that ran), under the floor of %s; nothing was stopped. %s",
+			FormatByteSize(mid), FormatByteSize(free), FormatByteSize(builds.store), FormatByteSize(builds.backup), floorText, advice)
 	}
 	return nil
 }

@@ -447,6 +447,8 @@ func TestUpgradeFloorCountsTheBuildCopies(t *testing.T) {
 	cfg := EventLogConfig{Floor: floor15gb}
 	d := newFakeDisk()
 	d.set(map[string]int64{l.eventLogDir(): 20 * gb}, map[string]int64{l.eventLogDir(): 4 * gib, l.eventLogCopyDir(): gib})
+	// A 100 GiB file system, whose shared-disk floor (1 GiB) is well under the log's 15 GB.
+	d.setTotal(map[string]int64{l.eventLogDir(): 100 * gib})
 	if err := checkUpgradeFloor(d, l, cfg, buildCopies{}); err != nil {
 		t.Fatalf("with no build copies: %v", err)
 	}
