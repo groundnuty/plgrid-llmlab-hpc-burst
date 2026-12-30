@@ -9,6 +9,7 @@ package agent_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -200,6 +201,7 @@ func restageBesideARestart(t *testing.T, rebuild, oldStillStops bool) {
 	pulls := h.pullsOf(shDigestB)
 	refusals := func() int { return strings.Count(h.logs.String(), `msg="image build refused"`) }
 
+	before := len(h.backend.Reports(hAllocUID)) // the reports of B's first start, its first build's announcement among them
 	h.set(state(1, 2))
 	if oldStillStops {
 		r = h.waitReport("B's old engine stopping", 30*time.Second, func(r agentapi.Report) bool {
@@ -237,16 +239,17 @@ func restageBesideARestart(t *testing.T, rebuild, oldStillStops bool) {
 		t.Fatalf("B's image was pulled %d times in all, want %d (rebuild %v)", n, want, rebuild)
 	}
 	if rebuild {
-		announcing := reportsFrom(h, func(r agentapi.Report) bool {
+		since := h.backend.Reports(hAllocUID)[before:]
+		n := slices.IndexFunc(since, func(r agentapi.Report) bool {
 			return strings.HasPrefix(listStaging(r, lUIDB).Message, "building image")
 		})
-		if len(announcing) == 0 {
+		if n < 0 {
 			t.Fatal("no report announced B's rebuild")
 		}
-		if w := listWorker0(listInst(announcing[0], lUIDA)); w == nil || w.Generation != 0 {
-			t.Fatalf("the report announcing B's rebuild shows A's worker %+v: want A not restarted, beside no loaded engine", w)
+		if w := listWorker0(listInst(since[n], lUIDA)); w == nil || w.Generation != 0 || w.Phase != agentapi.PartExited {
+			t.Fatalf("the report announcing B's rebuild shows A's worker %+v: want its crashed process, not restarted, beside no loaded engine", w)
 		}
-		wantWait(t, "in the report announcing B's rebuild", announcing[0], lUIDA, "Image", lUIDB)
+		wantWait(t, "in the report announcing B's rebuild", since[n], lUIDA, "Image", lUIDB)
 	}
 	r = h.waitReport("both running at their new generations", 30*time.Second, func(r agentapi.Report) bool {
 		in, wa := listInst(r, lUIDB), listWorker0(listInst(r, lUIDA))
