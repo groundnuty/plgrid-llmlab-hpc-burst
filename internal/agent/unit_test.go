@@ -224,6 +224,134 @@ func TestTheEngineHomeIsCheckedBeforeEveryLaunch(t *testing.T) {
 	}
 }
 
+// The run directory is bound read-write into the engine's container, so the
+// engine can plant a link at the chat template's path before the next launch
+// (#828's lesson): writeChatTemplate refuses an entry that is not a regular
+// file, and writes nothing through one. Each planted entry's target is a file
+// of the agent's own that the engine must not reach, and it is read back after
+// the refusal, a dangling link's target included (a write through it would
+// create the file). The hard link is a regular file, so it is not refused, but
+// it is replaced and not written into: the other name keeps its content.
+func TestTheChatTemplateIsNeverWrittenThroughAnEntryTheEnginePlanted(t *testing.T) {
+	name := strings.TrimPrefix(agentapi.ContainerChatTemplate, agentapi.ContainerRunDir+"/")
+	tmpl := "the launch's template"
+	l := testLaunch()
+	l.ChatTemplate = &tmpl
+	const precious = "a file of the agent's, not the engine's"
+
+	run := func(t *testing.T) (dir, secret string) {
+		t.Helper()
+		root := t.TempDir()
+		dir = filepath.Join(root, "run")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secret = filepath.Join(root, "authorized_keys")
+		return dir, secret
+	}
+	for _, tc := range []struct {
+		name, want string
+		plant      func(dir, secret string) error
+		after      func(t *testing.T, secret string) // what the target must still be
+	}{
+		{"a symlink to a file of the agent's", "a symlink", func(dir, secret string) error {
+			if err := os.WriteFile(secret, []byte(precious), 0o600); err != nil {
+				return err
+			}
+			return os.Symlink(secret, filepath.Join(dir, name))
+		}, func(t *testing.T, secret string) {
+			if b, err := os.ReadFile(secret); err != nil || string(b) != precious {
+				t.Errorf("the link's target holds %q (%v), want %q untouched", b, err, precious)
+			}
+		}},
+		{"a dangling symlink", "a symlink", func(dir, secret string) error {
+			return os.Symlink(secret, filepath.Join(dir, name))
+		}, func(t *testing.T, secret string) {
+			if b, err := os.ReadFile(secret); err == nil {
+				t.Errorf("the link's target was created, with %q: the write followed the link", b)
+			}
+		}},
+		{"a symlink to a directory", "a symlink", func(dir, secret string) error {
+			if err := os.Mkdir(secret, 0o700); err != nil {
+				return err
+			}
+			return os.Symlink(secret, filepath.Join(dir, name))
+		}, func(t *testing.T, secret string) {
+			if es, err := os.ReadDir(secret); err != nil || len(es) != 0 {
+				t.Errorf("the target directory holds %v (%v), want it empty", es, err)
+			}
+		}},
+		{"a directory", "a directory", func(dir, secret string) error {
+			return os.Mkdir(filepath.Join(dir, name), 0o700)
+		}, func(*testing.T, string) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, secret := run(t)
+			if err := tc.plant(dir, secret); err != nil {
+				t.Fatal(err)
+			}
+			// Errorf, not Fatalf: a write that followed the link is then also reported by what it did to the target.
+			if err := writeChatTemplate(dir, l); err == nil || !strings.Contains(err.Error(), "refused") || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("writeChatTemplate over %s = %v, want a refusal that names %s", tc.name, err, tc.want)
+			}
+			tc.after(t, secret)
+			if es, derr := os.ReadDir(dir); derr != nil || len(es) != 1 || es[0].Name() != name {
+				t.Errorf("the run directory holds %v (%v), want only the planted entry: a refusal leaves no temporary file", es, derr)
+			}
+		})
+	}
+
+	t.Run("a hard link to a file of the agent's is replaced, not written into", func(t *testing.T) {
+		dir, secret := run(t)
+		if err := os.WriteFile(secret, []byte(precious), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(secret, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeChatTemplate(dir, l); err != nil {
+			t.Fatalf("writeChatTemplate over a hard link: %v", err)
+		}
+		if b, err := os.ReadFile(secret); err != nil || string(b) != precious {
+			t.Errorf("the other name of the hard link holds %q (%v), want %q untouched", b, err, precious)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != tmpl {
+			t.Errorf("the template holds %q (%v), want %q", b, err, tmpl)
+		}
+	})
+
+	t.Run("an absent or a stale regular file gets the template, mode 0600, and no temporary file stays", func(t *testing.T) {
+		dir, _ := run(t)
+		for _, content := range []string{"", "a stale template of the last launch, longer than the new one"} {
+			if content != "" {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writeChatTemplate(dir, l); err != nil {
+				t.Fatalf("writeChatTemplate over %q: %v", content, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != tmpl {
+				t.Errorf("the template holds %q (%v), want %q", b, err, tmpl)
+			}
+			if fi, err := os.Lstat(filepath.Join(dir, name)); err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+				t.Errorf("the template is %v (%v), want a regular file of mode 0600", fi, err)
+			}
+			if es, err := os.ReadDir(dir); err != nil || len(es) != 1 {
+				t.Errorf("the run directory holds %v (%v), want the template alone", es, err)
+			}
+		}
+		// No template in the launch: nothing is written, and nothing is read.
+		empty, _ := run(t)
+		if err := writeChatTemplate(empty, testLaunch()); err != nil {
+			t.Fatal(err)
+		}
+		if es, err := os.ReadDir(empty); err != nil || len(es) != 0 {
+			t.Errorf("a launch with no template left %v (%v) in the run directory", es, err)
+		}
+	})
+}
+
 // countOf counts kv in env.
 func countOf(env []string, kv string) int {
 	n := 0
