@@ -100,8 +100,10 @@ type DesiredState struct {
 	Instance *DesiredInstance `json:"instance,omitempty"`
 	// Instances replaces Instance for an Allocation that hosts several (HBEP-259, phase 1): with ActionRun, it lists
 	// every Instance the agent runs, in the order the controller gives, and Instance is unset. A desired state with
-	// both, or with Instances and another Action, is malformed. Only an agent that declared the capability at
-	// registration is sent it, so a single-Instance desired state is byte for byte what it was.
+	// both, or with Instances and another Action, is malformed, and so is a list with a UID that is not a lowercase
+	// UUID or is listed twice, an Instance with more than one worker, or a warm-up above MaxWorkerTargetSessions(n)
+	// for n listed Instances, so that a report of them all fits MaxBodyBytes. Only an agent that declared the
+	// capability at registration is sent it, so a single-Instance desired state is byte for byte what it was.
 	Instances []DesiredInstance `json:"instances,omitempty"`
 	// Settings are the profile values the agent applies.
 	Settings AgentSettings `json:"settings"`

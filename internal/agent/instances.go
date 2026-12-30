@@ -1,25 +1,75 @@
 package agent
 
-// The Instances the agent holds, and each one's own places. In single mode (a desired state with Instance, today's
-// form) the agent holds at most one, a.inst, whose files are flat in the agent's run, log and home directories and
-// whose serving path is the agent's own forwarder. The code that runs an Instance asks these accessors for its
-// places, and never names an agent-wide directory, forwarder or readiness endpoint itself.
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"syscall"
 
-// holds reports whether the agent still holds in, the Instance it runs or last ran: an event of an Instance it no
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
+)
+
+// The Instances the agent holds, and each one's own places.
+//
+// In single mode (a desired state with Instance, today's form) the agent holds at most one, a.inst, whose files are
+// flat in the agent's run, log and home directories and whose serving path is the agent's own forwarder, exactly as
+// before.
+//
+// In list mode (a desired state with Instances; HBEP-259, phase 1) it holds a.listed, one Instance per listed UID,
+// each in a namespace of its own (ownSpace), with its own forwarder, readiness endpoint and tunnel. The code that runs
+// an Instance asks the accessors below for its places, and never names an agent-wide directory, forwarder or readiness
+// endpoint itself. The two modes never hold Instances at once: a switch replaces the other mode's Instances once
+// their processes are gone, as a new UID replaces the Instance in single mode.
+
+// ownSpace is a list-mode Instance's own namespace (HBEP-259, phase 1: its run directory, sockets, logs, chat
+// template, router and home under <runDir>/<instance UID>/), so two Instances' worker-0 never meet.
+type ownSpace struct {
+	// dir is <runDir>/<UID>, the agent's own and bound into no container: the Instance's serving socket and its
+	// tunnel's files are in it.
+	dir string
+	// run is <dir>/run, the Instance's run directory, bound at agentapi.ContainerRunDir into its workers: its engines'
+	// sockets, its chat template and its router's files.
+	run string
+	// home is <dir>/home, the Instance's engine home: a sibling of run, so inside no directory bound into a
+	// container, and the engine cannot replace it with a symlink a later launch would bind (#828's review).
+	home string
+	// logs is <logDir>/<UID>, where the Instance's engine logs go: the log directory is the Allocation's directory in
+	// production, which outlives the job's run directory, as the flat layout's logs do.
+	logs string
+	// fwd serves the Instance's path on <dir>/serve.sock; nil for an Instance refused at its start.
+	fwd *Forwarder
+	// ready is the Instance's readiness endpoint, bound at its first router start (router.go).
+	ready *Readiness
+}
+
+// listRunDirName and listHomeDirName are the run directory and the engine home in a list-mode Instance's own
+// directory.
+const (
+	listRunDirName  = "run"
+	listHomeDirName = "home"
+)
+
+// holds reports whether the agent still holds in, an Instance it runs or last ran: an event of an Instance it no
 // longer holds is stale.
-func (a *Agent) holds(in *instance) bool { return in != nil && a.inst == in }
+func (a *Agent) holds(in *instance) bool {
+	return in != nil && (a.inst == in || slices.Contains(a.listed, in))
+}
 
 // instances returns every Instance the agent holds, in the order of its reports.
 func (a *Agent) instances() []*instance {
 	if a.inst == nil {
-		return nil
+		return a.listed
 	}
-	return []*instance{a.inst}
+	return append([]*instance{a.inst}, a.listed...)
 }
 
 // anyLive reports whether a process of any Instance the agent holds may still run.
-func (a *Agent) anyLive() bool {
-	for _, in := range a.instances() {
+func (a *Agent) anyLive() bool { return anyLive(a.instances()) }
+
+func anyLive(ins []*instance) bool {
+	for _, in := range ins {
 		if in.anyLive() {
 			return true
 		}
@@ -39,22 +89,267 @@ func (a *Agent) instanceOf(w *worker) *instance {
 	return nil
 }
 
+// listedByUID returns the list-mode Instance with uid, or nil.
+func (a *Agent) listedByUID(uid string) *instance {
+	for _, in := range a.listed {
+		if in.uid == uid {
+			return in
+		}
+	}
+	return nil
+}
+
 // runDir is the Instance's run directory: its engines' sockets, its chat template and its router's files. It is
 // bound into the Instance's workers at agentapi.ContainerRunDir.
-func (a *Agent) runDir(*instance) string { return a.o.RunDir }
+func (a *Agent) runDir(in *instance) string {
+	if in != nil && in.own != nil {
+		return in.own.run
+	}
+	return a.o.RunDir
+}
 
 // logDir is where the Instance's engine logs are written.
-func (a *Agent) logDir(*instance) string { return a.o.LogDir }
+func (a *Agent) logDir(in *instance) string {
+	if in != nil && in.own != nil {
+		return in.own.logs
+	}
+	return a.o.LogDir
+}
 
 // homeDir is the Instance's engine home (ensureEngineHome; WorkerExec.HomeDir).
-func (a *Agent) homeDir(*instance) string { return a.o.HomeDir }
+func (a *Agent) homeDir(in *instance) string {
+	if in != nil && in.own != nil {
+		return in.own.home
+	}
+	return a.o.HomeDir
+}
 
-// fwdOf is the forwarder that serves the Instance's path.
-func (a *Agent) fwdOf(*instance) *Forwarder { return a.fwd }
+// fwdOf is the forwarder that serves the Instance's path: nil for a list-mode Instance refused at its start.
+func (a *Agent) fwdOf(in *instance) *Forwarder {
+	if in != nil && in.own != nil {
+		return in.own.fwd
+	}
+	return a.fwd
+}
 
 // readiness is the readiness endpoint the Instance's router health-checks its workers on, nil until the first
-// router start binds it (router.go).
-func (a *Agent) readiness(*instance) *Readiness { return a.ready }
+// router start binds it (router.go). The single-mode Instances share the agent's, kept for the Allocation's life.
+func (a *Agent) readiness(in *instance) *Readiness {
+	if in != nil && in.own != nil {
+		return in.own.ready
+	}
+	return a.ready
+}
 
 // setReadiness keeps r as the Instance's readiness endpoint.
-func (a *Agent) setReadiness(_ *instance, r *Readiness) { a.ready = r }
+func (a *Agent) setReadiness(in *instance, r *Readiness) {
+	if in != nil && in.own != nil {
+		in.own.ready = r
+		return
+	}
+	a.ready = r
+}
+
+// applyList converges on a list-mode desired state (HBEP-259, phase 1) and returns the Instances the tunnel serves.
+// Each listed Instance runs in its own namespace as the one Instance runs in single mode, and the reports list them
+// in the desired order, then those no longer desired that are still stopping. A UID added starts; a UID that stays is
+// converged; a UID removed is stopped and stays held, and reported, until its processes are gone. A single-mode
+// Instance still held is replaced once its processes are gone, before any listed one starts.
+func (a *Agent) applyList(is []agentapi.DesiredInstance) []TunnelInstance {
+	if in := a.inst; in != nil {
+		a.idleInstance(in)
+		if in.anyLive() {
+			return nil
+		}
+		a.fwdOf(in).SetTarget("")
+		a.inst = nil
+	}
+	desired := make(map[string]bool, len(is))
+	order := make([]*instance, 0, len(a.listed)+len(is))
+	var serve []TunnelInstance
+	for _, i := range is {
+		desired[i.UID] = true
+		in := a.listedByUID(i.UID)
+		if in == nil {
+			if in = a.newListedInstance(i); in == nil {
+				continue
+			}
+			a.listed = append(a.listed, in)
+		}
+		order = append(order, in)
+		if in.refused {
+			in.keyStored = i.KeyStored
+			continue
+		}
+		a.runInstance(in, i)
+		a.convergeRouter(in, i)
+		serve = append(serve, TunnelInstance{UID: in.uid, Socket: in.own.fwd.Path(), Dir: in.own.dir})
+	}
+	for _, in := range a.listed {
+		if desired[in.uid] {
+			continue
+		}
+		a.idleInstance(in)
+		if in.anyLive() {
+			order = append(order, in)
+			continue
+		}
+		a.log.Info("Instance no longer listed and stopped", "uid", in.uid)
+		closeOwn(in)
+	}
+	a.listed = order
+	return serve
+}
+
+// dropListed lets go of every list-mode Instance once none of their processes is left, for a single-mode desired
+// state, and says whether none is held any more.
+func (a *Agent) dropListed() bool {
+	if len(a.listed) == 0 {
+		return true
+	}
+	for _, in := range a.listed {
+		a.idleInstance(in)
+	}
+	if anyLive(a.listed) {
+		return false
+	}
+	for _, in := range a.listed {
+		closeOwn(in)
+	}
+	a.listed = nil
+	return true
+}
+
+// newListedInstance returns a new list-mode Instance in its own namespace, or nil when no key can be drawn. One whose
+// namespace cannot be made, its socket paths too long among them, is refused: it is held and reported with its
+// staging failed and why, and nothing of it runs.
+func (a *Agent) newListedInstance(i agentapi.DesiredInstance) *instance {
+	in := a.newInstance(i)
+	if in == nil {
+		return nil
+	}
+	sp, err := a.makeOwnSpace(i.UID)
+	in.own = sp
+	if err != nil {
+		a.log.Error("Instance refused: its namespace cannot be made", "uid", i.UID, "err", err)
+		in.refused = true
+		in.staging = agentapi.Staging{Phase: agentapi.StagingFailed, Message: agentapi.TruncateUTF8("refused: "+publicText(err), agentapi.MaxMessageBytes)}
+	}
+	return in
+}
+
+// pathError is a namespace error with a text for the report (public) that names no path: the run directory can be
+// on a RAM disk whose path holds the job's ID (buildMessage), and the log directory is account data (#757).
+type pathError struct {
+	public string
+	err    error
+}
+
+func (e *pathError) Error() string { return e.err.Error() }
+func (e *pathError) Unwrap() error { return e.err }
+
+// nsError is err as a pathError: what failed, and the operating system's own words for it (an errno's text), never
+// err's text, which names the path.
+func nsError(what string, err error) error {
+	var en syscall.Errno
+	if errors.As(err, &en) {
+		return &pathError{public: what + ": " + en.Error(), err: err}
+	}
+	return &pathError{public: what, err: err}
+}
+
+// publicText is err's text for the report: a pathError's public text, else a fixed one.
+func publicText(err error) string {
+	var pe *pathError
+	if errors.As(err, &pe) {
+		return pe.public
+	}
+	return "its namespace cannot be made"
+}
+
+// makeOwnSpace makes a list-mode Instance's namespace under the run directory and its log directory, and listens on
+// its serving socket. It checks first that each socket path in it fits a Unix socket address (maxSocketPath), as
+// MakeRunDir does for the flat layout. The engine home is made and checked before every launch (ensureEngineHome),
+// as the flat layout's is. On an error the returned space has its paths and no forwarder.
+func (a *Agent) makeOwnSpace(uid string) (*ownSpace, error) {
+	dir := filepath.Join(a.o.RunDir, uid)
+	sp := &ownSpace{
+		dir:  dir,
+		run:  filepath.Join(dir, listRunDirName),
+		home: filepath.Join(dir, listHomeDirName),
+		logs: filepath.Join(a.o.LogDir, uid),
+	}
+	// worker-<n>.sock with up to three digits, and the router's two, in the run directory; the serving socket in the
+	// Instance's own.
+	for _, p := range []string{
+		filepath.Join(sp.run, "worker-999.sock"),
+		filepath.Join(sp.run, EnvoyListenerSocket),
+		filepath.Join(sp.run, EnvoyAdminSocket),
+		ServingSocket(dir),
+	} {
+		if len(p) > maxSocketPath {
+			name, _ := filepath.Rel(a.o.RunDir, p)
+			return sp, &pathError{
+				public: fmt.Sprintf("its socket path <run directory>/%s is %d bytes, more than a Unix socket address holds (%d): a shorter TMPDIR fits", name, len(p), maxSocketPath),
+				err:    fmt.Errorf("socket path %q is %d bytes, at most %d: set TMPDIR to a shorter directory", p, len(p), maxSocketPath),
+			}
+		}
+	}
+	for _, d := range []string{dir, sp.run, sp.logs} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return sp, nsError("its directories cannot be made", err)
+		}
+	}
+	fwd, err := NewForwarder(ServingSocket(dir))
+	if err != nil {
+		return sp, nsError("its serving socket cannot listen", fmt.Errorf("serving socket: %w", err))
+	}
+	sp.fwd = fwd
+	return sp, nil
+}
+
+// closeOwn closes a list-mode Instance's forwarder and readiness endpoint, once the agent lets go of it.
+func closeOwn(in *instance) {
+	sp := in.own
+	if sp == nil {
+		return
+	}
+	if sp.fwd != nil {
+		_ = sp.fwd.Close()
+	}
+	if sp.ready != nil {
+		_ = sp.ready.Close()
+	}
+}
+
+// closeListed closes every list-mode Instance's forwarder and readiness endpoint at the agent's end.
+func (a *Agent) closeListed() {
+	for _, in := range a.listed {
+		closeOwn(in)
+	}
+}
+
+// serveListed tells the tunnel which list-mode Instances to serve, when that changed: each listed Instance from its
+// first run instruction, none once the desired state idles or stops them, or the agent ends (HBEP-259, phase 1;
+// HBEP-6, Paths). A tunnel that serves one Instance only (no InstanceTunnel) is told nothing, and the agent says once
+// that the listed Instances cannot be reached.
+func (a *Agent) serveListed(ts []TunnelInstance) {
+	if a.o.Tunnel == nil || slices.Equal(ts, a.tunnelListed) {
+		return
+	}
+	it, ok := a.o.Tunnel.(InstanceTunnel)
+	if !ok {
+		if len(ts) > 0 && !a.tunnelListWarned {
+			a.tunnelListWarned = true
+			a.log.Warn("the tunnel serves one Instance: the listed Instances cannot be reached")
+		}
+		return
+	}
+	a.tunnelListed = slices.Clone(ts)
+	uids := make([]string, len(ts))
+	for n, t := range ts {
+		uids[n] = t.UID
+	}
+	a.log.Info("tunnel serves the listed Instances", "uids", uids)
+	it.ServeInstances(slices.Clone(ts))
+}

@@ -17,6 +17,10 @@ func (a *Agent) snapshot() agentapi.Report {
 	if in := a.inst; in != nil {
 		r.Instance = a.instanceReport(in)
 	}
+	// The list mode (HBEP-259, phase 1): one report per Instance held, in a.listed's order.
+	for _, in := range a.listed {
+		r.Instances = append(r.Instances, *a.instanceReport(in))
+	}
 	return r
 }
 

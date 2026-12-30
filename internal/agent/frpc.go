@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,7 +68,9 @@ func DirectServer(endpoint string) (FrpcServer, error) {
 // frpc is the agent's transport, not a part of the Instance: when it exits by
 // itself, Frpc starts it again after a backoff, without asking the controller.
 // It restarts frpc when the target's port changes, since frpc keeps retrying
-// the port it was started with, and when the Instance changes. A target that
+// the port it was started with, and when the Instance changes. In the list
+// mode (HBEP-259, phase 1) it also runs one frpc per listed Instance
+// (ServeInstances), each with its own files and serving socket. A target that
 // is not ready only holds back a start: a running frpc rides out its
 // forward's reconnects on the same port.
 //
@@ -126,6 +129,9 @@ type Frpc struct {
 	mu   sync.Mutex
 	uid  string
 	kick chan struct{}
+	// listed and listKick are the list mode's Instances (ServeInstances), each served by a frpc of its own.
+	listed   []TunnelInstance
+	listKick chan struct{}
 
 	// bin is the verified frpc, set by prepare; only Run's goroutine uses it.
 	bin *verifiedBinary
@@ -158,6 +164,110 @@ func (f *Frpc) desired() (string, <-chan struct{}) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.uid, f.kickLocked()
+}
+
+// ServeInstances sets the list mode's Instances (HBEP-259, phase 1; agent.InstanceTunnel), apart from the one Serve
+// names: each is served by a frpc of its own (HBEP-6 counts them per Instance), a Frpc with this one's settings,
+// the Instance's serving socket as its Socket and the Instance's own directory as its RunDir, so one Instance's frpc
+// never stops or restarts with another's. Run runs them; nil serves none. It never blocks.
+func (f *Frpc) ServeInstances(ts []TunnelInstance) {
+	f.mu.Lock()
+	f.listed = slices.Clone(ts)
+	if f.listKick == nil {
+		f.listKick = make(chan struct{}, 1)
+	}
+	k := f.listKick
+	f.mu.Unlock()
+	select {
+	case k <- struct{}{}:
+	default:
+	}
+}
+
+func (f *Frpc) desiredListed() ([]TunnelInstance, <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listKick == nil {
+		f.listKick = make(chan struct{}, 1)
+	}
+	return slices.Clone(f.listed), f.listKick
+}
+
+// forInstance is the Frpc that serves one list-mode Instance: this one's settings, with the Instance's serving
+// socket, its files in the Instance's own directory, and its UID on every line it logs.
+func (f *Frpc) forInstance(t TunnelInstance, logger *slog.Logger) *Frpc {
+	return &Frpc{
+		Binary: f.Binary, FrpcDigest: f.FrpcDigest, CertFile: f.CertFile, CertSPKISHA256: f.CertSPKISHA256,
+		Credential: f.Credential, RunDir: t.Dir, Socket: t.Socket, Server: f.Server, Env: f.Env,
+		Logger: logger.With("uid", t.UID), MinBackoff: f.MinBackoff, MaxBackoff: f.MaxBackoff, StopGrace: f.StopGrace,
+		OnStart: f.OnStart, Bulk: f.Bulk,
+	}
+}
+
+// runListed runs the frpc of each list-mode Instance ServeInstances names, until ctx ends or the returned stop is
+// called, which stops them all and returns once each is gone. An Instance no longer named, or named with another
+// socket or directory, has its frpc stopped (and waited for) before any new one starts, so two frpc never serve
+// one Instance's proxy at once.
+func (f *Frpc) runListed(ctx context.Context, logger *slog.Logger) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	type child struct {
+		t      TunnelInstance
+		cancel context.CancelFunc
+		done   chan struct{}
+	}
+	go func() {
+		defer close(done)
+		kids := map[string]*child{}
+		end := func(uid string) {
+			k := kids[uid]
+			k.cancel()
+			<-k.done
+			delete(kids, uid)
+		}
+		defer func() {
+			for uid := range kids {
+				end(uid)
+			}
+		}()
+		for {
+			want, kick := f.desiredListed()
+			wanted := make(map[string]TunnelInstance, len(want))
+			for _, t := range want {
+				wanted[t.UID] = t
+			}
+			for uid, k := range kids {
+				if t, ok := wanted[uid]; !ok || t != k.t {
+					end(uid)
+				}
+			}
+			for _, t := range want {
+				if kids[t.UID] != nil {
+					continue
+				}
+				kctx, kcancel := context.WithCancel(ctx)
+				c := &child{t: t, cancel: kcancel, done: make(chan struct{})}
+				kids[t.UID] = c
+				kf := f.forInstance(t, logger)
+				kf.Serve(t.UID)
+				go func() {
+					defer close(c.done)
+					if err := kf.Run(kctx); err != nil {
+						logger.Error("a listed Instance's frpc ended", "uid", t.UID, "err", err)
+					}
+				}()
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-kick:
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // The bulk frpc's files in the run directory (HBEP-6, The bulk path: its own
@@ -201,10 +311,11 @@ type running struct {
 	port int
 }
 
-// Run serves the Instance set by Serve until ctx ends, and returns once its
-// frpc is gone and reaped. It returns an error, starting nothing more, when a
-// setting is missing or frpc or its certificate does not match agent.json;
-// it retries what it cannot read yet.
+// Run serves the Instance set by Serve, and each list-mode Instance set by
+// ServeInstances by a frpc of its own, until ctx ends, and returns once every
+// frpc it started is gone and reaped. It returns an error, starting nothing
+// more, when a setting is missing or frpc or its certificate does not match
+// agent.json; it retries what it cannot read yet.
 func (f *Frpc) Run(ctx context.Context) error {
 	if err := f.check(); err != nil {
 		return err
@@ -213,6 +324,8 @@ func (f *Frpc) Run(ctx context.Context) error {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	// The list mode's Instances, each by a frpc of its own (ServeInstances), stopped when Run returns.
+	defer f.runListed(ctx, logger)()
 	minB, maxB := f.MinBackoff, f.MaxBackoff
 	if minB <= 0 {
 		minB = time.Second

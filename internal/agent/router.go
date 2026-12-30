@@ -292,7 +292,7 @@ func (a *Agent) idleRouter(in *instance) {
 	if in.router != nil {
 		a.stopRouter(in.router)
 	}
-	if fwd := a.fwdOf(in); fwd.Routed() {
+	if fwd := a.fwdOf(in); fwd != nil && fwd.Routed() {
 		fwd.RouteTo("")
 	}
 }
