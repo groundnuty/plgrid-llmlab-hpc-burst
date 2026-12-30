@@ -63,10 +63,12 @@ type heldBuilds struct {
 	mu     sync.Mutex
 	held   map[string]chan struct{}
 	events []string
+	// fail, set for a digest (failAt) before its release, makes that image step fail once released.
+	fail map[string]error
 }
 
 func newHeldBuilds(digests ...string) *heldBuilds {
-	s := &heldBuilds{held: map[string]chan struct{}{}}
+	s := &heldBuilds{held: map[string]chan struct{}{}, fail: map[string]error{}}
 	for _, d := range digests {
 		s.held[d] = make(chan struct{})
 	}
@@ -87,6 +89,19 @@ func (s *heldBuilds) seen() []string {
 
 func (s *heldBuilds) release(digest string) { close(s.held[digest]) }
 
+// failAt makes digest's image step fail once it is released.
+func (s *heldBuilds) failAt(digest string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fail[digest] = err
+}
+
+func (s *heldBuilds) failOf(digest string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fail[digest]
+}
+
 func (s *heldBuilds) Image(ctx context.Context, image, digest string, format agentapi.ImageFormat) (agent.ImageResult, error) {
 	s.record("start " + digest)
 	defer s.record("end " + digest)
@@ -96,6 +111,9 @@ func (s *heldBuilds) Image(ctx context.Context, image, digest string, format age
 		case <-ctx.Done():
 			return agent.ImageResult{}, ctx.Err()
 		}
+	}
+	if err := s.failOf(digest); err != nil {
+		return agent.ImageResult{}, err
 	}
 	return s.Stager.Image(ctx, image, digest, format)
 }
