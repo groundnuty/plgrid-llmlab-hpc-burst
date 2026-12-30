@@ -1,8 +1,8 @@
 package e2e
 
 // HBEP-259's phase 1 declaration at admission (Phase 1, The declaration, Validation at admission; amended
-// 2026-12-29): a deployment with spec.share sets spec.resources with both values; neither gpu-memory-utilization nor
-// kv-cache-memory-bytes in its flags; one GPU per Instance; workersPerInstance 1 and instances at most 1;
+// 2026-12-29 and 2026-12-30): a deployment with spec.share sets spec.resources with both values; neither
+// gpu-memory-utilization nor kv-cache-memory-bytes in its flags; no CUDA_VISIBLE_DEVICES in its env; one GPU per Instance; workersPerInstance 1 and instances at most 1;
 // overAllocation 0 and hedgeWidth 1 written explicitly ("their schema defaults, 1 and the hedge width's, are applied
 // before CEL, so a spec that omits them is refused, never silently hedged"); no servingWindow and no
 // releaseWhenUnusable; a share is for a served source only, and its presence is fixed at creation (the science
@@ -63,6 +63,7 @@ const (
 	msgShareServed       = "spec.share is for a served source only"
 	msgShareResources    = "a deployment with spec.share sets spec.resources with both cpusPerGpu and memPerGpu"
 	msgShareCap          = "a deployment with spec.share sets neither gpu-memory-utilization nor kv-cache-memory-bytes in its flags"
+	msgShareDevices      = "a deployment with spec.share sets no CUDA_VISIBLE_DEVICES in source.served.env"
 	msgShareOneGPU       = "a deployment with spec.share has one GPU per Instance"
 	msgShareWorkers      = "a deployment with spec.share has workersPerInstance 1"
 	msgShareInstances    = "a deployment with spec.share has instances 0 or 1"
@@ -267,6 +268,47 @@ func TestSharePresenceIsFixedAtCreation(t *testing.T) {
 		got := createAndRead(t, ns, sharedMDYAML, withoutShare)
 		setField(t, got, int64(0), "spec", "instances")
 		must(t, c.Update(bg(), got), "update a deployment without a share")
+	})
+}
+
+// addEnv appends an environment variable to a manifest's spec.source.served.env.
+func addEnv(t *testing.T, u *unstructured.Unstructured, name, value string) {
+	t.Helper()
+	env, _, err := unstructured.NestedSlice(u.Object, "spec", "source", "served", "env")
+	must(t, err, "read the env")
+	env = append(env, map[string]any{"name": name, "value": value})
+	must(t, unstructured.SetNestedSlice(u.Object, env, "spec", "source", "served", "env"), "set the env")
+}
+
+// Rule modeldeployments:$.spec#15: no CUDA_VISIBLE_DEVICES in the engine's env (amended 2026-12-30: "the framework
+// names the engine's device, and the agent's replacement of any such value is the second line of defence"). Refused
+// with a share, whatever its value and beside other variables, at creation and when an update of a shared deployment
+// adds it; another variable, a longer name that only starts with it, and the variable on a deployment without a share
+// are accepted (unshared_golden_test.go also admits it on main's unshared fixture).
+func TestShareRefusesCUDAVisibleDevicesInTheEnv(t *testing.T) {
+	runShareCases(t, []shareCase{
+		{"CUDA_VISIBLE_DEVICES 0", func(t *testing.T, u *unstructured.Unstructured) { addEnv(t, u, "CUDA_VISIBLE_DEVICES", "0") }, msgShareDevices},
+		{"CUDA_VISIBLE_DEVICES empty", func(t *testing.T, u *unstructured.Unstructured) { addEnv(t, u, "CUDA_VISIBLE_DEVICES", "") }, msgShareDevices},
+		{"CUDA_VISIBLE_DEVICES after another variable", func(t *testing.T, u *unstructured.Unstructured) {
+			addEnv(t, u, "VLLM_LOGGING_LEVEL", "INFO")
+			addEnv(t, u, "CUDA_VISIBLE_DEVICES", "1,2")
+		}, msgShareDevices},
+		{"another variable, VLLM_LOGGING_LEVEL", func(t *testing.T, u *unstructured.Unstructured) {
+			addEnv(t, u, "VLLM_LOGGING_LEVEL", "INFO")
+		}, ""},
+		{"a longer name, CUDA_VISIBLE_DEVICES_0", func(t *testing.T, u *unstructured.Unstructured) {
+			addEnv(t, u, "CUDA_VISIBLE_DEVICES_0", "0")
+		}, ""},
+		{"CUDA_VISIBLE_DEVICES on the deployment without its share", func(t *testing.T, u *unstructured.Unstructured) {
+			unset(u, "spec", "share")
+			addEnv(t, u, "CUDA_VISIBLE_DEVICES", "0")
+		}, ""},
+		asWritten,
+	})
+	t.Run("refuse CUDA_VISIBLE_DEVICES added by an update of a shared deployment", func(t *testing.T) {
+		got := createAndRead(t, newNamespace(t), sharedMDYAML, nil)
+		addEnv(t, got, "CUDA_VISIBLE_DEVICES", "0")
+		requireRefused(t, c.Update(bg(), got), msgShareDevices)
 	})
 }
 

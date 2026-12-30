@@ -85,6 +85,27 @@ type instance struct {
 	// flat layout. refused: a list-mode Instance whose namespace could not be made; it is reported and never runs.
 	own     *ownSpace
 	refused bool
+
+	// A shared device (shared.go; HBEP-259, phase 1). gpuIndex is the Instance's device as its first desired state
+	// named it (DesiredInstance.GPUIndex), nil when it named none; like the launch, a later desired state cannot
+	// change it, and deviceWarned says that one tried. imageDone: the image step of the staging for stageGen is
+	// over, built or failed. desiredNow: a list-mode Instance the newest desired state lists, so its build holds
+	// back the engines (buildPending). engineWaitWhy is why its worker's start last waited, "" when it did not.
+	// wait is what this loop pass holds it back for, which its report says (InstanceReport.Waiting): cleared at
+	// every pass of the list mode and set only where a wait holds it, so it never outlives the wait. buildRefused
+	// is why its current staging's image build was refused (refuseBuild), "" when it was not.
+	gpuIndex      *int32
+	deviceWarned  bool
+	imageDone     bool
+	desiredNow    bool
+	engineWaitWhy string
+	wait          agentapi.Wait
+	buildRefused  string
+
+	// desiredGen is the Instance generation the newest desired state gives a list-mode Instance it lists, recorded
+	// before any listed Instance runs (applyList): above stageGen, a whole-Instance restart (rung 2) is pending whose
+	// image is still to be staged, from the start of the pass, before runInstance has reset its staging.
+	desiredGen int64
 }
 
 // worker is one engine process of the Instance.
@@ -180,6 +201,13 @@ func (a *Agent) converge() {
 			a.log.Warn("malformed desired state ignored", "version", d.Version, "err", err)
 		}
 		return
+	}
+	// What each listed Instance waits for is found again in every pass that acts on a desired state, and set only where
+	// a wait holds it back (shared.go), so a report never carries a wait that ended, or one of an Instance no longer
+	// run. A desired state the agent does not act on (above) changes nothing, the waits included: what was held back
+	// stays held back and says so, as of the last pass that acted.
+	for _, in := range a.listed {
+		in.wait = agentapi.Wait{}
 	}
 	a.takeSettings(d.Settings)
 	serve := ""
@@ -302,6 +330,31 @@ func checkInstance(in agentapi.DesiredInstance, instances int) error {
 			}
 		}
 	}
+	// A named device and a share (HBEP-259, phase 1, The agent: Two kinds of failure): a device is one worker's one GPU,
+	// a share needs one and a device needs a share, and a launch with a share does not cap its engine itself, since the
+	// agent sets the cap. Any of these malformed refuses the whole desired state.
+	if in.GPUIndex != nil {
+		if *in.GPUIndex < 0 {
+			return fmt.Errorf("its device index %d is negative", *in.GPUIndex)
+		}
+		if n != 1 || in.Launch.GPUs != 1 {
+			return fmt.Errorf("it names device %d with %d workers of %d GPUs; a named device is one worker's one GPU", *in.GPUIndex, n, in.Launch.GPUs)
+		}
+	}
+	if sh := in.Launch.ShareBytes; sh < 0 {
+		return fmt.Errorf("its share %d bytes is negative", sh)
+	} else if sh > 0 {
+		if in.GPUIndex == nil {
+			return fmt.Errorf("it has a share of %d bytes and names no device", sh)
+		}
+		if a := setsOwnCap(in.Launch.Command); a != "" {
+			return fmt.Errorf("it has a share and its launch caps its engine itself (%q); the agent sets the cap", a)
+		}
+	} else if in.GPUIndex != nil {
+		// shareBytes 0, absent: a named device is a shared Instance's, so a device with no share is malformed, not an
+		// uncapped engine on one GPU (amended 2026-12-30).
+		return fmt.Errorf("it names device %d and has no share", *in.GPUIndex)
+	}
 	if c := in.Checks; c != nil && c.WarmUp != nil {
 		if t, most := c.WarmUp.TargetSessions, agentapi.MaxWorkerTargetSessions(instances); t < 1 || t > most {
 			if instances > 1 {
@@ -381,7 +434,12 @@ func (a *Agent) newInstance(i agentapi.DesiredInstance) *instance {
 	}
 	a.keys = append(a.keys, key)
 	a.log.Info("new Instance", "instance", i.Name, "uid", i.UID, "generation", i.Generation)
-	return &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
+	in := &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
+	if i.GPUIndex != nil {
+		idx := *i.GPUIndex
+		in.gpuIndex = &idx
+	}
+	return in
 }
 
 // runInstance converges one Instance the agent holds on its desired state.
@@ -389,6 +447,10 @@ func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 	if !in.launchWarned && !reflect.DeepEqual(in.launch, i.Launch) {
 		in.launchWarned = true
 		a.log.Warn("the desired state carries another launch for the same Instance; the original launch keeps running", "uid", in.uid)
+	}
+	if !in.deviceWarned && !sameDevice(in.gpuIndex, i.GPUIndex) {
+		in.deviceWarned = true
+		a.log.Warn("the desired state names another device for the same Instance; the original device is kept", "uid", in.uid)
 	}
 	in.keyStored = i.KeyStored
 	in.hubToken = i.HubToken
@@ -415,6 +477,7 @@ func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 		a.cancelStaging(in)
 		in.stageGen = i.Generation
 		in.staged = false
+		in.imageDone = false
 		in.staging = agentapi.Staging{}
 	}
 	if !in.staged {
@@ -430,7 +493,18 @@ func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 			return
 		}
 		if !in.stageRunning && in.staging.Phase != agentapi.StagingFailed {
-			a.startStaging(in)
+			// Image builds run one at a time (shared.go): a listed Instance waits while any build runs. A single-mode
+			// Instance, the only one, never waits.
+			if in.own != nil && len(a.building) > 0 {
+				in.staging = agentapi.Staging{Phase: agentapi.StagingInProgress, Message: msgBuildQueued, BuildPeakTmpBytes: in.buildPeak}
+				// Its wait names another Instance's image step only: its own cancelled one, still unwinding, is no
+				// co-tenant's.
+				if uid := a.otherBuilder(in.uid); uid != "" {
+					in.wait = buildWait(uid)
+				}
+			} else {
+				a.startStaging(in)
+			}
 		}
 		a.runChecks(in, i)
 		return
@@ -449,13 +523,16 @@ func (a *Agent) convergeWorkers(in *instance, i agentapi.DesiredInstance) {
 		w := in.find(dw.Name)
 		switch {
 		case w == nil:
-			in.workers = append(in.workers, a.startWorker(in, dw, i.Generation))
+			// A listed Instance's engine starts after every image, and alone on its device (shared.go).
+			if a.mayStartEngine(in) {
+				in.workers = append(in.workers, a.startWorker(in, dw, i.Generation))
+			}
 		case i.Generation > w.instGen || dw.Generation > w.generation:
 			if w.downAt.IsZero() {
 				w.downAt = a.clock()
 			}
 			a.terminate(w)
-			if !w.live() && a.restartReleased(in, w) {
+			if !w.live() && a.restartReleased(in, w) && a.mayStartEngine(in) {
 				if f := restartStartHook; f != nil {
 					f(w.name)
 				}
@@ -541,6 +618,14 @@ func (a *Agent) clock() time.Time {
 // restartStartHook, when set by a test, runs just before a restarted worker's new process starts.
 var restartStartHook func(worker string)
 
+// sameDevice reports whether two named devices are the same, or both unnamed.
+func sameDevice(a, b *int32) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 func desires(ws []agentapi.DesiredWorker, name string) bool {
 	for _, w := range ws {
 		if w.Name == name {
@@ -583,6 +668,11 @@ func (a *Agent) startStaging(in *instance) {
 	ctx, cancel := context.WithCancel(a.ctx)
 	in.stageCancel = cancel
 	in.stageRunning = true
+	in.imageDone = false
+	in.buildRefused = ""
+	// The image build runs from here until Stager.Image returns, whatever becomes of the staging meanwhile: a cancelled
+	// one's build still runs until Image sees the cancel (shared.go: builds one at a time).
+	a.building = append(a.building, in.uid)
 	in.staging = agentapi.Staging{Phase: agentapi.StagingInProgress, BuildPeakTmpBytes: in.buildPeak}
 	gen := in.stageGen
 	restage := gen > in.firstGen // a whole-Instance restart: rung 2
@@ -595,7 +685,7 @@ func (a *Agent) startStaging(in *instance) {
 	go func() {
 		defer a.wg.Done()
 		buildCtx := WithImageBuild(ctx, func(tmpDir string) {
-			a.announceBuild(ctx, in, current, msg, tmpDir)
+			a.announceBuild(ctx, in, current, restage, msg, tmpDir)
 		})
 		imgRes, err := a.o.Stager.Image(buildCtx, launch.Image, launch.ImageDigest, format)
 		// The build is over, written or failed: its message goes, and its
@@ -603,9 +693,11 @@ func (a *Agent) startStaging(in *instance) {
 		// review, Opus 3; Astra B4).
 		peak := imgRes.BuildPeakTmpBytes
 		a.post(func() {
+			a.buildEnded(in.uid)
 			if !current() {
 				return
 			}
+			in.imageDone = true
 			if in.staging.Message == msg {
 				in.staging.Message = ""
 			}
@@ -645,10 +737,24 @@ func (a *Agent) startStaging(in *instance) {
 // leaves its announcement delivered (PR #138 review, Astra B3). With the
 // endpoint unreachable it waits at most BuildReportTimeout, then lets the
 // build start.
-func (a *Agent) announceBuild(ctx context.Context, in *instance, current func() bool, msg, tmpDir string) {
+//
+// A whole-Instance restart's build (restage) beside a loaded co-tenant is
+// refused here, on the loop, before anything is announced (refuseBuild): the
+// staging's context is cancelled, so Image starts no build, and the staging
+// fails with the refusal's reason.
+func (a *Agent) announceBuild(ctx context.Context, in *instance, current func() bool, restage bool, msg, tmpDir string) {
 	seqc := make(chan uint64, 1)
 	a.post(func() {
 		if !current() {
+			close(seqc)
+			return
+		}
+		if why := a.refuseBuild(in, restage); why != "" {
+			a.log.Warn("image build refused", "uid", in.uid, "generation", in.stageGen, "why", why)
+			in.buildRefused = why
+			if in.stageCancel != nil {
+				in.stageCancel()
+			}
 			close(seqc)
 			return
 		}
@@ -685,7 +791,12 @@ func (a *Agent) stagingDone(in *instance, gen int64, img ImageResult, ck Checkpo
 		if img.BuildPeakTmpBytes > 0 {
 			in.buildPeak = img.BuildPeakTmpBytes
 		}
-		in.staging = agentapi.Staging{Phase: agentapi.StagingFailed, Message: agentapi.TruncateUTF8(err.Error(), agentapi.MaxMessageBytes), BuildPeakTmpBytes: in.buildPeak}
+		msg, reason := err.Error(), ""
+		if in.buildRefused != "" {
+			// The image build was refused (refuseBuild), and the cancel that stopped it is not the reason.
+			msg, reason = in.buildRefused, agentapi.StagingReasonBuildBesideLoadedCoTenant
+		}
+		in.staging = agentapi.Staging{Phase: agentapi.StagingFailed, Message: agentapi.TruncateUTF8(msg, agentapi.MaxMessageBytes), Reason: reason, BuildPeakTmpBytes: in.buildPeak}
 		return
 	}
 	if img.BuildPeakTmpBytes > 0 {
@@ -731,7 +842,7 @@ func (a *Agent) cancelStaging(in *instance) {
 		in.stageCancel()
 		in.stageCancel = nil
 	}
-	if in.stageRunning {
+	if in.stageRunning || (in.staging.Phase == agentapi.StagingInProgress && in.staging.Message == msgBuildQueued) {
 		in.stageRunning = false
 		in.staging = agentapi.Staging{}
 	}

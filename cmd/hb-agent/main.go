@@ -134,6 +134,10 @@ func run(args []string, getenv func(string) string, stderr io.Writer) int {
 		RestartCount: job.RestartCount,
 		AgentVersion: version,
 		Node:         agent.Hostname(),
+		// This build runs several Instances and shares a device safely (HBEP-259, phase 1, The agent: Shareable, and
+		// mixed versions): each listed Instance on its named device, each engine with a share capped at it, the
+		// images built one at a time before any engine, and the engines of one device started one at a time.
+		Instances: true,
 	}
 	if reg.CPUArch, err = agent.CPUArch(); err != nil {
 		log.Error("cannot read the CPU architecture", "err", err)

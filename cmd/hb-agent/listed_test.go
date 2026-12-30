@@ -76,11 +76,14 @@ func TestTheTransportServesEachListedInstance(t *testing.T) {
 	}
 }
 
-// B1's agent runs several Instances but does not say so when it registers (HBEP-259, phase 1, The agent: Shareable,
-// and mixed versions): the capability is declared by the build that also shares a device safely (PR B2), so until
-// then no controller lists several Instances for it. The registration the endpoint received carries the node and
-// the CPU architecture (the control), and not the capability.
-func TestTheAgentDoesNotDeclareTheInstancesCapability(t *testing.T) {
+// The agent declares the instances capability when it registers (HBEP-259, phase 1, The agent: Shareable, and mixed
+// versions), so a controller may list several Instances for it. B1's build ran several but did not declare it, since
+// two engines on one device could not yet share it safely; this build does (PR B2): it caps each engine that has a
+// share at it, builds the images one at a time before any engine starts, and starts the engines of one device one
+// at a time, each after the one before answers its health check. The registration the endpoint received carries
+// the node and the CPU architecture (the control: it is the agent's own registration), and the capability. Fails an
+// agent that leaves the capability out, which no controller would ever list several Instances for.
+func TestTheAgentDeclaresTheInstancesCapability(t *testing.T) {
 	root := shortRoot(t)
 	ep := startEndpoint(t, root)
 	j := newJob(t, root, agentapi.AgentConfig{
@@ -92,7 +95,7 @@ func TestTheAgentDoesNotDeclareTheInstancesCapability(t *testing.T) {
 	if len(regs) != 1 || regs[0].Request.Node == "" || regs[0].Request.CPUArch == "" {
 		t.Fatalf("the registrations %+v: want one with the node and the CPU architecture", regs)
 	}
-	if regs[0].Request.Instances {
-		t.Error("the agent declared the instances capability at registration; the build that shares a device (B2) declares it")
+	if !regs[0].Request.Instances {
+		t.Error("the agent did not declare the instances capability at registration; the build that caps and serialises its engines (B2) declares it")
 	}
 }

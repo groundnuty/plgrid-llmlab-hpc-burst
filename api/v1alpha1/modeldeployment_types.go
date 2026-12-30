@@ -302,6 +302,8 @@ type ProviderSelection struct {
 // amended 2026-12-29). Each rule below is a no-op without a share. The schema defaults of overAllocation (1) and
 // hedgeWidth (2) are applied before CEL, so a spec with a share that leaves either out is refused, never silently
 // hedged or over-allocated. A share's presence is fixed at creation, as servingWindow's is; its values may change.
+// A deployment with a share sets no CUDA_VISIBLE_DEVICES in its engine's env: the agent names the engine's device and
+// replaces any such value, the second line of defence (amended 2026-12-30).
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || has(self.source.served)",message="spec.share is for a served source only: a managed catalog entry runs no engine of ours to cap (HBEP-259, phase 1)"
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || (has(self.resources) && has(self.resources.cpusPerGpu) && has(self.resources.memPerGpu))",message="a deployment with spec.share sets spec.resources with both cpusPerGpu and memPerGpu: what its Instance needs inside the shared job (HBEP-259, phase 1)"
@@ -314,6 +316,7 @@ type ProviderSelection struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || !has(self.servingWindow)",message="a deployment with spec.share sets no servingWindow (HBEP-259, phase 1)"
 // +kubebuilder:validation:XValidation:rule="!has(self.share) || !has(self.retentionPolicy) || !has(self.retentionPolicy.releaseWhenUnusable) || !self.retentionPolicy.releaseWhenUnusable",message="a deployment with spec.share sets no retentionPolicy.releaseWhenUnusable (HBEP-259, phase 1)"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.share) == has(self.share)",message="spec.share can't be added to or removed from an existing deployment: create a new ModelDeployment, since an edit must not be able to cause an outage at the next drain (HBEP-259, phase 1)"
+// +kubebuilder:validation:XValidation:rule="!has(self.share) || !has(self.source.served) || !has(self.source.served.env) || !self.source.served.env.exists(e, e.name == 'CUDA_VISIBLE_DEVICES')",message="a deployment with spec.share sets no CUDA_VISIBLE_DEVICES in source.served.env: the framework names the device its engine sees (HBEP-259, phase 1)"
 type ModelDeploymentSpec struct {
 	// Model is the model name clients send. Names follow LLMLab's.
 	//

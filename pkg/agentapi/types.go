@@ -51,8 +51,12 @@ type RegisterRequest struct {
 	// agent that sends true says it runs several, and only then may the
 	// controller list several in its desired state. Absent, which is false,
 	// the agent runs today's single Instance, so an older agent's registration
-	// means what it always meant. No agent of this build sends it, since
-	// sharing is not enabled.
+	// means what it always meant. The agent of this build sends it: it runs
+	// each listed Instance on its named device (DesiredInstance.GPUIndex),
+	// caps each engine that has a share at it (Launch.ShareBytes), builds the
+	// images one at a time before any engine starts, and starts the engines of
+	// one device one at a time (HBEP-259, phase 1, The cap; Start order and
+	// builds).
 	Instances bool `json:"instances,omitempty"`
 }
 
@@ -173,6 +177,19 @@ type DesiredInstance struct {
 	// KeyStored says the controller has stored the Instance's key; until it
 	// is true, every report carries the key (InstanceReport.Key).
 	KeyStored bool `json:"keyStored,omitempty"`
+
+	// GPUIndex, when set, names the Instance's device (HBEP-259, phase 1, The
+	// agent: Devices): the GPU of that Index in the agent's registration
+	// (RegisterRequest.GPUs), as the share record's gpuIndex does. The
+	// engine sees that device alone (CUDA_VISIBLE_DEVICES set to the index,
+	// replacing the launch's value and the job's), and two Instances may name
+	// the same one: their engines then start one at a time, each after the one
+	// before it answers its health check. A named device is one worker's one
+	// GPU, and a device the agent did not register fails the worker's start.
+	// Like the launch, it is fixed by the Instance's first desired state.
+	// Absent, the engine sees the launch's CUDA_VISIBLE_DEVICES, else the
+	// job's, as before.
+	GPUIndex *int32 `json:"gpuIndex,omitempty"`
 }
 
 // DesiredWorker is one engine process of an Instance.
@@ -228,6 +245,19 @@ type Launch struct {
 	// MaxNumSeqs is the --max-num-seqs that Command passes, recorded for
 	// reading; the agent runs Command as it is.
 	MaxNumSeqs int32 `json:"maxNumSeqs,omitempty"`
+	// ShareBytes is the Instance's share of its device, in bytes: the GPU
+	// memory its engine may use (spec.share.gpuMemory; HBEP-259, phase 1, The
+	// cap). The agent caps the engine at it by adding
+	// --gpu-memory-utilization=<cap> to Command, the cap being ShareBytes ÷
+	// the device's memory as the agent registered it (GPU.MemoryMiB × 2^20),
+	// rounded down to four decimals: a figure the framework sets outside the
+	// serving spec, so no deployment-ID input. A share needs a named device
+	// (DesiredInstance.GPUIndex), one worker and one GPU, and a Command that
+	// sets no cap of its own (gpu-memory-utilization or
+	// kv-cache-memory-bytes); a cap that is not above 0 and at most 1 fails the
+	// worker's start. 0, absent, is an Instance without a share, whose Command
+	// runs as it is.
+	ShareBytes int64 `json:"shareBytes,omitempty"`
 }
 
 // EnvVar is one environment variable.
@@ -367,7 +397,57 @@ type InstanceReport struct {
 	// Checks are the results of the latest Checks, for its verification
 	// generation.
 	Checks *CheckResults `json:"checks,omitempty"`
+	// Waiting says that a listed Instance waits on another Instance of its
+	// Allocation, what for and on which (HBEP-259, phase 1, Start order and
+	// builds: A waiting Instance says why), so a wait is never a silent
+	// "staging done, no worker". Absent when it waits on none, and always in
+	// the single form, whose one Instance never waits.
+	Waiting *Wait `json:"waiting,omitempty"`
 }
+
+// Wait is what a listed Instance waits for, and on which other Instance
+// (InstanceReport.Waiting).
+type Wait struct {
+	// Reason is a CamelCase code for what it waits for, one of the Wait*
+	// constants of this package. The controller matches on it and never on
+	// Message, which is for people.
+	Reason string `json:"reason"`
+	// Instance is the UID of the Instance it waits on.
+	Instance string `json:"instance"`
+	// Message is free text, cut to MaxMessageBytes (TruncateUTF8).
+	Message string `json:"message,omitempty"`
+}
+
+// What a listed Instance waits for (Wait.Reason; HBEP-259, phase 1, Start
+// order and builds).
+const (
+	// WaitImageBuild: its staging waits for another Instance's image step to
+	// end, since images are built one at a time.
+	WaitImageBuild = "ImageBuild"
+	// WaitImage: its engine waits for another listed Instance's image to be
+	// staged, since every image is staged before any engine starts.
+	WaitImage = "Image"
+	// WaitFileList: its engine waits for another listed Instance's image,
+	// whose staging waits in turn for that Instance's file list
+	// (checks.verify.files), which its desired state does not carry yet.
+	WaitFileList = "FileList"
+	// WaitEngineStarting: its engine waits for another Instance's engine on
+	// its device to answer its health check, since the engines of one device
+	// start one at a time.
+	WaitEngineStarting = "EngineStarting"
+	// WaitEngineEnding: its engine waits for another Instance's engine on its
+	// device, which is ending (it crashed, its start failed or it was told to
+	// stop), to have its process group end.
+	WaitEngineEnding = "EngineEnding"
+)
+
+// StagingReasonBuildBesideLoadedCoTenant is Staging.Reason when the agent
+// refused the image build of a whole-Instance restart (HBEP-7's rung 2) of a
+// listed Instance, because another Instance's engine in the job is loaded:
+// started, and its process group not yet ended (HBEP-259, phase 1, Failures
+// and release: A restage that needs a build). No image is built beside a
+// loaded co-tenant; the controller takes the Instance to rung 3.
+const StagingReasonBuildBesideLoadedCoTenant = "BuildBesideLoadedCoTenant"
 
 // StagingPhase is the state of staging.
 type StagingPhase string
@@ -394,6 +474,10 @@ type Staging struct {
 	// ends OUT_OF_MEMORY, AllocationFailed) names the build (HBEP-4; PR #138
 	// review). It is cleared when the build ends.
 	Message string `json:"message,omitempty"`
+	// Reason is a CamelCase code for why a failed staging failed, when a
+	// constant names it (StagingReasonBuildBesideLoadedCoTenant), so the
+	// controller matches on it and never on Message; empty otherwise.
+	Reason string `json:"reason,omitempty"`
 	// BuildPeakTmpBytes is the peak use, in bytes, of the job's temporary
 	// directory while the agent built the Instance's image (a pull to a SIF
 	// or a sandbox build, on a cache miss). It is reported as soon as the
