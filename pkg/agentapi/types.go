@@ -46,6 +46,14 @@ type RegisterRequest struct {
 	CPUArch string `json:"cpuArch"`
 	// GPUs are the GPUs the job can use.
 	GPUs []GPU `json:"gpus,omitempty"`
+	// Instances is the capability to run several Instances at once (HBEP-259,
+	// phase 1, The agent: Shareable, and mixed versions; proposed name): an
+	// agent that sends true says it runs several, and only then may the
+	// controller list several in its desired state. Absent, which is false,
+	// the agent runs today's single Instance, so an older agent's registration
+	// means what it always meant. No agent of this build sends it, since
+	// sharing is not enabled.
+	Instances bool `json:"instances,omitempty"`
 }
 
 // GPU is one GPU the job can use.

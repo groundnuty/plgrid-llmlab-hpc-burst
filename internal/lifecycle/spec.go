@@ -77,6 +77,9 @@ func (u *unsupported) Error() string { return u.msg }
 
 func refuse(format string, a ...any) error { return &unsupported{msg: fmt.Sprintf(format, a...)} }
 
+// shareNotEnabled is the refusal of a deployment with spec.share until sharing is built (HBEP-259, phase 1).
+const shareNotEnabled = "sharing is not enabled in this build"
+
 // checkServed checks a served spec before provisioning (HBEP-7, Provisioning
 // and What the controller reads). Every error it returns is *unsupported.
 //
@@ -85,7 +88,15 @@ func refuse(format string, a ...any) error { return &unsupported{msg: fmt.Sprint
 // boolean of the engine image's own list (enginebooleans.go): admission refuses
 // a bad value on the seven first, so this refusal is what is left for the
 // rest, and for a repeated name and a "false" the image's list cannot place.
+//
+// A deployment with spec.share is refused first, before any other check can
+// name something else: sharing is not enabled in this build (HBEP-259, phase
+// 1), so a deployment that declares a share is never run unshared. Its
+// Allocations would be whole-GPU jobs and its engine uncapped.
 func checkServed(md *v1alpha1.ModelDeployment) (servedPlan, error) {
+	if md.Spec.Share != nil {
+		return servedPlan{}, refuse("%s", shareNotEnabled)
+	}
 	s := md.Spec.Source.Served
 	if s == nil {
 		return servedPlan{}, refuse("the deployment has no served source")

@@ -67,7 +67,9 @@ var neverStartedBound = map[string]struct {
 	"alpha-sano-model-inkling":  {notRunPending2h, false},
 	// The operator-commands row (#834): one job like the serve row, with no start wait.
 	"alpha-sano-operator-commands": {notRunPending2h, false},
-	"alpha-sano-handover":          {notRunPending2h, false},
+	// The serving-window row (#834): one job like the serve row, with no start wait.
+	"alpha-sano-serving-window": {notRunPending2h, false},
+	"alpha-sano-handover":       {notRunPending2h, false},
 	// The baseline row (issue #764): a row of one job like the Sano serve row, with no start wait.
 	"beta-sano-llmlab-baseline": {notRunPending2h, false},
 }
@@ -309,6 +311,7 @@ var cannotTellLine = map[string]string{
 	"alpha-sano-model-nanbeige":       "FAIL (exit status 1)",
 	"alpha-sano-model-inkling":        "FAIL (exit status 1)",
 	"alpha-sano-operator-commands":    "FAIL (exit status 1)",
+	"alpha-sano-serving-window":       "FAIL (exit status 1)",
 	"alpha-sano-handover":             "FAIL (exit status 1)",
 	"beta-sano-llmlab-baseline":       "FAIL (exit status 1)",
 }

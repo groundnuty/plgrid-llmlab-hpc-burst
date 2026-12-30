@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -57,8 +58,9 @@ const (
 )
 
 // ReferenceKey is what an expected-performance entry is matched on: one
-// serving spec's deployment ID, its declared capacity flags, and the
-// concurrent shape one worker ran (HBEP-4, Expected performance).
+// serving spec's deployment ID, its declared capacity flags, the concurrent
+// shape one worker ran, and for a shared Instance its share and co-tenancy
+// (HBEP-4, Expected performance; HBEP-259, phase 1).
 type ReferenceKey struct {
 	// DeploymentID is the display form of the deployment ID measured, 12
 	// lowercase hex characters (HBEP-3). It carries the class, the
@@ -81,6 +83,21 @@ type ReferenceKey struct {
 	// +kubebuilder:validation:XValidation:rule="'max-num-seqs' in self",message="capacityFlags always holds max-num-seqs (HBEP-4, Expected performance)"
 	// +kubebuilder:validation:XValidation:rule="self.all(k, size(k) >= 1 && size(k) <= 64)",message="a capacity flag's name is 1 to 64 characters (HBEP-4, Expected performance)"
 	CapacityFlags map[string]FlagValue `json:"capacityFlags"`
+
+	// Share is the GPU memory per GPU a shared Instance measured with (HBEP-259, phase 1; HBEP-4, Expected
+	// performance). Absent, the key is a whole GPU's. A key with a share matches only a shared Instance of that share
+	// and co-tenancy, compared as quantities, and a key without one only an unshared Instance.
+	//
+	// +optional
+	Share *ShareQuantity `json:"share,omitempty"`
+
+	// CoTenancy is the number of Instances on the measured Instance's GPU, itself included, when it ran with a share
+	// (HBEP-259, phase 1).
+	//
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16
+	CoTenancy *int32 `json:"coTenancy,omitempty"`
 
 	// Sessions is the number of requests one worker ran at once: a worker's
 	// share of the deployment's targetSessions (HBEP-7, Several workers).
@@ -105,6 +122,21 @@ type ReferenceKey struct {
 //
 // +kubebuilder:validation:MaxLength=64
 type FlagValue string
+
+// ShareQuantity is a GPU memory share in a reference key, written as a quantity such as "24Gi" (HBEP-259, phase 1).
+// It is a string of at most 32 characters, not a resource.Quantity: CEL sizes a resource.Quantity (an int-or-string)
+// at the request's whole size, so the profile's uniqueness rule, which compares the shares of 32 entries pairwise,
+// would exceed the API server's cost budget, as the qos list's bound records.
+//
+// +kubebuilder:validation:MinLength=1
+// +kubebuilder:validation:MaxLength=32
+// +kubebuilder:validation:XValidation:rule="isQuantity(self) && quantity(self).isGreaterThan(quantity('0'))",message="share is a positive quantity of GPU memory, such as 24Gi (HBEP-259, phase 1)"
+type ShareQuantity string
+
+// Quantity parses the share.
+func (s ShareQuantity) Quantity() (resource.Quantity, error) {
+	return resource.ParseQuantity(string(s))
+}
 
 // ExpectedPerformance is one reference measurement of one serving spec on one
 // class, which the lifecycle controller's throughput gate reads (beta; HBEP-4,

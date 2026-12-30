@@ -77,6 +77,10 @@ func TestEachStackRowsWorstCaseIsItsWaitsAddedUp(t *testing.T) {
 		// capped a minute before the deployment's first end, 106 - 15 - 1 = 90, when 2 h is asked. Its run's deadline is its wait and its budget, 150.
 		{"a model row on Sano, 30", rowOf(SanoModelNanbeigeName), 30, 11 + 30 + 106 + 5 + 1 + 6 + 5, 30 + 150, 11 + 5 + 1 + 6 + 5},
 		{"a model row on Sano, its wait capped a minute before the first end", rowOf(SanoModelInklingName), 120, 11 + 90 + 106 + 5 + 1 + 6 + 5, 120 + 150, 11 + 5 + 1 + 6 + 5},
+		// The serving-window row on Sano (#834; servingwindow.go): the wait in the queue, the 106-minute lease (the chats and the window's end, recorded, are
+		// before the drain start), then the 15-minute drain window, the 2-minute idle limit and 5 for the job to end, a can-submit of up to 10, the reopen's
+		// ten passes in up to 10 and a can-submit of up to 10, two catch-ups and 6 + 5 to close. Its run's deadline is its wait and its budget, 205.
+		{"the serving-window row on Sano, 30", rowOf(SanoServingWindowName), 30, 11 + 30 + 106 + 15 + 2 + 5 + 10 + 10 + 10 + 2 + 6 + 5, 30 + 205, 11 + 15 + 2 + 5 + 10 + 10 + 10 + 2 + 6 + 5},
 		// Row B on plgrid-now (issue #376): its start wait of 10, the predecessor's 21-minute lease and 5 for its job to be seen
 		// gone from the slot, 3 for the successor's Allocation and the successor's own start wait of 10, then 12 and 5 for it to
 		// be ready, 1 for the guard's last looks, the 7-minute drain window and 5 for the jobs to end once the deployment goes,

@@ -166,6 +166,13 @@ func (r Row) WorstCase(pendingMax time.Duration) time.Duration {
 		// Allocation, and EndMargin), the after-end can-submit, the endTime edit's passes (OperatorPassesWait) and the last can-submit are past the
 		// job, each its own term; one catch-up (the Allocations' and Instances', after the passes), then Close.
 		return StartupWait + first + r.Lease + dw + tm.IdleLimit + EndMargin + 2*OperatorCommandTimeout + OperatorPassesWait + stack.CatchUpWorstCase + closing
+	case SanoServingWindowName:
+		// The serving-window row (servingwindow.go): the chats and the window's end, recorded, are steps before the drain start, which the lease covers
+		// (the window ends ServingWindowLength after ready, before its latestEnd); then the job's end (a drain window, the idle limit after which
+		// retention releases the emptied Allocation, and EndMargin), the can-submit after it, the reopen's passes (OperatorPassesWait) and the
+		// can-submit after them are past the job, each its own term; two catch-ups (the reopen's, after its passes, and the run's count at the end),
+		// then Close.
+		return StartupWait + first + r.Lease + dw + tm.IdleLimit + EndMargin + 2*OperatorCommandTimeout + OperatorPassesWait + 2*stack.CatchUpWorstCase + closing
 	case "alpha-athena-now-serve", SanoServeName:
 		return StartupWait + first + (r.Lease - dw) + stack.WaitDeadline + dw + EndMargin + 2*stack.CatchUpWorstCase + closing
 	case BetaBaselineName, BetaAthenaBaselineName:

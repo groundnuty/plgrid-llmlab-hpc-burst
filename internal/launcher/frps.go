@@ -46,8 +46,9 @@ func FrpsDir(h agentapi.Host) string { return filepath.Join(h.StateDir, agentapi
 // FrpsConfigFile is <state>/frps/frps.toml, mode 600: it holds the web server's password.
 func FrpsConfigFile(h agentapi.Host) string { return filepath.Join(FrpsDir(h), "frps.toml") }
 
-// FrpsLogFile is <state>/logs/frps.log, next to k3s's log. frps writes it through log.to, and its
-// standard output and error go to the same file.
+// FrpsLogFile is <state>/logs/frps.log, next to k3s's log. frps logs to its standard output
+// (log.to = "console"), and the supervisor appends its standard output and error to this file, which
+// the launcher rotates with its other process logs (HBEP-6, frps on the control-plane host; HBEP-11).
 func FrpsLogFile(h agentapi.Host) string {
 	return filepath.Join(layout{dir: h.StateDir}.logDir(), "frps.log")
 }
@@ -97,26 +98,26 @@ func checkFrontPluginAddr(frontAddr string) error {
 }
 
 // frpsShape is what sets the bulk path's second frps apart from the first in its configuration
-// (beta; HBEP-6, The bulk path): its three loopback ports, its log, the paths it posts to on the
-// two plugins, and tcpMux off. Everything else is the first's, byte for byte.
+// (beta; HBEP-6, The bulk path): its three loopback ports, the paths it posts to on the two plugins,
+// and tcpMux off. Everything else is the first's, byte for byte. Both log to their standard output,
+// which the supervisor appends to each one's own log (frps.log, frps-bulk.log).
 type frpsShape struct {
 	bind, mux, web        int
-	log                   string
 	pluginPath, frontPath string
 	muxOff                bool
 }
 
-// tokenFrpsShape is the first frps's: base+9 to base+11, frps.log, the plugins' first paths, and
-// frp's default tcpMux.
+// tokenFrpsShape is the first frps's: base+9 to base+11, the plugins' first paths, and frp's default
+// tcpMux.
 func tokenFrpsShape(h agentapi.Host) frpsShape {
-	return frpsShape{bind: h.FrpsBindPort(), mux: h.FrpsTCPMuxPort(), web: h.FrpsWebPort(), log: FrpsLogFile(h),
+	return frpsShape{bind: h.FrpsBindPort(), mux: h.FrpsTCPMuxPort(), web: h.FrpsWebPort(),
 		pluginPath: agentapi.FrpsPluginPath, frontPath: agentapi.FrontFrpsPluginPath}
 }
 
-// bulkFrpsShape is the bulk path's frps: base+13 to base+15, frps-bulk.log, the plugins' bulk
-// paths, and transport.tcpMux = false (HBEP-6, The bulk path).
+// bulkFrpsShape is the bulk path's frps: base+13 to base+15, the plugins' bulk paths, and
+// transport.tcpMux = false (HBEP-6, The bulk path).
 func bulkFrpsShape(h agentapi.Host) frpsShape {
-	return frpsShape{bind: h.FrpsBulkBindPort(), mux: h.FrpsBulkTCPMuxPort(), web: h.FrpsBulkWebPort(), log: FrpsBulkLogFile(h),
+	return frpsShape{bind: h.FrpsBulkBindPort(), mux: h.FrpsBulkTCPMuxPort(), web: h.FrpsBulkWebPort(),
 		pluginPath: agentapi.FrpsBulkPluginPath, frontPath: agentapi.FrontFrpsBulkPluginPath, muxOff: true}
 }
 
@@ -160,7 +161,11 @@ func renderFrps(h agentapi.Host, s frpsShape, webPassword, frontAddr string) (st
 	w("webServer.port = %d", s.web)
 	w("webServer.user = %q", agentapi.FrpsWebUser)
 	w("webServer.password = %q", webPassword)
-	w("log.to = %q", s.log)
+	w("# Logs go to frps's standard output, which the launcher appends to its log and rotates by copying and")
+	w("# truncating (HBEP-6, amended 2026-12-29). frp's own log.to file is renamed at local midnight under the")
+	w("# launcher's descriptor, so it is never used.")
+	w(`log.to = "console"`)
+	w("log.disablePrintColor = true")
 	if s.muxOff {
 		w("# The bulk path's frps (beta): every connection on its own, with no multiplexed session, so a large")
 		w("# reply holds no other connection back. S1's heartbeat set is written all the same, since with")

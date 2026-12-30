@@ -79,6 +79,10 @@ esac
 
 // stubSbatch: --test-only answers with a seeded line on stderr, as sbatch does. A
 // submit queues job 7001 and writes the log and record a finished job leaves.
+// --test-only's start is the fixed 2030-01-01T00:00:00, unless STUB_TESTONLY_START_IN=<seconds> says it is that long from the stub's own now:
+// then it is printed as real sbatch prints a time, in SLURM_TIME_FORMAT (epoch seconds for %s) or, without it, as YYYY-MM-DDTHH:MM:SS
+// in the scheduler's local time with no zone marker. STUB_SLURM_TZ is that zone, a POSIX TZ string (UTC offsets need no tz database), and
+// it may differ from the zone of the shell that runs the script; STUB_TESTONLY_IGNORES_FORMAT=1 is a site that ignores SLURM_TIME_FORMAT.
 // STUB_JOB_STATES is the list of states squeue shows (UNREADABLE: that read fails); STUB_JOB_FOREVER=<state>
 // keeps the job in one state; STUB_FOREIGN=1 queues another hb- job in another partition.
 const stubSbatch = `#!/bin/bash
@@ -87,7 +91,14 @@ case " $* " in
   *" --test-only "*)
     echo "sbatch test-only" >> "$STUB_STATE/events"
     if [ -n "${STUB_TESTONLY_REJECT:-}" ]; then echo "sbatch: error: Batch job submission failed: Requested node configuration is not available (account SEEDACCT, seedhost01)" >&2; exit 1; fi
-    echo "sbatch: Job 424242 to start at 2030-01-01T00:00:00 using 4 processors on nodes seedhost01 in partition p [account SEEDACCT] see https://seed.example/x?token=SEEDTOKEN" >&2
+    start=2030-01-01T00:00:00
+    if [ -n "${STUB_TESTONLY_START_IN:-}" ]; then
+      [ -z "${STUB_SLURM_TZ:-}" ] || export TZ=$STUB_SLURM_TZ
+      tf=${SLURM_TIME_FORMAT:-%FT%T}
+      [ -z "${STUB_TESTONLY_IGNORES_FORMAT:-}" ] || tf=%FT%T
+      start=$(date -d "@$(( $(date +%s) + STUB_TESTONLY_START_IN ))" +"$tf")
+    fi
+    echo "sbatch: Job 424242 to start at $start using 4 processors on nodes seedhost01 in partition p [account SEEDACCT] see https://seed.example/x?token=SEEDTOKEN" >&2
     exit 0 ;;
 esac
 echo "sbatch submit" >> "$STUB_STATE/events"

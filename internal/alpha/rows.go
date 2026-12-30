@@ -250,6 +250,9 @@ type Row struct {
 	KeepMaxModelLen bool
 	// ImageCheck says the row's flow sends two images, one red and one blue, and judges the answers by their colours (sanomodel.go): a model that takes images.
 	ImageCheck bool
+	// ServingWindow is the served ModelDeployment's spec.servingWindow (HBEP-7, The one-off serving window), zero for the rows that set none: the
+	// serving-window row's (servingwindow.go), whose deployment is then created with no spec.endTime (endTimeAtCreate).
+	ServingWindow time.Duration
 }
 
 // DefaultDeployment is the example ModelDeployment a row with no Deployment of its own serves.
@@ -381,18 +384,21 @@ type DeploymentSpec struct {
 	MaxRequestDuration time.Duration `json:"maxRequestDuration"`
 	ReleaseWhenIdle    bool          `json:"releaseWhenIdle"`
 	IdleLimit          time.Duration `json:"idleLimit"`
+	// ServingWindow is spec.servingWindow, zero when the deployment sets none (Row.ServingWindow).
+	ServingWindow time.Duration `json:"servingWindow,omitempty"`
 }
 
 // Plan is the deployment the row's scenario must apply: the row's Provider alone,
 // the shortest lease, the 5-minute request deadline, and for the no-overlap rows
 // (Row.ReleaseWhenIdle) ReleaseWhenIdle with a short idle limit
-// (HBEP-7, Handover).
+// (HBEP-7, Handover), and the row's servingWindow (Row.ServingWindow).
 func (r Row) Plan() DeploymentSpec {
 	tm := r.Clock()
 	d := DeploymentSpec{Providers: []ProviderRef{{Name: r.Cluster, Cluster: r.Cluster}}, LeaseLimit: r.Lease, MaxRequestDuration: tm.MaxRequestDuration}
 	if r.ReleaseWhenIdle {
 		d.ReleaseWhenIdle, d.IdleLimit = true, tm.IdleLimit
 	}
+	d.ServingWindow = r.ServingWindow
 	return d
 }
 
@@ -424,6 +430,8 @@ var rows = []Row{
 	SanoModelInklingRow(), // a model row is one constructor, one line here and one in SanoModelRows (sanomodel.go)
 	// The operator-commands row of alpha.5's gate (opcmd.go; #834): check, can-submit and end --now on Sano's shared login, beside another stack's jobs.
 	SanoOperatorCommandsRow(),
+	// The serving-window row (servingwindow.go; #834): a ten-minute spec.servingWindow on Sano, its end where the window puts it and final.
+	SanoServingWindowRow(),
 	// The baseline row of HBEP-764's item 4 (baseline.go): Qwen3-VL-8B on Sano with LLMLab attached as HBEP-5's overflow, on today's code with no Workload.
 	BaselineRow(),
 	// Its Athena twin (baseline.go): the same flow on plgrid-now under profiles/athena-now.yaml, at the Athena cap.

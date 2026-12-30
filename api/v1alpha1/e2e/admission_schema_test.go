@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/utils/ptr"
 
@@ -104,14 +105,25 @@ var specChangeFixtures = map[string]func(*v1alpha1.ModelDeployment){
 	// one-off serving window). Its presence is fixed at creation, so the deployment is created with one
 	// (specCreateSetups) and the change is of its value.
 	"servingWindow": func(md *v1alpha1.ModelDeployment) { md.Spec.ServingWindow = ptr.To(v1alpha1.Duration("1h")) },
+	// A GPU share decides what a deployment's Instance holds on a shared GPU (HBEP-259, phase 1), capacity the guard
+	// keeps from agents as it keeps the host share. A share's rules hold only on a deployment created with them
+	// (specCreateSetups), and the change is of its value.
+	"share": func(md *v1alpha1.ModelDeployment) { md.Spec.Share.GPUMemory = resource.MustParse("32Gi") },
 }
 
 // specCreateSetups prepare the deployment a change fixture needs, when the CRD allows the change only on such a
-// deployment: servingWindow's value changes only on a deployment created with one, which has instances 0 or 1.
+// deployment: servingWindow's value changes only on a deployment created with one, which has instances 0 or 1; a
+// share only on a deployment that keeps phase 1's rules for one (HBEP-259).
 var specCreateSetups = map[string]func(*v1alpha1.ModelDeployment){
 	"servingWindow": func(md *v1alpha1.ModelDeployment) {
 		md.Spec.Instances = 1
 		md.Spec.ServingWindow = ptr.To(v1alpha1.Duration("10h"))
+	},
+	"share": func(md *v1alpha1.ModelDeployment) {
+		md.Spec.Instances = 1
+		md.Spec.HedgeWidth, md.Spec.OverAllocation = ptr.To[int32](1), ptr.To[int32](0)
+		md.Spec.Resources = &v1alpha1.HostShare{CPUsPerGPU: ptr.To[int32](4), MemPerGPU: ptr.To(resource.MustParse("60Gi"))}
+		md.Spec.Share = &v1alpha1.GPUShare{GPUMemory: resource.MustParse("24Gi")}
 	},
 }
 

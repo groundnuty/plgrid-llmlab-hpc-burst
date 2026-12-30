@@ -312,9 +312,14 @@ func (r *liveRun) opEditEndTime(ctx context.Context) EditObs {
 	return e
 }
 
-// opRaised reads the controller's /metrics (127.0.0.1, its block's metrics port) for the lifecycle controller's EndTimeIgnored raises and its
-// process's start time (RaisedOf).
+// opRaised reads the controller's /metrics for the lifecycle controller's EndTimeIgnored raises and its process's start time (lifecycleRaised).
 func (r *liveRun) opRaised() (count, start float64, err error) {
+	return r.lifecycleRaised(v1alpha1.ReasonEndTimeIgnored)
+}
+
+// lifecycleRaised reads the controller's /metrics (127.0.0.1, its block's metrics port) for the lifecycle controller's raises of one reason and
+// its process's start time (RaisedOf).
+func (r *liveRun) lifecycleRaised(reason string) (count, start float64, err error) {
 	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", r.h.Ports.Base+agentapi.ControllerMetricsPortOffset)
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
 	if err != nil {
@@ -330,7 +335,7 @@ func (r *liveRun) opRaised() (count, start float64, err error) {
 		r.t.Logf("the controller's metrics could not be read: %v", err)
 		return 0, 0, err
 	}
-	return RaisedOf(body, eventcount.ControllerLifecycle, v1alpha1.ReasonEndTimeIgnored, eventcount.LifecycleCollectors)
+	return RaisedOf(body, eventcount.ControllerLifecycle, reason, eventcount.LifecycleCollectors)
 }
 
 // opSeen are the UIDs of the run's Allocations and Instances, sorted: what the API lists now and everything the watch has seen of them.
@@ -396,11 +401,15 @@ func queueNames(lists ...[]QueueJob) []string {
 	return out
 }
 
-// opIgnored counts the deployment's EndTimeIgnored Event objects (events.k8s.io, as the lifecycle's recorder writes them, read as the other rows read
-// their events: stack.Events). A repeat is folded into one object's series only minutes later, so the count of raises is the counter's (opRaised).
-func (r *liveRun) opIgnored() (objects int) {
+// opIgnored counts the deployment's EndTimeIgnored Event objects (deploymentEvents).
+func (r *liveRun) opIgnored() (objects int) { return r.deploymentEvents(v1alpha1.ReasonEndTimeIgnored) }
+
+// deploymentEvents counts the run's deployment's Event objects of one reason (events.k8s.io, as the lifecycle's recorder writes them, read as the
+// other rows read their events: stack.Events). A repeat is folded into one object's series only minutes later, so the count of raises is the
+// counter's (lifecycleRaised).
+func (r *liveRun) deploymentEvents(reason string) (objects int) {
 	for _, ev := range stack.Events(r.t, r.c) {
-		if ev.Reason == v1alpha1.ReasonEndTimeIgnored && ev.Regarding.Kind == "ModelDeployment" && ev.Regarding.Name == r.w.md.Name &&
+		if ev.Reason == reason && ev.Regarding.Kind == "ModelDeployment" && ev.Regarding.Name == r.w.md.Name &&
 			ev.Regarding.Namespace == r.w.md.Namespace {
 			objects++
 		}

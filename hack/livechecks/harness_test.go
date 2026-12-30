@@ -564,5 +564,5 @@ func lines(s string) []string {
 // by default (the one that has run there; their profile lists it alone, issue #735). The script takes direct mode for the Sano rows too, and sano_test.go
 // runs them in it with exactMode.
 func hostDialedOnly(row string) bool {
-	return row == "beta-athena-now-keeper" || row == "beta-athena-now-bulk" || row == "alpha-sano-serve" || row == "alpha-sano-model-nanbeige" || row == "alpha-sano-model-inkling" || row == "alpha-sano-operator-commands" || row == "alpha-sano-handover" || row == "beta-sano-llmlab-baseline" || row == "beta-athena-now-llmlab-baseline"
+	return row == "beta-athena-now-keeper" || row == "beta-athena-now-bulk" || row == "alpha-sano-serve" || row == "alpha-sano-model-nanbeige" || row == "alpha-sano-model-inkling" || row == "alpha-sano-operator-commands" || row == "alpha-sano-serving-window" || row == "alpha-sano-handover" || row == "beta-sano-llmlab-baseline" || row == "beta-athena-now-llmlab-baseline"
 }

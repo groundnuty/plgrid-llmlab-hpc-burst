@@ -3,6 +3,7 @@ package launcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -86,6 +87,14 @@ type EntryHealth struct {
 	// their reloads, never a key or an ID. Nil for every other process, and for a front whose /healthz
 	// did not answer 200 or stated none.
 	Keys *FrontKeys `json:"keys,omitempty"`
+	// KeysNote is KeysNotReported for a front whose /healthz answered 200 with no keys member, as a front
+	// built before v0.1.0-alpha.6 answers, on a host that a launcher from before then last started; it is
+	// shown and is never a reason. Empty for every other process, for a front that states its keys, and when
+	// checkFrontClient did not judge them.
+	KeysNote string `json:"keys_note,omitempty"`
+	// healthzNotJSON is set for a front whose /healthz answered 200 with a body that is not JSON (cut at the
+	// read limit, or not JSON at all): its keys could not be read, which says nothing of its build.
+	healthzNotJSON bool
 	// ClientProbe is the keyless probe of the front's client port (HBEP-11; checkFrontClient); nil for
 	// every other process, and when status was given no reader of the front's configuration.
 	ClientProbe *ClientProbe `json:"client_probe,omitempty"`
@@ -111,13 +120,42 @@ type ClientProbe struct {
 // usage sink (the science agent's ruling of 29 Dec 2026; HBEP-11).
 const DegradedKeysRejected = "the keys file on disk was rejected, the front serves its last good set, and a restart would fail until it is fixed"
 
+// KeysNotReported is EntryHealth.KeysNote for a front whose /healthz answered 200 with no keys member: a front
+// built before v0.1.0-alpha.6 has none, and serves its keys all the same. It is not a health problem: the host
+// stays healthy and status exits 0, so that upgrade's health check, made before anything stops, takes a host
+// that still runs such a front (the science agent's rulings of 30 Dec 2026, #145). The running front's release
+// is in neither its /healthz nor the record, so the leniency is judged by the launcher that last started the
+// host (startKeptFrontDigest): one from before v0.1.0-alpha.6 kept no build digests, and its release's front
+// has no keys member. A host whose last start kept the front's digest keeps the old reason, and so does one whose
+// last-up.json is there but can't be read, which says nothing of the launcher that wrote it.
+const KeysNotReported = "keys not reported (a front built before v0.1.0-alpha.6)"
+
+// startKeptFrontDigest says whether the host's last successful start kept the front's digest in last-up.json
+// (schema 2): a launcher from v0.1.0-alpha.6 on, whose release's front states its keys (the digests came after
+// the keys member, #834). No file, schema 1 and a file whose start could not read the digests all say no, so a
+// host that an older launcher started is never refused for a missing keys member. A file that is there but can't
+// be read or parsed is its error: it doesn't say which launcher wrote it, so the caller keeps the old reason (the
+// science agent's note on #925; amended 2026-12-30).
+func startKeptFrontDigest(l layout) (bool, error) {
+	lu, err := l.readLastUp()
+	switch {
+	case errors.Is(err, ErrNoLastUp):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return lu.Builds != nil && lu.Builds.Front != "", nil
+}
+
 // checkFrontClient judges the front's client keys from its /healthz and probes its client port with no key
 // (HBEP-11, the launcher; #834, amended 2026-12-29), when the command gave the reader of the front's
 // configuration and a front is configured. Both run only while the front's supervised process runs and has
-// answered /healthz; otherwise the front's existing reason stands. A keys member that is missing, or with a
-// count below 1, is unhealthy; a lastError with a set in force is degraded; the probe's 401 is healthy, and
-// any other answer, or none, is unhealthy. Status holds no client key: a keyed request is hpcburst check's.
-func checkFrontClient(st *State, rep *StatusReport, clientAddr func(string) (string, error), bad func(string, ...any)) {
+// answered /healthz; otherwise the front's existing reason stands. A keys member with a count below 1 is
+// unhealthy, and so is a body that is not JSON; a JSON body with no keys member is KeysNotReported, shown and
+// not a reason, unless the host's last start kept the front's digest or its last-up.json is there but can't be
+// read (amended 2026-12-30); a lastError with a set in force is degraded; the probe's 401 is healthy, and any
+// other answer, or none, is unhealthy. Status holds no client key: a keyed request is hpcburst check's.
+func checkFrontClient(l layout, st *State, rep *StatusReport, clientAddr func(string) (string, error), bad func(string, ...any)) {
 	if clientAddr == nil || st.FrontRun == nil {
 		return
 	}
@@ -137,8 +175,17 @@ func checkFrontClient(st *State, rep *StatusReport, clientAddr func(string) (str
 		return
 	}
 	switch k := eh.Keys; {
+	case k == nil && eh.healthzNotJSON:
+		bad("front: its /healthz answered with a body that is not JSON, so its client keys could not be read")
 	case k == nil:
-		bad("front: its /healthz states no client keys (no keys member)")
+		switch kept, err := startKeptFrontDigest(l); {
+		case err != nil:
+			bad("front: its /healthz states no client keys (no keys member), and %s, which would say whether a launcher from before v0.1.0-alpha.6 last started the host, can't be read: %v", LastUpFileName, err)
+		case kept:
+			bad("front: its /healthz states no client keys (no keys member), though the host's last start kept the front's digest in %s, as a launcher from v0.1.0-alpha.6 on does, whose front states them", LastUpFileName)
+		default:
+			eh.KeysNote = KeysNotReported
+		}
 	case k.Count < 1:
 		bad("front: its /healthz says %d client keys are in force", k.Count)
 	case k.LastError != "":
@@ -381,7 +428,7 @@ func checkEntry(sup *procHandle, supPID int, e EntryRecord) (EntryHealth, []stri
 	if ok {
 		if e.Name == frontEntryName {
 			eh.UsageLog, eh.UsageBehindSince = usageLogOf(body)
-			eh.Keys = frontKeysOf(body)
+			eh.Keys, eh.healthzNotJSON = frontKeysOf(body), !json.Valid(body)
 		}
 		// A failing usage sink is stated, never counted against health: the front keeps serving.
 		switch eh.UsageState = usageStateOf(body); {

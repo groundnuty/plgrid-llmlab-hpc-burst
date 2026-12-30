@@ -113,6 +113,8 @@ type Steps interface {
 	ModelServe(ctx context.Context, p Plan) (ModelServeObs, error)
 	// OperatorCommands is the operator-commands row on Sano (#834; opcmd.go). Beside what it saw it may return ErrNotStarted.
 	OperatorCommands(ctx context.Context, p Plan) (OperatorObs, error)
+	// ServingWindow is the serving-window row on Sano (#834; servingwindow.go). Beside what it saw it may return ErrNotStarted.
+	ServingWindow(ctx context.Context, p Plan) (ServingWindowObs, error)
 	// NowNoOverlap is row B on plgrid-now (issue #376; nownooverlap.go). Beside what it saw it may return ErrSlotTaken
 	// or ErrSecondNotStarted, which leave the predecessor's part to judge.
 	NowNoOverlap(ctx context.Context, p Plan) (NowNoOverlapObs, error)

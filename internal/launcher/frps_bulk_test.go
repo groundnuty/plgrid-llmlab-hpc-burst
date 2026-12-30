@@ -22,11 +22,12 @@ import (
 )
 
 // The first frps's configuration as main rendered it before the bulk path (#448), comments and
-// all, for frpsTestHost and testWebPassword, without and with the front's plugin. The bulk path
-// gave the renderer a shape; the first frps's rendering must not change by a byte.
+// all, for frpsTestHost and testWebPassword, without and with the front's plugin, with the one change
+// made since: frps logs to its standard output (HBEP-6, amended 2026-12-29; #834), where it named its
+// log file. The bulk path gave the renderer a shape; the first frps's rendering must not change by a byte.
 const (
-	firstFrpsConfigBeforeBulk          = "# Written by hpcburst at every start (HBEP-6). It holds the web password: mode 600, never edited by hand.\n# Loopback only: bindAddr defaults to every interface, and proxyBindAddr follows it.\nbindAddr = \"127.0.0.1\"\nbindPort = 29253\nproxyBindAddr = \"127.0.0.1\"\ntcpmuxHTTPConnectPort = 29254\n# Every other listener stays off. Port 0 is frp's default; it is written so a new default cannot turn one on.\nkcpBindPort = 0\nquicBindPort = 0\nvhostHTTPPort = 0\nvhostHTTPSPort = 0\nsshTunnelGateway.bindPort = 0\n# Token authentication with no token: frps's own check passes every login, and the plugin is the gate.\nauth.method = \"token\"\nwebServer.addr = \"127.0.0.1\"\nwebServer.port = 29255\nwebServer.user = \"hpcburst\"\nwebServer.password = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nlog.to = \"/var/lib/hb-state/logs/frps.log\"\ntransport.tcpMuxKeepaliveInterval = 10\ntransport.heartbeatTimeout = 25\ntransport.tcpKeepalive = 30\n\n[[httpPlugins]]\nname = \"hpcburst\"\naddr = \"127.0.0.1:29252\"\npath = \"/frp/v1/handler\"\nops = [\"Login\", \"NewProxy\", \"CloseProxy\"]\n"
-	firstFrpsConfigWithFrontBeforeBulk = "# Written by hpcburst at every start (HBEP-6). It holds the web password: mode 600, never edited by hand.\n# Loopback only: bindAddr defaults to every interface, and proxyBindAddr follows it.\nbindAddr = \"127.0.0.1\"\nbindPort = 29253\nproxyBindAddr = \"127.0.0.1\"\ntcpmuxHTTPConnectPort = 29254\n# Every other listener stays off. Port 0 is frp's default; it is written so a new default cannot turn one on.\nkcpBindPort = 0\nquicBindPort = 0\nvhostHTTPPort = 0\nvhostHTTPSPort = 0\nsshTunnelGateway.bindPort = 0\n# Token authentication with no token: frps's own check passes every login, and the plugin is the gate.\nauth.method = \"token\"\nwebServer.addr = \"127.0.0.1\"\nwebServer.port = 29255\nwebServer.user = \"hpcburst\"\nwebServer.password = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nlog.to = \"/var/lib/hb-state/logs/frps.log\"\ntransport.tcpMuxKeepaliveInterval = 10\ntransport.heartbeatTimeout = 25\ntransport.tcpKeepalive = 30\n\n[[httpPlugins]]\nname = \"hpcburst\"\naddr = \"127.0.0.1:29252\"\npath = \"/frp/v1/handler\"\nops = [\"Login\", \"NewProxy\", \"CloseProxy\"]\n\n# The front's plugin, after the controller's: frps stops at the first refusal, so the front hears only admitted\n# proxies, and registers a proxy only once the front has stopped routing to its UID (HBEP-6, Admission).\n[[httpPlugins]]\nname = \"hpcburst-front\"\naddr = \"127.0.0.1:29248\"\npath = \"/frp/v1/front\"\nops = [\"NewProxy\", \"CloseProxy\"]\n"
+	firstFrpsConfigBeforeBulk          = "# Written by hpcburst at every start (HBEP-6). It holds the web password: mode 600, never edited by hand.\n# Loopback only: bindAddr defaults to every interface, and proxyBindAddr follows it.\nbindAddr = \"127.0.0.1\"\nbindPort = 29253\nproxyBindAddr = \"127.0.0.1\"\ntcpmuxHTTPConnectPort = 29254\n# Every other listener stays off. Port 0 is frp's default; it is written so a new default cannot turn one on.\nkcpBindPort = 0\nquicBindPort = 0\nvhostHTTPPort = 0\nvhostHTTPSPort = 0\nsshTunnelGateway.bindPort = 0\n# Token authentication with no token: frps's own check passes every login, and the plugin is the gate.\nauth.method = \"token\"\nwebServer.addr = \"127.0.0.1\"\nwebServer.port = 29255\nwebServer.user = \"hpcburst\"\nwebServer.password = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n# Logs go to frps's standard output, which the launcher appends to its log and rotates by copying and\n# truncating (HBEP-6, amended 2026-12-29). frp's own log.to file is renamed at local midnight under the\n# launcher's descriptor, so it is never used.\nlog.to = \"console\"\nlog.disablePrintColor = true\ntransport.tcpMuxKeepaliveInterval = 10\ntransport.heartbeatTimeout = 25\ntransport.tcpKeepalive = 30\n\n[[httpPlugins]]\nname = \"hpcburst\"\naddr = \"127.0.0.1:29252\"\npath = \"/frp/v1/handler\"\nops = [\"Login\", \"NewProxy\", \"CloseProxy\"]\n"
+	firstFrpsConfigWithFrontBeforeBulk = "# Written by hpcburst at every start (HBEP-6). It holds the web password: mode 600, never edited by hand.\n# Loopback only: bindAddr defaults to every interface, and proxyBindAddr follows it.\nbindAddr = \"127.0.0.1\"\nbindPort = 29253\nproxyBindAddr = \"127.0.0.1\"\ntcpmuxHTTPConnectPort = 29254\n# Every other listener stays off. Port 0 is frp's default; it is written so a new default cannot turn one on.\nkcpBindPort = 0\nquicBindPort = 0\nvhostHTTPPort = 0\nvhostHTTPSPort = 0\nsshTunnelGateway.bindPort = 0\n# Token authentication with no token: frps's own check passes every login, and the plugin is the gate.\nauth.method = \"token\"\nwebServer.addr = \"127.0.0.1\"\nwebServer.port = 29255\nwebServer.user = \"hpcburst\"\nwebServer.password = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n# Logs go to frps's standard output, which the launcher appends to its log and rotates by copying and\n# truncating (HBEP-6, amended 2026-12-29). frp's own log.to file is renamed at local midnight under the\n# launcher's descriptor, so it is never used.\nlog.to = \"console\"\nlog.disablePrintColor = true\ntransport.tcpMuxKeepaliveInterval = 10\ntransport.heartbeatTimeout = 25\ntransport.tcpKeepalive = 30\n\n[[httpPlugins]]\nname = \"hpcburst\"\naddr = \"127.0.0.1:29252\"\npath = \"/frp/v1/handler\"\nops = [\"Login\", \"NewProxy\", \"CloseProxy\"]\n\n# The front's plugin, after the controller's: frps stops at the first refusal, so the front hears only admitted\n# proxies, and registers a proxy only once the front has stopped routing to its UID (HBEP-6, Admission).\n[[httpPlugins]]\nname = \"hpcburst-front\"\naddr = \"127.0.0.1:29248\"\npath = \"/frp/v1/front\"\nops = [\"NewProxy\", \"CloseProxy\"]\n"
 )
 
 // TestFirstFrpsConfigIsByteForByteAsBefore pins the first frps's whole file, comments included, to
@@ -62,7 +63,7 @@ func settings(text string) []string {
 
 // TestRenderFrpsBulkConfigHasEverythingTheHBEPFixes: the second frps's settings, typed from HBEP-6
 // (frps on the control-plane host, :197-226; The bulk path, :483-486): loopback only, its own
-// ports at base+13 to base+15, its own password and log, tcpMux off, S1's heartbeat set written
+// ports at base+13 to base+15, its own password, its log to its standard output, tcpMux off, S1's heartbeat set written
 // explicitly, and the controller's plugin at its bulk path.
 func TestRenderFrpsBulkConfigHasEverythingTheHBEPFixes(t *testing.T) {
 	const bulkPassword = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
@@ -85,7 +86,8 @@ func TestRenderFrpsBulkConfigHasEverythingTheHBEPFixes(t *testing.T) {
 		`webServer.port = 29259`,
 		`webServer.user = "hpcburst"`,
 		`webServer.password = "` + bulkPassword + `"`,
-		`log.to = "/var/lib/hb-state/logs/frps-bulk.log"`,
+		`log.to = "console"`,
+		`log.disablePrintColor = true`,
 		`transport.tcpMux = false`,
 		`transport.tcpMuxKeepaliveInterval = 10`,
 		`transport.heartbeatTimeout = 25`,
@@ -107,7 +109,7 @@ func TestRenderFrpsBulkConfigHasEverythingTheHBEPFixes(t *testing.T) {
 }
 
 // TestFrpsBulkConfigDiffersFromTheFirstOnlyInItsShape: line for line, the second frps's settings
-// are the first's but for its ports, password, log, plugin path and the tcpMux line, so nothing of
+// are the first's but for its ports, password, plugin path and the tcpMux line, so nothing of
 // HBEP-6's loopback and heartbeat rules is lost in the bulk path.
 func TestFrpsBulkConfigDiffersFromTheFirstOnlyInItsShape(t *testing.T) {
 	first, err := RenderFrpsConfigWithFront(frpsTestHost(), testWebPassword, "127.0.0.1:29248")
@@ -135,8 +137,10 @@ func TestFrpsBulkConfigDiffersFromTheFirstOnlyInItsShape(t *testing.T) {
 			onlyFirst = append(onlyFirst, l)
 		}
 	}
-	wantFirst := []string{`bindPort = 29253`, `tcpmuxHTTPConnectPort = 29254`, `webServer.port = 29255`, `log.to = "/var/lib/hb-state/logs/frps.log"`, `path = "/frp/v1/handler"`, `path = "/frp/v1/front"`}
-	wantBulk := []string{`bindPort = 29257`, `tcpmuxHTTPConnectPort = 29258`, `webServer.port = 29259`, `log.to = "/var/lib/hb-state/logs/frps-bulk.log"`, `transport.tcpMux = false`, `path = "/frp/v1/handler/bulk"`, `path = "/frp/v1/front/bulk"`}
+	// The log lines are the same in both since both log to their standard output (HBEP-6, amended
+	// 2026-12-29): each one's own log is the file the supervisor appends that output to.
+	wantFirst := []string{`bindPort = 29253`, `tcpmuxHTTPConnectPort = 29254`, `webServer.port = 29255`, `path = "/frp/v1/handler"`, `path = "/frp/v1/front"`}
+	wantBulk := []string{`bindPort = 29257`, `tcpmuxHTTPConnectPort = 29258`, `webServer.port = 29259`, `transport.tcpMux = false`, `path = "/frp/v1/handler/bulk"`, `path = "/frp/v1/front/bulk"`}
 	if strings.Join(onlyFirst, "\n") != strings.Join(wantFirst, "\n") || strings.Join(onlyBulk, "\n") != strings.Join(wantBulk, "\n") {
 		t.Errorf("only in the first:\n%s\nonly in the bulk path's:\n%s", strings.Join(onlyFirst, "\n"), strings.Join(onlyBulk, "\n"))
 	}

@@ -269,6 +269,7 @@ alpha-sano-serve|cluster|internal/alpha|^TestAlphaSanoServe$|HPCBURST_ALPHA_ROW|
 alpha-sano-model-nanbeige|cluster|internal/alpha|^TestAlphaSanoModelNanbeige$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-nanbeige43-3b.yaml|host|ready
 alpha-sano-model-inkling|cluster|internal/alpha|^TestAlphaSanoModelInkling$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-inkling-2-mini.yaml|host|ready
 alpha-sano-operator-commands|cluster|internal/alpha|^TestAlphaSanoOperatorCommands$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-nanbeige43-3b.yaml|host|ready
+alpha-sano-serving-window|cluster|internal/alpha|^TestAlphaSanoServingWindow$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-nanbeige43-3b.yaml|host|ready
 alpha-sano-model-attach|local|internal/alpha|^TestAlphaSanoModelAttach$|HPCBURST_ATTACH_ROW|-|host|ready
 alpha-sano-handover|cluster|internal/alpha|^TestAlphaSanoHandover$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-qwen25-7b-instruct.yaml|host|ready
 beta-sano-llmlab-baseline|cluster|internal/alpha|^TestBetaSanoLLMLabBaseline$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,profiles/llmlab.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-qwen3-vl-8b-instruct.yaml,examples/provider-llmlab.yaml,examples/modeldeployment-llmlab.yaml|host|ready
@@ -370,6 +371,7 @@ alpha-sano-serve|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--q
 alpha-sano-model-nanbeige|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-model-inkling|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|202|--qos=gpu1 -J hb-estimate
+alpha-sano-serving-window|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|205|--qos=gpu1 -J hb-estimate
 alpha-sano-handover|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|151|--qos=gpu1 -J hb-estimate
 beta-sano-llmlab-baseline|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|122|-|10
@@ -410,6 +412,7 @@ alpha-sano-serve|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-
 alpha-sano-model-nanbeige|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-sano-model-inkling|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-sano-operator-commands|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
+alpha-sano-serving-window|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-sano-handover|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 beta-sano-llmlab-baseline|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-athena-now-nooverlap|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
@@ -442,6 +445,7 @@ alpha-sano-serve|1
 alpha-sano-model-nanbeige|1
 alpha-sano-model-inkling|1
 alpha-sano-operator-commands|1
+alpha-sano-serving-window|1
 alpha-sano-handover|2
 beta-sano-llmlab-baseline|1
 beta-athena-now-llmlab-baseline|1
@@ -550,6 +554,7 @@ alpha-sano-serve
 alpha-sano-model-nanbeige
 alpha-sano-model-inkling
 alpha-sano-operator-commands
+alpha-sano-serving-window
 alpha-sano-handover
 beta-sano-llmlab-baseline
 beta-athena-now-llmlab-baseline
@@ -1102,15 +1107,24 @@ fmt_wait() {
 # 0 for an estimate or for none (sbatch accepted the shape and gave no start time), 2 when the scheduler REJECTED the
 # shape (sbatch exited non-zero: a site minimum, an account or partition it does not accept), 1 when the cluster
 # could not be reached. A rejection is not an unavailable estimate: the run does not go on (run_cluster).
+# The start is asked for as epoch seconds (SLURM_TIME_FORMAT=%s, the form #661's probe read), which names no zone. The default
+# form is the scheduler's local time with no zone marker (Europe/Warsaw on Sano), and `date -d` on the login node read it in the
+# shell's zone, which there was not the scheduler's: every Sano estimate was off by the offset (+1 h in winter). A site that
+# ignores the variable prints the default form, and that is still read in the shell's zone, as before.
 estimate() {
   local n=$1 acct reply rc wait_s
   acct=${S[${ACCTKEY[$n]}]}
   reply=$({ preamble ACCOUNT "$acct" SHAPE_OPTS "$(shape_opts "$n")"; cat <<'EOS'
-out=$(sbatch --test-only -A "$ACCOUNT" $SHAPE_OPTS --wrap true 2>&1); echo "rc=$?"
+out=$(SLURM_TIME_FORMAT=%s sbatch --test-only -A "$ACCOUNT" $SHAPE_OPTS --wrap true 2>&1); echo "rc=$?"
 echo "sbatch-text-begin"; printf '%s\n' "$out"; echo "sbatch-text-end"
 ts=$(printf '%s\n' "$out" | sed -n 's/.* to start at \([0-9T:-]*\) .*/\1/p' | head -1)
 if [ -n "$ts" ]; then
-  now=$(date +%s); at=$(date -d "$ts" +%s 2>/dev/null) && echo "wait_s=$((at-now))" || echo "wait_s=unknown"
+  now=$(date +%s)
+  case $ts in
+    *[!0-9]*) at=$(date -d "$ts" +%s 2>/dev/null) ;;
+    *) at=$ts ;;
+  esac
+  case $at in ''|*[!0-9]*) echo "wait_s=unknown" ;; *) echo "wait_s=$((at-now))" ;; esac
 else
   echo "wait_s=none"
 fi
@@ -1492,7 +1506,7 @@ not_run_verdict() {
   ! slot_marker || [ "$n" = alpha-athena-now-nooverlap ] || return 1
   ! lead_marker || case $n in alpha-athena-handover|alpha-helios-nooverlap|alpha-athena-now-nooverlap|alpha-sano-handover) true ;; *) false ;; esac || return 1
   ! long_marker || case $n in tunnel-hour-*) true ;; *) false ;; esac || return 1
-  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|alpha-sano-operator-commands|beta-sano-llmlab-baseline) true ;; *) false ;; esac
+  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|alpha-sano-operator-commands|alpha-sano-serving-window|beta-sano-llmlab-baseline) true ;; *) false ;; esac
 }
 
 # row_a_marker: the run's NOT RUN marker says a plgrid-now row's run that did start was not put to the test (internal/alpha,

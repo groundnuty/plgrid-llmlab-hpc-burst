@@ -122,6 +122,9 @@ func TestUpgradeRefusesAtTheFloorAndNamesTheFourSizes(t *testing.T) {
 	cfg := EventLogConfig{Caps: eventlog.Caps{Events: 2 * gib, Usage: 2 * gib}, Floor: floor15gb}
 	d := newFakeDisk()
 	d.set(map[string]int64{l.eventLogDir(): 18 * gb}, map[string]int64{l.eventLogDir(): 4 * gib, l.eventLogCopyDir(): gib})
+	// A 100 GiB file system, whose shared-disk floor (1 GiB) is well under the log's 15 GB: the log's floor is the one
+	// this row is about.
+	d.setTotal(map[string]int64{l.eventLogDir(): 100 * gib})
 	err := checkUpgradeFloor(d, l, cfg, buildCopies{})
 	if err == nil {
 		t.Fatal("an upgrade at 18 GB free, with a 1 GiB copy and a 4 GiB store, was not refused")
@@ -156,6 +159,15 @@ func TestTheOSDiskReadsTheRealFileSystem(t *testing.T) {
 	dir := t.TempDir()
 	if free, err := (osDisk{}).Free(dir); err != nil || free <= 0 {
 		t.Fatalf("free space of %s: %d, %v", dir, free, err)
+	}
+	// The file system's size is the one Free is a part of, and a path that does not exist has none.
+	if total, err := (osDisk{}).Total(dir); err != nil || total <= 0 {
+		t.Fatalf("size of the file system of %s: %d, %v", dir, total, err)
+	} else if free, _ := (osDisk{}).Free(dir); total < free {
+		t.Fatalf("the file system of %s is %d bytes and has %d free", dir, total, free)
+	}
+	if _, err := (osDisk{}).Total(filepath.Join(dir, "absent")); err == nil {
+		t.Error("the file system's size of a path that does not exist was read")
 	}
 	if size, err := (osDisk{}).Size(filepath.Join(dir, "absent")); err != nil || size != 0 {
 		t.Fatalf("size of a path that does not exist: %d, %v, want 0", size, err)
