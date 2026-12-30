@@ -8,6 +8,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -796,5 +797,145 @@ func TestShareRecordWarmPlacementWaitsForACoTenantsRelease(t *testing.T) {
 		if warm == !alone {
 			t.Errorf("y1 ended alone = %v: the Allocation is warm for md-x = %v, want %v", alone, warm, alone)
 		}
+	}
+}
+
+// shGets is an interceptor over Allocation reads by name: it records each name read, and fails the read of the one named
+// in *failing with errInjected (a plain error, not a NotFound). A test clears *failing after the pass's observe, so its
+// own reads of the store go through.
+func shGets(gets *[]string, failing *string) *interceptor.Funcs {
+	return &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*v1alpha1.Allocation); ok {
+			*gets = append(*gets, key.Name)
+			if key.Name == *failing {
+				return errInjected
+			}
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}}
+}
+
+// TestNoShareRecordAFailedAllocationReadEndsItsInstanceAsAllocationLost: with no Allocation of the pass carrying a share
+// record, md-x's Instance x1, whose Allocation alloc-b is another deployment's (so not in md-x's own list), is ended
+// AllocationLost exactly as before the record existed, whether the read of alloc-b by name fails (not a NotFound) or finds
+// it gone. The pass does not fail, and nothing else is written or raised. Every expected value is a literal, copied from
+// what the unchanged code does at the Instance's end ("its Allocation no longer exists", no event; the Allocation's own
+// phase being Lost, which raises a failing event, is another path). Each row proves the read by name happened, so a
+// fixture whose Allocation sat in md-x's own list would not pass it vacuously.
+func TestNoShareRecordAFailedAllocationReadEndsItsInstanceAsAllocationLost(t *testing.T) {
+	for _, v := range []struct {
+		name       string
+		inStore    bool // alloc-b exists (md-y's, no record); else the read finds it gone
+		failTheGet bool
+	}{
+		{"the read fails, not a NotFound", true, true},
+		{"the Allocation is gone", false, false},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			mdx, mdy := shMD("md-x"), shMD("md-y")
+			objs := []client.Object{mdx, mdy, shInst("x1", mdx, "alloc-b", v1alpha1.InstanceReady)}
+			if v.inStore {
+				objs = append(objs, shAlloc("alloc-b", "md-y", v1alpha1.AllocationRunning, ""))
+			}
+			var gets []string
+			failing := ""
+			if v.failTheGet {
+				failing = "alloc-b"
+			}
+			f := newShFix(t, shGets(&gets, &failing), objs...)
+			p, err := f.passOf("md-x", shT0)
+			failing = ""
+			if err != nil {
+				t.Fatalf("observe over an unshared pass returned %v, want none: the pass must not fail with no share record anywhere", err)
+			}
+			if len(gets) != 1 || gets[0] != "alloc-b" {
+				t.Fatalf("observe read the Allocations %v by name, want exactly [alloc-b]: the read by name is not exercised", gets)
+			}
+			if p.foreign != nil || p.shares != nil { // index: stripped in the baseline run on main
+				t.Errorf("an unshared pass indexed shares %v, foreign %v", p.shares, p.foreign)
+			}
+			if err := p.instances(); err != nil {
+				t.Fatalf("the pass over x1 returned %v", err)
+			}
+			x1 := f.inst("x1")
+			if x1.Status.Phase != "ended" || x1.Status.EndReason != "AllocationLost" {
+				t.Errorf("x1 is %q ended with reason %q, want phase %q and reason %q", x1.Status.Phase, x1.Status.EndReason, "ended", "AllocationLost")
+			}
+			if x1.Status.EndTime == nil || !x1.Status.EndTime.Time.Equal(shT0) {
+				t.Errorf("x1's end time is %v, want %v", x1.Status.EndTime, shT0)
+			}
+			var healthy *metav1.Condition
+			for i := range x1.Status.Conditions {
+				if x1.Status.Conditions[i].Type == "Healthy" {
+					healthy = &x1.Status.Conditions[i]
+				}
+			}
+			if healthy == nil || healthy.Status != metav1.ConditionFalse || healthy.Reason != "AllocationLost" || healthy.Message != "its Allocation no longer exists" {
+				t.Errorf("x1's Healthy condition is %+v, want False, AllocationLost, %q", healthy, "its Allocation no longer exists")
+			}
+			if len(x1.Finalizers) != 0 {
+				t.Errorf("x1 keeps its finalizers %v after its end, as nothing was owed", x1.Finalizers)
+			}
+			if ev := f.r.Recorder.(*MemoryRecorder).Events(); len(ev) != 0 {
+				t.Errorf("events raised %+v, want none", ev)
+			}
+			if v.inStore {
+				if b := f.alloc("alloc-b"); !b.DeletionTimestamp.IsZero() || len(b.Annotations) != 0 {
+					t.Errorf("md-y's Allocation alloc-b was touched: deleting %v, annotations %v", !b.DeletionTimestamp.IsZero(), b.Annotations)
+				}
+			}
+		})
+	}
+}
+
+// TestShareRecordAFailedAllocationReadFailsThePass: with a share record in the pass, the read by name that fails is not
+// read as a gone Allocation, since it may be a co-tenant's: observe fails with it and md-x's Instance x1 is not ended
+// (a full pass over it fails too). The record is on md-x's own Allocation alloc-a, or on a foreign one read in the same
+// loop, whose name sorts either before the failing one or after it: the verdict is the same whichever order the names are
+// read in. Each row shows the record was read, so a pass without one would not satisfy it.
+func TestShareRecordAFailedAllocationReadFailsThePass(t *testing.T) {
+	for _, v := range []struct {
+		name    string
+		failing string   // the Allocation whose read fails: x1's
+		read    []string // the Allocations observe must have read by name, in order
+		build   func(mdx, mdy *v1alpha1.ModelDeployment) []client.Object
+	}{
+		{"the record is on md-x's own Allocation", "alloc-b", []string{"alloc-b"}, func(mdx, mdy *v1alpha1.ModelDeployment) []client.Object {
+			return []client.Object{shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x2"), shEntry("md-y", "y1"))),
+				shAlloc("alloc-b", "md-y", v1alpha1.AllocationRunning, ""),
+				shInst("x1", mdx, "alloc-b", v1alpha1.InstanceReady), shInst("x2", mdx, "alloc-a", v1alpha1.InstanceReady), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceReady)}
+		}},
+		{"the failing read sorts before a foreign Allocation that carries the record", "alloc-a", []string{"alloc-a", "alloc-b"}, func(mdx, mdy *v1alpha1.ModelDeployment) []client.Object {
+			return []client.Object{shAlloc("alloc-a", "md-y", v1alpha1.AllocationRunning, ""),
+				shAlloc("alloc-b", "md-y", v1alpha1.AllocationRunning, shRecord(shEntry("md-y", "y1"), shEntry("md-x", "x2"))),
+				shInst("x1", mdx, "alloc-a", v1alpha1.InstanceReady), shInst("x2", mdx, "alloc-b", v1alpha1.InstanceReady), shInst("y1", mdy, "alloc-b", v1alpha1.InstanceReady)}
+		}},
+		{"the failing read sorts after a foreign Allocation that carries the record", "alloc-z", []string{"alloc-b", "alloc-z"}, func(mdx, mdy *v1alpha1.ModelDeployment) []client.Object {
+			return []client.Object{shAlloc("alloc-z", "md-y", v1alpha1.AllocationRunning, ""),
+				shAlloc("alloc-b", "md-y", v1alpha1.AllocationRunning, shRecord(shEntry("md-y", "y1"), shEntry("md-x", "x2"))),
+				shInst("x1", mdx, "alloc-z", v1alpha1.InstanceReady), shInst("x2", mdx, "alloc-b", v1alpha1.InstanceReady), shInst("y1", mdy, "alloc-b", v1alpha1.InstanceReady)}
+		}},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			mdx, mdy := shMD("md-x"), shMD("md-y")
+			var gets []string
+			failing := v.failing
+			f := newShFix(t, shGets(&gets, &failing), append([]client.Object{mdx, mdy}, v.build(mdx, mdy)...)...)
+			_, err := f.passOf("md-x", shT0)
+			wantErr := "get Allocation " + v.failing
+			if err == nil || !errors.Is(err, errInjected) || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("observe with a share record in the pass returned %v, want an error naming %q that wraps the read's failure", err, wantErr)
+			}
+			if strings.Join(gets, ",") != strings.Join(v.read, ",") {
+				t.Errorf("observe read the Allocations %v by name, want %v: the record's Allocation was not read in this pass", gets, v.read)
+			}
+			if _, err := f.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rigNS, Name: "md-x"}}); err == nil {
+				t.Error("a full pass with a share record in it and a failed read by name succeeded")
+			}
+			failing = ""
+			if x1 := f.inst("x1"); x1.Status.Phase != v1alpha1.InstanceReady || x1.Status.EndReason != "" || len(x1.Finalizers) != 1 {
+				t.Errorf("x1 is %q ended with reason %q and finalizers %v after a failed pass, want it untouched (ready)", x1.Status.Phase, x1.Status.EndReason, x1.Finalizers)
+			}
+		})
 	}
 }

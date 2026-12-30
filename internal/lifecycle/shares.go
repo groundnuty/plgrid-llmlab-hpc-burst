@@ -18,9 +18,11 @@ import (
 // and release). An Allocation that carries a share record (v1alpha1.AnnotationShares) may host Instances of several
 // deployments, so a decision about it (its release, warm placement on it, keeping it, its idle anchor) counts the live
 // Instances of every deployment on it, and its release waits until none lives. An Allocation without a record is decided
-// exactly as before: nothing here reads more, writes more or decides otherwise while no Allocation carries one. Nothing
-// in this build writes a claim (sharing is refused at admission and by the controller until placement turns it on), so
-// only a record written by hand, or a test's, reaches these paths.
+// exactly as before: nothing here writes more or decides otherwise while no Allocation carries one, and the only read it
+// adds then is one Get by name of an Allocation an Instance of this deployment is on that is not this deployment's, whose
+// failure, like a NotFound, leaves that Instance read as before (its Allocation lost). Nothing in this build writes a
+// claim (sharing is refused at admission and by the controller until placement turns it on), so only a record written
+// by hand, or a test's, reaches these paths.
 
 // shareView is the pass's view of one Allocation that carries a share record.
 type shareView struct {
@@ -45,9 +47,13 @@ func hasShareRecord(a *v1alpha1.Allocation) bool {
 // an Instance of this deployment is on (read by name; kept only when it carries a record), and, for every Allocation of
 // the pass that carries a record, the Instances of every deployment on it and those deployments. Each read only happens
 // for a record, except the read by name, which happens only for an Instance whose Allocation is not this deployment's
-// (or is gone). A failed read, or a record that does not decode, fails the pass, as a failed list does: an unreadable
-// record never reads as an Allocation with no co-tenant (v1alpha1.DecodeShares).
+// (or is gone). A record that does not decode fails the pass, as a failed list does: an unreadable record never reads as
+// an Allocation with no co-tenant (v1alpha1.DecodeShares). So does a failed read by name, but only when an Allocation of
+// the pass carries a record, whose co-tenant's Allocation the failed read may have been. With no record anywhere in the
+// pass the failed read, like a NotFound, finds no Allocation, and the Instance is read as it was before the record
+// existed (its Allocation lost): nothing here makes an unshared pass fail.
 func (p *pass) loadShares() error {
+	var failedGet error // the first failed read by name (the names are sorted); decided once the records are known
 	var names []string
 	asked := map[string]bool{}
 	for _, in := range p.insts {
@@ -66,7 +72,10 @@ func (p *pass) loadShares() error {
 		case apierrors.IsNotFound(err):
 			continue // gone: its Instance's pass reads it as today
 		case err != nil:
-			return fmt.Errorf("get Allocation %s: %w", n, err)
+			if failedGet == nil {
+				failedGet = fmt.Errorf("get Allocation %s: %w", n, err)
+			}
+			continue // whether it carried a record is unknown: decided below, by whether any Allocation of the pass does
 		}
 		if !hasShareRecord(&a) {
 			continue // not a shared Allocation: this deployment's Instance on it is read as today, with no Allocation
@@ -86,7 +95,12 @@ func (p *pass) loadShares() error {
 		recorded = append(recorded, p.foreign[name])
 	}
 	if len(recorded) == 0 {
+		// No record anywhere in the pass: a failed read by name is a NotFound's twin, not a failure of the pass, so an
+		// unshared pass reads, writes and decides exactly as before (the Instance's Allocation is nil: AllocationLost).
 		return nil
+	}
+	if failedGet != nil {
+		return failedGet // a record is present: the Allocation the read failed on may be a co-tenant's
 	}
 	entries := map[string][]v1alpha1.ShareEntry{}
 	for _, a := range recorded {
