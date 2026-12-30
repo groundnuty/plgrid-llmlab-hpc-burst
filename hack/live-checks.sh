@@ -1107,15 +1107,24 @@ fmt_wait() {
 # 0 for an estimate or for none (sbatch accepted the shape and gave no start time), 2 when the scheduler REJECTED the
 # shape (sbatch exited non-zero: a site minimum, an account or partition it does not accept), 1 when the cluster
 # could not be reached. A rejection is not an unavailable estimate: the run does not go on (run_cluster).
+# The start is asked for as epoch seconds (SLURM_TIME_FORMAT=%s, the form #661's probe read), which names no zone. The default
+# form is the scheduler's local time with no zone marker (Europe/Warsaw on Sano), and `date -d` on the login node read it in the
+# shell's zone, which there was not the scheduler's: every Sano estimate was off by the offset (+1 h in winter). A site that
+# ignores the variable prints the default form, and that is still read in the shell's zone, as before.
 estimate() {
   local n=$1 acct reply rc wait_s
   acct=${S[${ACCTKEY[$n]}]}
   reply=$({ preamble ACCOUNT "$acct" SHAPE_OPTS "$(shape_opts "$n")"; cat <<'EOS'
-out=$(sbatch --test-only -A "$ACCOUNT" $SHAPE_OPTS --wrap true 2>&1); echo "rc=$?"
+out=$(SLURM_TIME_FORMAT=%s sbatch --test-only -A "$ACCOUNT" $SHAPE_OPTS --wrap true 2>&1); echo "rc=$?"
 echo "sbatch-text-begin"; printf '%s\n' "$out"; echo "sbatch-text-end"
 ts=$(printf '%s\n' "$out" | sed -n 's/.* to start at \([0-9T:-]*\) .*/\1/p' | head -1)
 if [ -n "$ts" ]; then
-  now=$(date +%s); at=$(date -d "$ts" +%s 2>/dev/null) && echo "wait_s=$((at-now))" || echo "wait_s=unknown"
+  now=$(date +%s)
+  case $ts in
+    *[!0-9]*) at=$(date -d "$ts" +%s 2>/dev/null) ;;
+    *) at=$ts ;;
+  esac
+  case $at in ''|*[!0-9]*) echo "wait_s=unknown" ;; *) echo "wait_s=$((at-now))" ;; esac
 else
   echo "wait_s=none"
 fi
