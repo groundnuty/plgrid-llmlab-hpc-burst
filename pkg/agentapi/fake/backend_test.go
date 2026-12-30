@@ -444,6 +444,38 @@ func TestBackendOwnsTheReportsItRecords(t *testing.T) {
 	eq(t, "LastReport after the test changed its copy", func() agentapi.Report { r, _ := b.LastReport(allocUID); return r }(), richReport())
 }
 
+// The list form of a report (HBEP-259, phase 1) is owned as the single form is: each listed Instance's report, its
+// wait (Waiting, set in this form only) included, is a copy, so an agent that changes its value after Report, or a test
+// that changes what it was handed, changes nothing the Backend recorded. Fails a list shared with the caller, and a
+// wait pointer shared.
+func TestBackendOwnsTheListedReportsItRecords(t *testing.T) {
+	b := fake.NewBackend()
+	if _, err := b.Register(bgndCtx, caller(agent1), agentapi.RegisterRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	listed := func() agentapi.Report {
+		r := richReport()
+		i := *r.Instance
+		i.Waiting = &agentapi.Wait{Reason: agentapi.WaitEngineStarting, Instance: "inst-uid-2", Message: "m"}
+		r.Instance, r.Instances = nil, []agentapi.InstanceReport{i}
+		return r
+	}
+	scrambleListedReport := func(r *agentapi.Report) {
+		scrambleReport(&agentapi.Report{Instance: &r.Instances[0]})
+		r.Instances[0].Waiting.Instance = "x"
+	}
+	sent := listed()
+	if err := b.Report(bgndCtx, caller(agent1), sent); err != nil {
+		t.Fatal(err)
+	}
+	scrambleListedReport(&sent) // the agent changes its value after Report
+	eq(t, "recorded after the agent changed its value", b.Reports(allocUID), []agentapi.Report{listed()})
+
+	got := b.Reports(allocUID)
+	scrambleListedReport(&got[0]) // the test changes what it was handed
+	eq(t, "recorded after the test changed its copy", b.Reports(allocUID), []agentapi.Report{listed()})
+}
+
 func TestBackendReportsInOrderPerAllocation(t *testing.T) {
 	b := fake.NewBackend()
 	if _, ok := b.LastReport(allocUID); ok {

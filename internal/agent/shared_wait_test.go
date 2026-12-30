@@ -8,9 +8,11 @@ package agent_test
 // said another reason, never on a timer; every expected reason and UID is written out.
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -367,5 +369,107 @@ func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
 				return w != nil && w.Phase == agentapi.PartExited
 			})
 		})
+	}
+}
+
+// A desired state the agent does not act on changes nothing, the reported waits included (HBEP-259, phase 1, The
+// agent: Two kinds of failure: "what it already runs keeps running, and nothing of the refused state reaches its
+// report"; Start order and builds: "a wait is never a silent 'staging Done, no worker'"). B waits on A's starting
+// engine (EngineStarting, A); then the desired state turns malformed (a third Instance names device 0 with no share)
+// or carries an Action this agent does not know. Once the agent has taken it (its log says so), every report, two at
+// least, still shows B staged with no worker and saying it waits on A. Fails a wait cleared by a pass that then acts
+// on nothing.
+func TestAWaitOutlivesADesiredStateTheAgentDoesNotActOn(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		next func(h *harness) agentapi.DesiredState
+		log  string // what the agent's log says once it has taken the desired state
+	}{
+		{"malformed: a named device with no share", func(h *harness) agentapi.DesiredState {
+			a := shEntry{entryA("ignore-term"), shDev(0), 40 * shGiB, shDigestA}
+			b := shEntry{entryB(""), shDev(0), 30 * shGiB, shDigestB}
+			ce := entryA("")
+			ce.uid = "c3c3c3c3-0000-4000-8000-00000000000c"
+			d := h.sharedState(a, b, shEntry{ce, shDev(0), 0, ""})
+			d.Settings.StopGrace = agentapi.Duration(10 * time.Minute)
+			return d
+		}, "it names device 0 and has no share"},
+		{"an unknown Action", func(h *harness) agentapi.DesiredState {
+			a := shEntry{entryA("ignore-term"), shDev(0), 40 * shGiB, shDigestA}
+			b := shEntry{entryB(""), shDev(0), 30 * shGiB, shDigestB}
+			d := h.sharedState(a, b)
+			d.Action = "frobnicate"
+			d.Settings.StopGrace = agentapi.Duration(10 * time.Minute)
+			return d
+		}, "action=frobnicate"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h, _, _, _ := dyingCoTenant(t)
+			h.set(c.next(h))
+			eventually(t, 30*time.Second, "the agent to take the desired state", func() bool { return strings.Contains(h.logs.String(), c.log) })
+			n := len(h.backend.Reports(hAllocUID))
+			eventually(t, 30*time.Second, "two more reports", func() bool { return len(h.backend.Reports(hAllocUID)) >= n+2 })
+			for _, r := range h.backend.Reports(hAllocUID)[n:] {
+				if w := listWorker0(listInst(r, lUIDB)); w != nil {
+					t.Fatalf("B's engine started under a desired state the agent does not act on: %+v", w)
+				}
+				wantWait(t, "under a desired state the agent does not act on", r, lUIDB, "EngineStarting", lUIDA)
+			}
+		})
+	}
+}
+
+// stubbornImage is a Stager whose image step for one digest, at its first call, holds until the test releases it,
+// whatever becomes of the call's context: a cancelled staging's image step still unwinding.
+type stubbornImage struct {
+	agent.Stager
+	digest           string
+	started, release chan struct{}
+	startOnce, once  sync.Once
+}
+
+func (s *stubbornImage) Image(ctx context.Context, image, digest string, format agentapi.ImageFormat) (agent.ImageResult, error) {
+	if digest == s.digest {
+		s.startOnce.Do(func() { close(s.started) })
+		<-s.release
+	}
+	return s.Stager.Image(ctx, image, digest, format)
+}
+
+func (s *stubbornImage) free() { s.once.Do(func() { close(s.release) }) }
+
+// An Instance's own cancelled image step is no co-tenant's: A, listed alone, starts staging, and its image step holds;
+// its Instance generation then rises (rung 2), which cancels that staging, and the new staging is queued until the old
+// image step returns, since image steps run one at a time. In that queue A reports no wait, where a wait naming the
+// first running image step's Instance would name A itself. Once the old step returns, A restages and runs at
+// generation 2. Fails a listed Instance reported waiting on itself.
+func TestAnInstanceNeverWaitsOnItsOwnImageStep(t *testing.T) {
+	st := &stubbornImage{digest: shDigestA, started: make(chan struct{}), release: make(chan struct{})}
+	h := newHarness(t, harnessOptions{hub: listHub(), gpus: []agentapi.GPU{{Index: 0, Name: "A100", MemoryMiB: 81920}},
+		stagerWrap: func(s agent.Stager) agent.Stager { st.Stager = s; return st }})
+	t.Cleanup(st.free) // registered after the harness's, so it runs first: the agent's end waits for the image step
+	a := shEntry{entryA(""), shDev(0), 40 * shGiB, shDigestA}
+	h.set(h.sharedState(a))
+	select {
+	case <-st.started:
+	case <-time.After(30 * time.Second):
+		t.Fatal("A's image step did not start")
+	}
+	d := h.sharedState(a)
+	d.Instances[0].Generation = 2
+	h.set(d)
+	r := h.waitReport("A's new staging queued behind its own old image step", 30*time.Second, func(r agentapi.Report) bool {
+		return strings.HasPrefix(listStaging(r, lUIDA).Message, "image build queued")
+	})
+	wantNoWait(t, "with A's new staging queued behind its own old image step", r, lUIDA)
+	st.free()
+	h.waitReport("A running at generation 2", 30*time.Second, func(r agentapi.Report) bool {
+		in, w := listInst(r, lUIDA), listWorker0(listInst(r, lUIDA))
+		return in != nil && in.Generation == 2 && w != nil && w.Phase == agentapi.PartRunning
+	})
+	for _, r := range h.backend.Reports(hAllocUID) {
+		if w := listWait(r, lUIDA); w != nil {
+			t.Fatalf("A, listed alone, reported the wait %+v", *w)
+		}
 	}
 }

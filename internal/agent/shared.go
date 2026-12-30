@@ -133,6 +133,17 @@ func buildWait(uid string) agentapi.Wait {
 		Message: "Instance " + uid + "'s image step runs, and images are built one at a time"}
 }
 
+// otherBuilder returns the UID of the first Instance other than uid whose image step runs (Agent.building), "" when
+// none does.
+func (a *Agent) otherBuilder(uid string) string {
+	for _, b := range a.building {
+		if b != uid {
+			return b
+		}
+	}
+	return ""
+}
+
 // buildEnded records that the image step of a staging of Instance uid has returned (Agent.building).
 func (a *Agent) buildEnded(uid string) {
 	if n := slices.Index(a.building, uid); n >= 0 {

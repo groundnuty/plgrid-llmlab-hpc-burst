@@ -183,11 +183,6 @@ func (a *Agent) converge() {
 	if !a.haveDesired {
 		return
 	}
-	// What each listed Instance waits for is found again in every pass, and set only where a wait holds it back
-	// (shared.go), so a report never carries a wait that ended, or one of an Instance no longer run.
-	for _, in := range a.listed {
-		in.wait = agentapi.Wait{}
-	}
 	d := a.desired
 	if !knownAction(d.Action) {
 		// An Action this agent does not know changes nothing (agentapi's
@@ -201,6 +196,13 @@ func (a *Agent) converge() {
 			a.log.Warn("malformed desired state ignored", "version", d.Version, "err", err)
 		}
 		return
+	}
+	// What each listed Instance waits for is found again in every pass that acts on a desired state, and set only where
+	// a wait holds it back (shared.go), so a report never carries a wait that ended, or one of an Instance no longer
+	// run. A desired state the agent does not act on (above) changes nothing, the waits included: what was held back
+	// stays held back and says so, as of the last pass that acted.
+	for _, in := range a.listed {
+		in.wait = agentapi.Wait{}
 	}
 	a.takeSettings(d.Settings)
 	serve := ""
@@ -490,7 +492,11 @@ func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 			// Instance, the only one, never waits.
 			if in.own != nil && len(a.building) > 0 {
 				in.staging = agentapi.Staging{Phase: agentapi.StagingInProgress, Message: msgBuildQueued, BuildPeakTmpBytes: in.buildPeak}
-				in.wait = buildWait(a.building[0])
+				// Its wait names another Instance's image step only: its own cancelled one, still unwinding, is no
+				// co-tenant's.
+				if uid := a.otherBuilder(in.uid); uid != "" {
+					in.wait = buildWait(uid)
+				}
 			} else {
 				a.startStaging(in)
 			}

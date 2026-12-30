@@ -68,20 +68,31 @@ func cloneChecksRequest(c agentapi.Checks) agentapi.Checks {
 }
 
 func cloneReport(r agentapi.Report) agentapi.Report {
-	r.Instance = clonePtr(r.Instance, func(i agentapi.InstanceReport) agentapi.InstanceReport {
-		i.Staging = clonePtr(i.Staging, same[agentapi.Staging])
-		if i.Workers != nil {
-			workers := make([]agentapi.WorkerReport, len(i.Workers))
-			for n, w := range i.Workers {
-				workers[n] = cloneWorkerReport(w)
-			}
-			i.Workers = workers
+	r.Instance = clonePtr(r.Instance, cloneInstanceReport)
+	if r.Instances != nil {
+		// The several-Instance list (HBEP-259, phase 1), each entry copied as the single Instance is: a listed
+		// Instance's wait (Waiting) is set in this form only.
+		insts := make([]agentapi.InstanceReport, len(r.Instances))
+		for n, i := range r.Instances {
+			insts[n] = cloneInstanceReport(i)
 		}
-		i.Checks = clonePtr(i.Checks, cloneCheckResults)
-		i.Waiting = clonePtr(i.Waiting, same[agentapi.Wait])
-		return i
-	})
+		r.Instances = insts
+	}
 	return r
+}
+
+func cloneInstanceReport(i agentapi.InstanceReport) agentapi.InstanceReport {
+	i.Staging = clonePtr(i.Staging, same[agentapi.Staging])
+	if i.Workers != nil {
+		workers := make([]agentapi.WorkerReport, len(i.Workers))
+		for n, w := range i.Workers {
+			workers[n] = cloneWorkerReport(w)
+		}
+		i.Workers = workers
+	}
+	i.Checks = clonePtr(i.Checks, cloneCheckResults)
+	i.Waiting = clonePtr(i.Waiting, same[agentapi.Wait])
+	return i
 }
 
 func cloneWorkerReport(w agentapi.WorkerReport) agentapi.WorkerReport {
