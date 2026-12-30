@@ -17,13 +17,15 @@ import (
 
 // fileDisk stands in for the disk of a supervisor that runs as a process of its own (the
 // controllers_test.go helper reads HBTEST_DISK_FILE): the file holds {"free": {path: bytes},
-// "size": {path: bytes}}, and is read at each ask, so rewriting it changes what the gate sees. A
-// path it does not name is an error, as in fakeDisk, and every ask is appended to <file>.asked.
+// "size": {path: bytes}, "total": {path: bytes}}, and is read at each ask, so rewriting it changes what the gate
+// sees. A path it does not name is an error, as in fakeDisk, and every ask is appended to <file>.asked. The gate
+// reads no file system's size, so no test names one.
 type fileDisk struct{ path string }
 
 type diskFile struct {
-	Free map[string]int64 `json:"free"`
-	Size map[string]int64 `json:"size"`
+	Free  map[string]int64 `json:"free"`
+	Size  map[string]int64 `json:"size"`
+	Total map[string]int64 `json:"total"`
 }
 
 func (d fileDisk) read(kind, p string) (int64, error) {
@@ -40,8 +42,11 @@ func (d fileDisk) read(kind, p string) (int64, error) {
 		return 0, err
 	}
 	m := df.Free
-	if kind == "Size" {
+	switch kind {
+	case "Size":
 		m = df.Size
+	case "Total":
+		m = df.Total
 	}
 	v, ok := m[p]
 	if !ok {
@@ -50,8 +55,9 @@ func (d fileDisk) read(kind, p string) (int64, error) {
 	return v, nil
 }
 
-func (d fileDisk) Free(p string) (int64, error) { return d.read("Free", p) }
-func (d fileDisk) Size(p string) (int64, error) { return d.read("Size", p) }
+func (d fileDisk) Free(p string) (int64, error)  { return d.read("Free", p) }
+func (d fileDisk) Size(p string) (int64, error)  { return d.read("Size", p) }
+func (d fileDisk) Total(p string) (int64, error) { return d.read("Total", p) }
 
 var diskFileMu sync.Mutex
 
