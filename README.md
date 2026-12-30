@@ -86,10 +86,10 @@ The [full feature list](docs/features.md) gives each feature's maturity and wher
 
 ## Get started
 
-The latest release is **[v0.1.0-alpha.5](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/releases/tag/v0.1.0-alpha.5)**, a pre-release for Linux on x86_64. [Its notes](docs/releases/v0.1.0-alpha.5.md) say what's new and what was tested.
+The latest release is **[v0.1.0-alpha.6](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/releases/tag/v0.1.0-alpha.6)**, a pre-release for Linux on x86_64. [Its notes](docs/releases/v0.1.0-alpha.6.md) say what's new and what was tested.
 
 You need a Linux machine you can use as a plain user, a GPU grant on one of the clusters above, and an ssh key for its login node. Then:
-1. Download `hpcburst-v0.1.0-alpha.5-linux-amd64.tar.gz` and `SHA256SUMS` from the release page, or build from the tag with Go 1.26.
+1. Download `hpcburst-v0.1.0-alpha.6-linux-amd64.tar.gz` and `SHA256SUMS` from the release page, or build from the tag with Go 1.26.
 2. Follow the **[quickstart](docs/quickstart.md)**: it takes you from there to your first answered request.
 
 ## Documentation
