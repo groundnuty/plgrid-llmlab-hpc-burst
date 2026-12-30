@@ -461,30 +461,34 @@ func (h *harness) listRouterState(es ...listEntry) agentapi.DesiredState {
 
 // Each listed Instance's router runs from its own files in its own run directory, health-checks its own worker on
 // its own readiness endpoint and carries its own Instance's serving path: requests sent through one Instance's
-// socket reach only that Instance's Envoy. Fails one router directory, one readiness endpoint (worker-0 of one
-// Instance standing for both) or one forwarder for both.
+// socket reach only that Instance's Envoy. A's worker is verified and B's is not, both named worker-0: A's router
+// holds its worker healthy while B's fails its active check, which one readiness endpoint for both (B, converged
+// after A, overwriting worker-0's answer) would not give. Fails one router directory, one readiness endpoint or one
+// forwarder for both.
 func TestListModeRoutersAreApart(t *testing.T) {
 	h := newHarness(t, harnessOptions{envoy: testenv.EnvoyBinary(t), hub: listHub()})
-	h.set(h.listRouterState(entryA(""), entryB("")))
-	holds := func(r agentapi.Report) bool {
-		for _, u := range []string{lUIDA, lUIDB} {
-			in := listInst(r, u)
-			w := listWorker0(in)
-			if w == nil || w.Phase != agentapi.PartRunning || in.Router == nil || in.Router.Phase != agentapi.PartRunning ||
-				in.Router.ClustersReadAt == nil || w.StartTime == nil || !in.Router.ClustersReadAt.After(*w.StartTime) {
-				return false
-			}
-			healthy := false
-			for _, rw := range in.Router.Workers {
-				healthy = healthy || (rw.Name == agentapi.WorkerName(0) && rw.Healthy)
-			}
-			if !healthy {
-				return false
+	d := h.listRouterState(entryA(""), entryB(""))
+	d.Instances[1].Workers[0].VerifiedGeneration = nil
+	h.set(d)
+	worker0Held := func(in *agentapi.InstanceReport) (read, healthy, failing bool) {
+		w := listWorker0(in)
+		if w == nil || w.Phase != agentapi.PartRunning || in.Router == nil || in.Router.Phase != agentapi.PartRunning ||
+			in.Router.ClustersReadAt == nil || w.StartTime == nil || !in.Router.ClustersReadAt.After(*w.StartTime) {
+			return false, false, false
+		}
+		for _, rw := range in.Router.Workers {
+			if rw.Name == agentapi.WorkerName(0) {
+				return true, rw.Healthy, rw.FailedActiveCheck
 			}
 		}
-		return true
+		return false, false, false
 	}
-	r := h.waitReport("each listed Instance's router holding its worker healthy", time.Minute, holds)
+	holds := func(r agentapi.Report) bool {
+		readA, healthyA, _ := worker0Held(listInst(r, lUIDA))
+		readB, _, failingB := worker0Held(listInst(r, lUIDB))
+		return readA && healthyA && readB && failingB
+	}
+	r := h.waitReport("A's router holding its verified worker healthy and B's failing its unverified one", time.Minute, holds)
 	for _, u := range []string{lUIDA, lUIDB} {
 		run := filepath.Join(h.runDir, u, "run")
 		in := listInst(r, u)
@@ -614,12 +618,12 @@ func TestListModeIdleStopsEveryInstance(t *testing.T) {
 	}
 }
 
-// Stop applies to every listed Instance, and the agent's last report waits for all of them: A's engine ignores
-// TERM, so it stops only at the grace's KILL, after B, and the last report still shows both stopped. Fails a stop
-// whose end waits for the first Instance only.
+// Stop applies to every listed Instance, and the agent's last report waits for all of them: B's engine, the second
+// listed, ignores TERM, so it stops only at the grace's KILL, after A, and the last report still shows both stopped.
+// Fails a stop whose end waits for the first Instance only, or for the single form's.
 func TestListModeStopEndsTheAgentOnceEveryInstanceStopped(t *testing.T) {
 	h := newHarness(t, harnessOptions{hub: listHub()})
-	h.set(h.listState(entryA("ignore-term"), entryB("")))
+	h.set(h.listState(entryA(""), entryB("ignore-term")))
 	h.waitReport("both listed Instances running", 30*time.Second, listRunning(lUIDA, lUIDB))
 	h.set(agentapi.DesiredState{Action: agentapi.ActionStop, Settings: agentapi.AgentSettings{StopGrace: agentapi.Duration(1500 * time.Millisecond)}})
 	select {

@@ -132,6 +132,9 @@ type Frpc struct {
 	// listed and listKick are the list mode's Instances (ServeInstances), each served by a frpc of its own.
 	listed   []TunnelInstance
 	listKick chan struct{}
+	// gate is shared with the Frpc of each listed Instance (forInstance), so one frpc process at a time serves a
+	// UID's proxy across them (uidGate).
+	gate *uidGate
 
 	// bin is the verified frpc, set by prepare; only Run's goroutine uses it.
 	bin *verifiedBinary
@@ -184,6 +187,57 @@ func (f *Frpc) ServeInstances(ts []TunnelInstance) {
 	}
 }
 
+// uidGate lets one frpc process at a time serve a UID's proxy, across a Frpc and the Frpc of each of its listed
+// Instances: frps keeps one proxy per name, and at a switch between the single form and the list for one UID (Serve
+// and ServeInstances, each run by its own loop) the new frpc would otherwise start while the old one still uses its
+// stop grace. A frpc takes its UID right before its process starts and gives it back once the process is gone.
+type uidGate struct {
+	mu    sync.Mutex
+	held  map[string]*Frpc
+	freed chan struct{} // closed, and replaced, when a UID is given back
+}
+
+// take takes uid for by, or returns false and a channel that is closed at the next give-back.
+func (g *uidGate) take(uid string, by *Frpc) (bool, <-chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.freed == nil {
+		g.held, g.freed = map[string]*Frpc{}, make(chan struct{})
+	}
+	if h, ok := g.held[uid]; ok && h != by {
+		return false, g.freed
+	}
+	g.held[uid] = by
+	return true, nil
+}
+
+// give gives uid back, when by holds it.
+func (g *uidGate) give(uid string, by *Frpc) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held[uid] != by {
+		return
+	}
+	delete(g.held, uid)
+	close(g.freed)
+	g.freed = make(chan struct{})
+}
+
+// sharedGate is f's uidGate, made at its first use.
+func (f *Frpc) sharedGate() *uidGate {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.gate == nil {
+		f.gate = &uidGate{}
+	}
+	return f.gate
+}
+
+// busyError is a start held back because another frpc still serves the UID; freed is closed when a UID is given back.
+type busyError struct{ freed <-chan struct{} }
+
+func (e *busyError) Error() string { return "another frpc still serves this Instance's proxy" }
+
 func (f *Frpc) desiredListed() ([]TunnelInstance, <-chan struct{}) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -200,7 +254,7 @@ func (f *Frpc) forInstance(t TunnelInstance, logger *slog.Logger) *Frpc {
 		Binary: f.Binary, FrpcDigest: f.FrpcDigest, CertFile: f.CertFile, CertSPKISHA256: f.CertSPKISHA256,
 		Credential: f.Credential, RunDir: t.Dir, Socket: t.Socket, Server: f.Server, Env: f.Env,
 		Logger: logger.With("uid", t.UID), MinBackoff: f.MinBackoff, MaxBackoff: f.MaxBackoff, StopGrace: f.StopGrace,
-		OnStart: f.OnStart, Bulk: f.Bulk,
+		OnStart: f.OnStart, Bulk: f.Bulk, gate: f.sharedGate(),
 	}
 }
 
@@ -347,10 +401,12 @@ func (f *Frpc) Run(ctx context.Context) error {
 	if err := f.prepare(ctx, logger, minB, maxB); err != nil || ctx.Err() != nil {
 		return err
 	}
+	gate := f.sharedGate()
 	var cur *running
 	stop := func(why string) {
 		cur.g.Stop(grace)
 		<-cur.g.Done()
+		gate.give(cur.uid, f)
 		logger.Info("frpc stopped", "pid", cur.g.PID(), "why", why)
 		cur = nil
 	}
@@ -362,6 +418,9 @@ func (f *Frpc) Run(ctx context.Context) error {
 	backoff := minB
 	var notBefore time.Time
 	refusedUID := "" // an Instance UID frpc cannot serve, refused until Serve names another
+	// busy is closed when another frpc gives a UID back, while a start for busyUID waits for it (uidGate).
+	var busy <-chan struct{}
+	busyUID := ""
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -387,10 +446,17 @@ func (f *Frpc) Run(ctx context.Context) error {
 		if uid != refusedUID {
 			refusedUID = ""
 		}
-		startable := cur == nil && uid != "" && uid != refusedUID && target.Ready
+		if uid != busyUID {
+			busy, busyUID = nil, ""
+		}
+		startable := cur == nil && uid != "" && uid != refusedUID && target.Ready && busy == nil
 		if startable && !time.Now().Before(notBefore) {
 			r, err := f.start(ctx, uid, target, logger)
+			var be *busyError
 			switch {
+			case errors.As(err, &be):
+				logger.Info("frpc waits: another frpc of this Instance is still stopping", "uid", uid)
+				busy, busyUID = be.freed, uid
 			case errors.Is(err, errStale):
 				continue
 			case errors.Is(err, errBadUID):
@@ -422,11 +488,14 @@ func (f *Frpc) Run(ctx context.Context) error {
 		case <-kick:
 		case <-changed:
 		case <-wake:
+		case <-busy:
+			busy, busyUID = nil, ""
 		case <-exited:
 			code := cur.g.ExitCode()
 			started := cur.g.Start()
 			cur.g.Stop(grace)
 			<-cur.g.Done()
+			gate.give(cur.uid, f)
 			cur = nil
 			if time.Since(started) > time.Minute {
 				backoff = minB
@@ -574,11 +643,16 @@ func (f *Frpc) start(ctx context.Context, uid string, target FrpcTarget, logger 
 	if now, _ := f.Server(); now != target || !now.Ready {
 		return nil, errStale
 	}
+	gate := f.sharedGate()
+	if ok, freed := gate.take(uid, f); !ok {
+		return nil, &busyError{freed: freed}
+	}
 	g, err := procgroup.Start(procgroup.Spec{
 		Path: "/proc/self/fd/3", Argv0: f.Binary, ExtraFiles: []*os.File{f.bin.f},
 		Args: []string{"-c", f.ConfigPath()}, Env: frpcEnv(env),
 	}, time.Now())
 	if err != nil {
+		gate.give(uid, f)
 		return nil, err
 	}
 	id := g.ID()
