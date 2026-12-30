@@ -318,11 +318,11 @@ func TestStatusFrontClientKeysAndProbe(t *testing.T) {
 // front built before v0.1.0-alpha.6 answers, while the keyless probe answers 401: the front's line says
 // KeysNotReported (the science agent's rulings of 30 Dec 2026, #145; every alpha.5 host was refused). That
 // holds with no last-up.json and with alpha.5's schema-1 one, which keeps no digests; a host whose last start
-// kept the front's digest (schema 2, a launcher from alpha.6 on) is still refused for the missing member. A
-// front that states its keys with none in force is still refused, and so is a front without the member whose
-// client port serves a request with no key. The /healthz bodies and the records are written here by hand,
-// never by the code under test. The check runs with --no-api and no GC probe, which reach k3s; upgrade passes
-// neither.
+// kept the front's digest (schema 2, a launcher from alpha.6 on) is still refused for the missing member, and so
+// is one whose last-up.json is there but can't be read or parsed (amended 2026-12-30). A front that states its
+// keys with none in force is still refused, and so is a front without the member whose client port serves a
+// request with no key. The /healthz bodies and the records are written here by hand, never by the code under
+// test. The check runs with --no-api and no GC probe, which reach k3s; upgrade passes neither.
 func TestUpgradeHealthCheckTakesAFrontWithoutKeys(t *testing.T) {
 	// alpha.5's last-up.json (schema 1, no digests), and one written from alpha.6 on (schema 2, the front's digest).
 	const lastUpAlpha5 = `{"schema":1,"written_by":"up","written_at":"2026-12-20T10:00:00Z","bin_dir":"/opt/hb/bin","port_base":29840,"front":{},"front_config":"/etc/hb/front.json","front_bin":"/opt/hpcburst-front"}`
@@ -376,6 +376,38 @@ func TestUpgradeHealthCheckTakesAFrontWithoutKeys(t *testing.T) {
 			t.Fatalf("the health check before the upgrade: %v", err)
 		}
 	})
+	// A last-up.json that is there but can't be read or parsed says nothing of the launcher that wrote it, so the
+	// old reason stands, as for one that kept the front's digest; only none, or one that an older launcher wrote,
+	// gets the line (the science agent's note on #925; amended 2026-12-30).
+	for _, c := range []struct {
+		name  string
+		write func(path string) error
+	}{
+		{"not JSON", func(path string) error { return os.WriteFile(path, []byte(`{"schema":2,`), 0o600) }},
+		{"a directory", func(path string) error { return os.Mkdir(path, 0o700) }},
+	} {
+		t.Run("no keys member, a last-up.json that is "+c.name+": refused", func(t *testing.T) {
+			so := host(t, noKeys, http.StatusUnauthorized)
+			if err := c.write(filepath.Join(so.StateDir, "last-up.json")); err != nil {
+				t.Fatal(err)
+			}
+			// The record must be there and unreadable, or a refusal would be another case's.
+			if _, err := ReadLastUp(so.StateDir); err == nil || errors.Is(err, ErrNoLastUp) {
+				t.Fatalf("the hand-made last-up.json reads as %v; want an error that is not ErrNoLastUp", err)
+			}
+			err := (realUpgradeOps{}).health(context.Background(), so)
+			if err == nil || !strings.Contains(err.Error(), "states no client keys (no keys member), and last-up.json") || !strings.Contains(err.Error(), "can't be read") {
+				t.Fatalf("the health check before the upgrade: %v", err)
+			}
+			rep, err := Status(context.Background(), so)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f := rep.Controllers[0]; rep.Health != Unhealthy || f.KeysNote != "" {
+				t.Fatalf("status: health %s, front %+v; want unhealthy, with no keys note", rep.Health, f)
+			}
+		})
+	}
 	t.Run("keys with none in force: refused", func(t *testing.T) {
 		so := host(t, `{"synced":true,"usage":{"state":"ok"},"keys":{"generation":1,"count":0,"sha256":"aa","attempts":0,"lastError":""}}`, http.StatusUnauthorized)
 		err := (realUpgradeOps{}).health(context.Background(), so)

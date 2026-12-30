@@ -3,6 +3,7 @@ package launcher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -125,16 +126,25 @@ const DegradedKeysRejected = "the keys file on disk was rejected, the front serv
 // that still runs such a front (the science agent's rulings of 30 Dec 2026, #145). The running front's release
 // is in neither its /healthz nor the record, so the leniency is judged by the launcher that last started the
 // host (startKeptFrontDigest): one from before v0.1.0-alpha.6 kept no build digests, and its release's front
-// has no keys member. A host whose last start kept the front's digest keeps the old reason.
+// has no keys member. A host whose last start kept the front's digest keeps the old reason, and so does one whose
+// last-up.json is there but can't be read, which says nothing of the launcher that wrote it.
 const KeysNotReported = "keys not reported (a front built before v0.1.0-alpha.6)"
 
 // startKeptFrontDigest says whether the host's last successful start kept the front's digest in last-up.json
 // (schema 2): a launcher from v0.1.0-alpha.6 on, whose release's front states its keys (the digests came after
-// the keys member, #834). No file, one that can't be read, schema 1 and a file whose start could not read the
-// digests all say no, so a host that an older launcher started is never refused for a missing keys member.
-func startKeptFrontDigest(l layout) bool {
+// the keys member, #834). No file, schema 1 and a file whose start could not read the digests all say no, so a
+// host that an older launcher started is never refused for a missing keys member. A file that is there but can't
+// be read or parsed is its error: it doesn't say which launcher wrote it, so the caller keeps the old reason (the
+// science agent's note on #925; amended 2026-12-30).
+func startKeptFrontDigest(l layout) (bool, error) {
 	lu, err := l.readLastUp()
-	return err == nil && lu.Builds != nil && lu.Builds.Front != ""
+	switch {
+	case errors.Is(err, ErrNoLastUp):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return lu.Builds != nil && lu.Builds.Front != "", nil
 }
 
 // checkFrontClient judges the front's client keys from its /healthz and probes its client port with no key
@@ -142,9 +152,9 @@ func startKeptFrontDigest(l layout) bool {
 // configuration and a front is configured. Both run only while the front's supervised process runs and has
 // answered /healthz; otherwise the front's existing reason stands. A keys member with a count below 1 is
 // unhealthy, and so is a body that is not JSON; a JSON body with no keys member is KeysNotReported, shown and
-// not a reason, unless the host's last start kept the front's digest (amended 2026-12-30); a lastError with a
-// set in force is degraded; the probe's 401 is healthy, and any other answer, or none, is unhealthy. Status
-// holds no client key: a keyed request is hpcburst check's.
+// not a reason, unless the host's last start kept the front's digest or its last-up.json is there but can't be
+// read (amended 2026-12-30); a lastError with a set in force is degraded; the probe's 401 is healthy, and any
+// other answer, or none, is unhealthy. Status holds no client key: a keyed request is hpcburst check's.
 func checkFrontClient(l layout, st *State, rep *StatusReport, clientAddr func(string) (string, error), bad func(string, ...any)) {
 	if clientAddr == nil || st.FrontRun == nil {
 		return
@@ -167,10 +177,15 @@ func checkFrontClient(l layout, st *State, rep *StatusReport, clientAddr func(st
 	switch k := eh.Keys; {
 	case k == nil && eh.healthzNotJSON:
 		bad("front: its /healthz answered with a body that is not JSON, so its client keys could not be read")
-	case k == nil && startKeptFrontDigest(l):
-		bad("front: its /healthz states no client keys (no keys member), though the host's last start kept the front's digest in %s, as a launcher from v0.1.0-alpha.6 on does, whose front states them", LastUpFileName)
 	case k == nil:
-		eh.KeysNote = KeysNotReported
+		switch kept, err := startKeptFrontDigest(l); {
+		case err != nil:
+			bad("front: its /healthz states no client keys (no keys member), and %s, which would say whether a launcher from before v0.1.0-alpha.6 last started the host, can't be read: %v", LastUpFileName, err)
+		case kept:
+			bad("front: its /healthz states no client keys (no keys member), though the host's last start kept the front's digest in %s, as a launcher from v0.1.0-alpha.6 on does, whose front states them", LastUpFileName)
+		default:
+			eh.KeysNote = KeysNotReported
+		}
 	case k.Count < 1:
 		bad("front: its /healthz says %d client keys are in force", k.Count)
 	case k.LastError != "":
