@@ -145,6 +145,11 @@ type verificationData struct {
 	Verdict                v1alpha1.Verdict `json:"verdict"`
 	Cause                  string           `json:"cause,omitempty"`
 	Message                string           `json:"message,omitempty"`
+	// Share and Cap are a shared Instance's (HBEP-259, phase 1, Signals and accounting): its share of its device, its
+	// claim's gpuMemory in the Allocation's share record, and the cap the agent injected for it, as the controller
+	// computes it (shareverify.go). Both are absent for an unshared Instance, whose record reads as before.
+	Share string `json:"share,omitempty"`
+	Cap   string `json:"cap,omitempty"`
 }
 
 type rehashOutcome struct {

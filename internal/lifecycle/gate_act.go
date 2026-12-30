@@ -86,6 +86,15 @@ func (p *pass) gateJudge(in *v1alpha1.Instance, sh shapes, ws []gateWorker) (gat
 	if mismatch != "" {
 		return gateFinal(in, recordOnly("", "the warm-up did not run the shape its key names: "+mismatch), metav1.NewTime(p.now)), nil
 	}
+	// A shared Instance's key carries its share and co-tenancy, so it matches only an entry of both, and an unshared
+	// one's is as before, matching only a whole-GPU entry (HBEP-259, phase 1, The throughput gate).
+	why, err := p.keyShare(in, &key)
+	if err != nil {
+		return gateWork{}, err
+	}
+	if why != "" {
+		return gateFinal(in, recordOnly("", why), metav1.NewTime(p.now)), nil
+	}
 	names := make([]string, len(ws))
 	tps := make([]*v1alpha1.Throughput, len(ws))
 	for i, w := range ws {
