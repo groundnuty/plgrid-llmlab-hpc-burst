@@ -109,11 +109,19 @@ func TestARestageThatNeedsABuildBesideALoadedCoTenantIsRefused(t *testing.T) {
 	// Control: with B gone, the same rebuild runs.
 	h.set(at(3, a))
 	h.waitReport("B gone", 30*time.Second, func(r agentapi.Report) bool { return listInst(r, lUIDB) == nil })
+	refusals := func() int { return strings.Count(h.logs.String(), `msg="image build refused"`) }
+	if n := refusals(); n != 1 {
+		t.Fatalf("the agent logged %d build refusals by now, want the one of generation 3", n)
+	}
 	h.set(at(4, a))
-	r = h.waitReport("A running at generation 4", 30*time.Second, func(r agentapi.Report) bool {
+	// The rebuild ends one of two ways: A runs at generation 4, or its build is refused a second time.
+	r = h.waitReport("A running at generation 4, or a second refusal", 30*time.Second, func(r agentapi.Report) bool {
 		in, w := listInst(r, lUIDA), listWorker0(listInst(r, lUIDA))
-		return in != nil && in.Generation == 4 && w != nil && w.Phase == agentapi.PartRunning
+		return in != nil && in.Generation == 4 && w != nil && w.Phase == agentapi.PartRunning || refusals() > 1
 	})
+	if n := refusals(); n != 1 {
+		t.Fatalf("A's rebuild at generation 4, with no co-tenant loaded, was refused (%d refusals logged): want it built", n)
+	}
 	if n := h.pullsOf(shDigestA); n != 2 {
 		t.Fatalf("A's image was pulled %d times in all: want its rebuild with no co-tenant loaded to pull it again, 2", n)
 	}
