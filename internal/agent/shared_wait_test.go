@@ -312,6 +312,7 @@ func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t, harnessOptions{hub: listHub(), gpus: []agentapi.GPU{{Index: 0, Name: "A100", MemoryMiB: 81920}}})
+			groupsEnded := watchGroupEnds(t)
 			a := shEntry{entryA("ignore-term"), shDev(0), 40 * shGiB, shDigestA}
 			b := shEntry{entryB(""), shDev(0), 30 * shGiB, shDigestB}
 			long := func(d agentapi.DesiredState) agentapi.DesiredState {
@@ -333,6 +334,7 @@ func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
 				w := listWorker0(listInst(r, lUIDB))
 				return w != nil && w.Phase == agentapi.PartExited
 			})
+			groupsEnded(pgidB)
 			b.workerGen = 1
 			h.set(long(c.next(h, a, b)))
 			r = h.waitReport("A stopping", 30*time.Second, func(r agentapi.Report) bool {
@@ -415,6 +417,35 @@ func TestAWaitOutlivesADesiredStateTheAgentDoesNotActOn(t *testing.T) {
 				}
 				wantWait(t, "under a desired state the agent does not act on", r, lUIDB, "EngineStarting", lUIDA)
 			}
+		})
+	}
+}
+
+// watchGroupEnds installs the agent's exit-order seam and returns a function that waits until the agent's loop has
+// handled the end of the process group of each of the leader PIDs given: a report shows a killed worker exited as soon
+// as its leader has, but the worker counts as live (its group being cleaned up) until the agent has seen the whole
+// group end, which no report field shows. A test that kills a group and then sends a desired state that restarts it
+// waits for this first, so that state meets the worker gone. The seam is removed at the test's end, before the
+// harness's agent stops.
+func watchGroupEnds(t *testing.T) func(pids ...int) {
+	var mu sync.Mutex
+	ended := map[int]bool{}
+	t.Cleanup(agent.SetExitOrderForTest(nil, func(pid int) {
+		mu.Lock()
+		defer mu.Unlock()
+		ended[pid] = true
+	}))
+	return func(pids ...int) {
+		t.Helper()
+		eventually(t, 30*time.Second, "the agent to handle the end of the killed groups", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, p := range pids {
+				if !ended[p] {
+					return false
+				}
+			}
+			return true
 		})
 	}
 }

@@ -180,12 +180,13 @@ func restageBesideARestart(t *testing.T, rebuild, oldStillStops bool) {
 			t.Fatalf("removing B's staged image: %v", err)
 		}
 	}
-	crashed := []string{lUIDA}
+	groupsEnded := watchGroupEnds(t)
+	crashed, groups := []string{lUIDA}, []int{pgidA}
 	if err := syscall.Kill(-pgidA, syscall.SIGKILL); err != nil {
 		t.Fatalf("killing A's group: %v", err)
 	}
 	if !oldStillStops {
-		crashed = append(crashed, lUIDB)
+		crashed, groups = append(crashed, lUIDB), append(groups, pgidB)
 		if err := syscall.Kill(-pgidB, syscall.SIGKILL); err != nil {
 			t.Fatalf("killing B's group: %v", err)
 		}
@@ -198,6 +199,7 @@ func restageBesideARestart(t *testing.T, rebuild, oldStillStops bool) {
 		}
 		return true
 	})
+	groupsEnded(groups...)
 	pulls := h.pullsOf(shDigestB)
 	refusals := func() int { return strings.Count(h.logs.String(), `msg="image build refused"`) }
 
