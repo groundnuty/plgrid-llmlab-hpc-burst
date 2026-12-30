@@ -21,10 +21,10 @@ import (
 // controller writes status.healthyWorkers from the first and judges the router from the second.
 
 // watchRouterHealth starts the polling of a running router, until it exits or the agent ends.
-func (a *Agent) watchRouterHealth(r *routerPart) {
+func (a *Agent) watchRouterHealth(in *instance, r *routerPart) {
 	g := r.proc.Group
-	admin := filepath.Join(a.o.RunDir, EnvoyAdminSocket)
-	listener := a.routerListener()
+	admin := filepath.Join(a.runDir(in), EnvoyAdminSocket)
+	listener := a.routerListener(in)
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()

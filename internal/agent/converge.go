@@ -272,13 +272,16 @@ func (a *Agent) takeSettings(s agentapi.AgentSettings) {
 	}
 }
 
-// idle stops every part and every task; the Instance stays as the one last
-// run, for the reports (HBEP-7, After the Instance).
+// idle stops every part and every task of every Instance the agent holds; each
+// stays as one last run, for the reports (HBEP-7, After the Instance).
 func (a *Agent) idle() {
-	in := a.inst
-	if in == nil {
-		return
+	for _, in := range a.instances() {
+		a.idleInstance(in)
 	}
+}
+
+// idleInstance stops every part and every task of one Instance.
+func (a *Agent) idleInstance(in *instance) {
 	a.stopWorkers(in)
 	a.idleRouter(in)
 	a.cancelStaging(in)
@@ -295,20 +298,33 @@ func (a *Agent) applyRun(i agentapi.DesiredInstance) {
 		if a.inst.anyLive() {
 			return
 		}
-		a.fwd.SetTarget("")
+		a.fwdOf(a.inst).SetTarget("")
 		a.inst = nil
 	}
 	if a.inst == nil {
-		key, err := agentapi.NewKey()
-		if err != nil {
-			a.log.Error("cannot draw the Instance's key", "err", err)
+		in := a.newInstance(i)
+		if in == nil {
 			return
 		}
-		a.keys = append(a.keys, key)
-		a.inst = &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
-		a.log.Info("new Instance", "instance", i.Name, "uid", i.UID, "generation", i.Generation)
+		a.inst = in
 	}
-	in := a.inst
+	a.runInstance(a.inst, i)
+}
+
+// newInstance draws a new Instance's key and returns its state, or nil when no key can be drawn.
+func (a *Agent) newInstance(i agentapi.DesiredInstance) *instance {
+	key, err := agentapi.NewKey()
+	if err != nil {
+		a.log.Error("cannot draw the Instance's key", "err", err)
+		return nil
+	}
+	a.keys = append(a.keys, key)
+	a.log.Info("new Instance", "instance", i.Name, "uid", i.UID, "generation", i.Generation)
+	return &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
+}
+
+// runInstance converges one Instance the agent holds on its desired state.
+func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 	if !in.launchWarned && !reflect.DeepEqual(in.launch, i.Launch) {
 		in.launchWarned = true
 		a.log.Warn("the desired state carries another launch for the same Instance; the original launch keeps running", "uid", in.uid)
@@ -513,12 +529,12 @@ func (a *Agent) startStaging(in *instance) {
 	launch, token, format := in.launch, in.hubToken, a.imageFormat
 	loadFormat := LoadFormat(launch.Command)
 	msg := buildMessage(launch)
-	current := func() bool { return a.inst == in && in.stageGen == gen && in.stageRunning }
+	current := func() bool { return a.holds(in) && in.stageGen == gen && in.stageRunning }
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		buildCtx := WithImageBuild(ctx, func(tmpDir string) {
-			a.announceBuild(ctx, current, msg, tmpDir)
+			a.announceBuild(ctx, in, current, msg, tmpDir)
 		})
 		imgRes, err := a.o.Stager.Image(buildCtx, launch.Image, launch.ImageDigest, format)
 		// The build is over, written or failed: its message goes, and its
@@ -548,7 +564,7 @@ func (a *Agent) startStaging(in *instance) {
 				LoadFormat: loadFormat,
 				Progress: func(done, total int64) {
 					a.post(func() {
-						if a.inst == in && in.stageGen == gen && in.stageRunning {
+						if a.holds(in) && in.stageGen == gen && in.stageRunning {
 							in.staging.BytesDone, in.staging.BytesTotal = done, total
 						}
 					})
@@ -568,14 +584,14 @@ func (a *Agent) startStaging(in *instance) {
 // leaves its announcement delivered (PR #138 review, Astra B3). With the
 // endpoint unreachable it waits at most BuildReportTimeout, then lets the
 // build start.
-func (a *Agent) announceBuild(ctx context.Context, current func() bool, msg, tmpDir string) {
+func (a *Agent) announceBuild(ctx context.Context, in *instance, current func() bool, msg, tmpDir string) {
 	seqc := make(chan uint64, 1)
 	a.post(func() {
 		if !current() {
 			close(seqc)
 			return
 		}
-		a.inst.staging.Message = msg
+		in.staging.Message = msg
 		seqc <- a.offerNow()
 	})
 	var seq uint64
@@ -595,7 +611,7 @@ func (a *Agent) announceBuild(ctx context.Context, current func() bool, msg, tmp
 }
 
 func (a *Agent) stagingDone(in *instance, gen int64, img ImageResult, ck CheckpointResult, files []agentapi.FileDigest, err error) {
-	if a.inst != in || in.stageGen != gen || !in.stageRunning {
+	if !a.holds(in) || in.stageGen != gen || !in.stageRunning {
 		return
 	}
 	in.stageRunning = false

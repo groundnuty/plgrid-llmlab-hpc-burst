@@ -269,7 +269,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		a.converge()
 		a.offer(false)
-		if a.stopping && (a.inst == nil || !a.inst.anyLive()) {
+		if a.stopping && !a.anyLive() {
 			a.log.Info("stopped on instruction; sending the last report")
 			cancelLoop()
 			err := a.sendLastReport(ctx, cancelRep)

@@ -242,7 +242,7 @@ func (a *Agent) newUnit(ck *checker, kind string, round int32, key procKey) (*ch
 // and its result is accepted when it was not cancelled and still belongs to
 // the current verification generation.
 func (a *Agent) unitDone(in *instance, ck *checker, u *checkUnit) bool {
-	if a.inst != in || ck.unit != u {
+	if !a.holds(in) || ck.unit != u {
 		return false
 	}
 	ck.unit = nil
