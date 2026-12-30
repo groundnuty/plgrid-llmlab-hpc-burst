@@ -270,10 +270,12 @@ func TestUpgradeFloorCountsTheStoreBackup(t *testing.T) {
 // alone would need 100 MiB + 17 MiB): one byte under that is refused naming both floors, and exactly that runs, with
 // the 100 MiB log floor far below it. The same holds before the previous copy's removal, with a 64 MiB previous copy:
 // 1 GiB + 8 MiB + 3 MiB = 1 GiB + 11 MiB free runs and one byte less is refused. And a large log floor still governs:
-// 15 GB on a 10 GiB file system (shared-disk floor 256 MiB) needs 15 GB + 17 MiB free. The file system's size is read
-// of the log's store, and one that cannot be read is refused before anything stops.
+// 15 GB on a 20 GiB file system (1% = 214,748,364 bytes, under 256 MiB, so the shared-disk floor is 256 MiB, and the
+// file system is bigger than the free space the row sets) needs 15 GB + 17 MiB free. The file system's size is read of
+// the log's store, and one that cannot be read is refused before anything stops.
 func TestUpgradeFloorIsTheLargerOfTheLogsAndTheSharedDisks(t *testing.T) {
 	const lowLogFloor, hugeLogFloor = 100 << 20, 15_000_000_000
+	const midFS = 20 << 30 // shared-disk floor 256 MiB, and more bytes than hugeLogFloor + endNeed
 	const smallPrev, bigPrev = 1 << 20, 64 << 20
 	const endNeed = logStoreBytes - smallPrev + sizedStoreBytes + ranCopyBytes + liveCopyBytes // beyond the floor: 17 MiB
 	const midNeed = sizedStoreBytes + ranCopyBytes                                             // beyond the floor: 11 MiB
@@ -298,11 +300,11 @@ func TestUpgradeFloorIsTheLargerOfTheLogsAndTheSharedDisks(t *testing.T) {
 		ranUpgrade(t, r, err)
 	})
 	t.Run("a large log floor still governs, one byte short", func(t *testing.T) {
-		r, err := upgradeWithLog(t, hugeLogFloor, smallFS, hugeLogFloor+endNeed-1, smallPrev)
+		r, err := upgradeWithLog(t, hugeLogFloor, midFS, hugeLogFloor+endNeed-1, smallPrev)
 		refusedBeforeStop(t, r, err, "the larger of the event log's floor (15 GB) and the shared-disk floor (256.0 MiB, the larger of 256 MiB and 1% of the file system)", "under the floor of 15 GB", "lower --event-log-floor")
 	})
 	t.Run("a large log floor still governs, exactly left", func(t *testing.T) {
-		r, err := upgradeWithLog(t, hugeLogFloor, smallFS, hugeLogFloor+endNeed, smallPrev)
+		r, err := upgradeWithLog(t, hugeLogFloor, midFS, hugeLogFloor+endNeed, smallPrev)
 		ranUpgrade(t, r, err)
 	})
 	t.Run("a file system whose size cannot be read", func(t *testing.T) {
