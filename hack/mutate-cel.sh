@@ -90,6 +90,7 @@ modeldeployments:$.spec#11|^TestShareWritesHedgeWidthOne$
 modeldeployments:$.spec#12|^TestShareSetsNoServingWindow$
 modeldeployments:$.spec#13|^TestShareSetsNoReleaseWhenUnusable$
 modeldeployments:$.spec#14|^TestSharePresenceIsFixedAtCreation$
+modeldeployments:$.spec#15|^TestShareRefusesCUDAVisibleDevicesInTheEnv$
 modeldeployments:$.spec.leaseLimit#0|^TestDurationsArePositiveAndFit$
 modeldeployments:$.spec.model#0|^TestModelDeploymentModelNeverContainsAHash$
 modeldeployments:$.spec.providers#0|^TestModelDeploymentProvidersAndInstances$
