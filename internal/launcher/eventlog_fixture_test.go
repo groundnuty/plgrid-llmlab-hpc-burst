@@ -28,17 +28,41 @@ import (
 
 const eventLogTestBase = 28480
 
-// fakeDisk is the seam's test double: the free space and the sizes are set by exact path, and a path
-// that was not set is an error, so a test that reads another path's free space fails instead of
+// fakeDisk is the seam's test double: the free space, the sizes and the file system's total are set by exact path,
+// and a path that was not set is an error, so a test that reads another path's free space fails instead of
 // passing (HBEP-8, Test plan: that "proves nothing"). It records every path asked about.
 type fakeDisk struct {
 	mu    sync.Mutex
 	free  map[string]int64
 	size  map[string]int64
+	total map[string]int64
 	asked []string
 }
 
-func newFakeDisk() *fakeDisk { return &fakeDisk{free: map[string]int64{}, size: map[string]int64{}} }
+func newFakeDisk() *fakeDisk {
+	return &fakeDisk{free: map[string]int64{}, size: map[string]int64{}, total: map[string]int64{}}
+}
+
+// setTotal sets the size of the file system holding each path. Only the upgrade's checks read it (the shared-disk
+// floor, alone without the event log and with the log's own beside it), so a test of the log's start gate sets none.
+func (d *fakeDisk) setTotal(total map[string]int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, v := range total {
+		d.total[k] = v
+	}
+}
+
+func (d *fakeDisk) Total(path string) (int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.asked = append(d.asked, "Total "+path)
+	v, ok := d.total[path]
+	if !ok {
+		return 0, fmt.Errorf("fakeDisk: no total size was set for %s", path)
+	}
+	return v, nil
+}
 
 func (d *fakeDisk) set(free map[string]int64, size map[string]int64) {
 	d.mu.Lock()

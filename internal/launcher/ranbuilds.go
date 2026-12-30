@@ -241,7 +241,9 @@ func (l layout) dropRanBuilds() (bool, error) {
 // buildCopies are the bytes of the agent builds' copies an upgrade writes on the state directory's file system: the
 // backup's copy of the builds that ran (of the live builds, when no copy of those is kept), and the refreshed copy of
 // the builds that ran, which the upgrade writes once its builds check has passed when the live builds differ from it.
-type buildCopies struct{ backup, refresh int64 }
+// store is the backup of the API store beside them (storeBackupSize), which the same space check counts;
+// buildCopiesFor leaves it 0.
+type buildCopies struct{ store, backup, refresh int64 }
 
 // buildCopiesFor reads the sizes of an upgrade's agent build copies: the backup copies src; the copy of the builds
 // that ran is refreshed from the agent-builds directory when refresh is set. Each is the sum of the apparent sizes of
@@ -272,23 +274,30 @@ func buildFilesSize(dir string) (int64, error) {
 	return n, err
 }
 
-// checkBuildCopiesFit is the upgrade's check of the space for the agent builds' copies, for a host without the event
-// log, whose floor check counts them itself: made before anything stops, it refuses when
+// checkUpgradeCopiesFit is the upgrade's check of the space for what it writes, for a host without the event log,
+// whose floor check counts the same itself: made before anything stops, it refuses when
 //
-//	free − backup − refresh < 0
+//	free − store − backup − refresh < floor
 //
-// on the state directory's file system, naming the sizes. Nothing to copy asks nothing.
-func checkBuildCopiesFit(d diskReader, l layout, b buildCopies) error {
-	if b.backup+b.refresh == 0 {
-		return nil
-	}
+// on the state directory's file system, naming the sizes: the backup of the API store (its files and the server
+// token), the backup's copy of the agent builds, and the refreshed copy of the builds that run after the upgrade, and
+// the floor. All three land under the state directory (backups/ and agent-builds.ran/), so its free space is the one
+// read. The floor is log rotation's: the larger of 256 MiB and 1% of the file system (spaceFloor, logFloorMin and
+// logFloorDivisor), so an upgrade never leaves a shared disk empty; the file system's size is read through the same
+// seam as its free space, and the message names the floor as the rotation's does (approxBytes).
+func checkUpgradeCopiesFit(d diskReader, l layout, b buildCopies) error {
 	free, err := d.Free(l.dir)
 	if err != nil {
 		return fmt.Errorf("the free space of the state directory: %w", err)
 	}
-	if left := free - b.backup - b.refresh; left < 0 {
-		return fmt.Errorf("refusing to upgrade, nothing was stopped: the agent builds' copies do not fit: %s free on the state directory's file system, less %s for the backup's copy of the agent builds that ran and %s for the refreshed copy of the builds that run after the upgrade, is %s; free space first",
-			FormatByteSize(free), FormatByteSize(b.backup), FormatByteSize(b.refresh), FormatByteSize(left))
+	total, err := d.Total(l.dir)
+	if err != nil {
+		return fmt.Errorf("the size of the state directory's file system: %w", err)
+	}
+	floor := spaceFloor(total, logFloorMin, logFloorDivisor)
+	if left := free - b.store - b.backup - b.refresh; left < floor {
+		return fmt.Errorf("refusing to upgrade, nothing was stopped: the backup and the agent builds' copies do not fit: %s free on the state directory's file system, less %s for the backup of the API store and the server token, %s for the backup's copy of the agent builds that ran and %s for the refreshed copy of the builds that run after the upgrade, is %s, under the floor of %s (the larger of 256 MiB and 1%% of the file system); free space first",
+			FormatByteSize(free), FormatByteSize(b.store), FormatByteSize(b.backup), FormatByteSize(b.refresh), FormatByteSize(left), approxBytes(floor))
 	}
 	return nil
 }
