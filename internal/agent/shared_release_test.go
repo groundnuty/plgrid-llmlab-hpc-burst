@@ -105,8 +105,9 @@ func TestAWaitEndsWhenACoTenantIsRefused(t *testing.T) {
 }
 
 // A co-tenant the desired state no longer lists holds back no engine: A, staged, waits on B's held image build; the
-// desired state then lists A alone, and the pass that drops B (the first report without it) starts A's engine.
-// Fails a wait that counts an Instance no longer desired.
+// desired state then lists A alone, and in the pass that idles B (B dropped, as it has no process left, or still
+// reported with its staging cancelled) A's engine has started. Fails a wait that keeps counting an Instance the
+// desired state no longer lists, for as long as the agent holds it.
 func TestAWaitEndsWhenACoTenantIsRemoved(t *testing.T) {
 	st := newHeldBuilds(shDigestB)
 	h := newHarness(t, harnessOptions{hub: listHub(), gpus: []agentapi.GPU{{Index: 0, Name: "A100", MemoryMiB: 81920}},
@@ -120,11 +121,11 @@ func TestAWaitEndsWhenACoTenantIsRemoved(t *testing.T) {
 	}
 	eventually(t, 30*time.Second, "B's image step to start", func() bool { return slices.Contains(st.seen(), "start "+shDigestB) })
 	h.set(h.sharedState(a))
-	r = h.waitReport("B dropped", 30*time.Second, func(r agentapi.Report) bool {
-		return slices.Equal(listUIDs(r), []string{lUIDA})
+	r = h.waitReport("B idled", 30*time.Second, func(r agentapi.Report) bool {
+		return listInst(r, lUIDB) == nil || listStaging(r, lUIDB).Phase == ""
 	})
 	if w := listWorker0(listInst(r, lUIDA)); w == nil {
-		t.Fatalf("in the pass that dropped B, A's engine did not start: %+v", listInst(r, lUIDA))
+		t.Fatalf("in the pass that idled B, A's engine did not start: %+v; the report lists %v", listInst(r, lUIDA), listUIDs(r))
 	}
 	h.waitReport("A's engine running", 30*time.Second, listRunning(lUIDA))
 }
