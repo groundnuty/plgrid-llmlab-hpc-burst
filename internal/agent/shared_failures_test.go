@@ -26,9 +26,16 @@ func TestANamedDeviceWithNoShareRefusesTheWholeDesiredState(t *testing.T) {
 	pidA := listWorker0(listInst(r, lUIDA)).PID
 
 	h.set(h.sharedState(a, shEntry{entryB(""), shDev(0), 0, shDigestB}))
-	eventually(t, 30*time.Second, "the refusal logged", func() bool {
-		return strings.Contains(h.logs.String(), "it names device 0 and has no share")
+	// The desired state is either refused, and says so in the log, or applied, and B shows in a report.
+	listsB := func() bool {
+		return slices.ContainsFunc(h.backend.Reports(hAllocUID), func(r agentapi.Report) bool { return slices.Contains(listUIDs(r), lUIDB) })
+	}
+	eventually(t, 30*time.Second, "the refusal logged, or B listed", func() bool {
+		return strings.Contains(h.logs.String(), "it names device 0 and has no share") || listsB()
 	})
+	if listsB() {
+		t.Fatalf("a report lists B, whose desired state names device 0 with no share: the malformed desired state was applied")
+	}
 	n := len(h.backend.Reports(hAllocUID))
 	eventually(t, 30*time.Second, "two more reports after the refusal", func() bool { return len(h.backend.Reports(hAllocUID)) >= n+2 })
 	if c := strings.Count(h.logs.String(), "it names device 0 and has no share"); c != 1 {

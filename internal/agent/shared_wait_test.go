@@ -298,13 +298,15 @@ func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		next func(h *harness, a, b shEntry) agentapi.DesiredState
+		// restaged: A runs a new engine after the stop, which ignores TERM too.
+		restaged bool
 	}{
-		{"A no longer listed", func(h *harness, a, b shEntry) agentapi.DesiredState { return h.sharedState(b) }},
+		{"A no longer listed", func(h *harness, a, b shEntry) agentapi.DesiredState { return h.sharedState(b) }, false},
 		{"A's Instance generation raised", func(h *harness, a, b shEntry) agentapi.DesiredState {
 			d := h.sharedState(b, a)
 			d.Instances[1].Generation = 2
 			return d
-		}},
+		}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t, harnessOptions{hub: listHub(), gpus: []agentapi.GPU{{Index: 0, Name: "A100", MemoryMiB: 81920}}})
@@ -346,6 +348,23 @@ func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
 			h.waitReport("B restarted", 30*time.Second, func(r agentapi.Report) bool {
 				w := listWorker0(listInst(r, lUIDB))
 				return w != nil && w.Generation == 1 && w.Phase == agentapi.PartRunning
+			})
+			if !c.restaged {
+				return
+			}
+			// A's restaged engine ignores TERM too: the test kills it, so the agent's own end does not wait out the
+			// stop grace.
+			r = h.waitReport("A's new engine running", 30*time.Second, func(r agentapi.Report) bool {
+				in, w := listInst(r, lUIDA), listWorker0(listInst(r, lUIDA))
+				return in != nil && in.Generation == 2 && w != nil && w.Phase == agentapi.PartRunning
+			})
+			pg := listWorker0(listInst(r, lUIDA)).PID
+			if err := syscall.Kill(-pg, syscall.SIGKILL); err != nil {
+				t.Fatalf("killing A's new group %d: %v", pg, err)
+			}
+			h.waitReport("A's new engine gone", 30*time.Second, func(r agentapi.Report) bool {
+				w := listWorker0(listInst(r, lUIDA))
+				return w != nil && w.Phase == agentapi.PartExited
 			})
 		})
 	}

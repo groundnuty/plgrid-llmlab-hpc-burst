@@ -84,10 +84,14 @@ func TestARestageThatNeedsABuildBesideALoadedCoTenantIsRefused(t *testing.T) {
 		t.Fatalf("removing A's staged image: %v", err)
 	}
 	h.set(at(3, a, b))
-	r = h.waitReport("A's restage at generation 3 failed", 30*time.Second, func(r agentapi.Report) bool {
-		return listStaging(r, lUIDA).Phase == agentapi.StagingFailed
+	// The restage ends one of two ways: its staging fails, or A's image is pulled again (a build beside B's engine).
+	r = h.waitReport("A's restage at generation 3 failed, or its image pulled again", 30*time.Second, func(r agentapi.Report) bool {
+		return listStaging(r, lUIDA).Phase == agentapi.StagingFailed || h.pullsOf(shDigestA) > 1
 	})
 	s := listStaging(r, lUIDA)
+	if s.Phase != agentapi.StagingFailed {
+		t.Fatalf("A's restage at generation 3, beside B's loaded engine, pulled its image again (%d pulls); its staging is %+v: want it failed, with no build", h.pullsOf(shDigestA), s)
+	}
 	if s.Reason != "BuildBesideLoadedCoTenant" || !strings.Contains(s.Message, lUIDB) {
 		t.Fatalf("A's refused restage's staging is %+v: want the reason BuildBesideLoadedCoTenant and a message naming B", s)
 	}
