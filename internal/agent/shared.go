@@ -242,6 +242,40 @@ func (a *Agent) engineWait(in *instance) agentapi.Wait {
 	return agentapi.Wait{}
 }
 
+// stopReplaced tells every worker of the listed Instance in to stop that the desired Instance i replaces or no longer
+// lists: one started for an older Instance or worker generation, or not among i's workers. runInstance and
+// convergeWorkers stop the same workers later in the pass; applyList calls this first for every listed Instance, so
+// that no engine of the pass starts beside one that the same pass begins to stop.
+func (a *Agent) stopReplaced(in *instance, i agentapi.DesiredInstance) {
+	for _, w := range in.workers {
+		var dw *agentapi.DesiredWorker
+		for n := range i.Workers {
+			if i.Workers[n].Name == w.name {
+				dw = &i.Workers[n]
+			}
+		}
+		if dw == nil || i.Generation > w.instGen || dw.Generation > w.generation {
+			a.terminate(w)
+		}
+	}
+}
+
+// restateWaits says, at the end of a list-mode pass, what each listed Instance whose engine waited in it waits for as
+// the pass leaves things: a co-tenant listed after it may have changed in the same pass (its file list came, its
+// image step started), and the report says the wait that holds. A later co-tenant's pass only ever starts something
+// (its staging, its engine) or stops it (stopReplaced, before every start), so a wait found in the pass still holds
+// at its end; only its reason, or the Instance it names, can have changed.
+func (a *Agent) restateWaits() {
+	for _, in := range a.listed {
+		switch in.wait.Reason {
+		case agentapi.WaitImage, agentapi.WaitFileList, agentapi.WaitEngineStarting, agentapi.WaitEngineEnding:
+			if w := a.engineWait(in); w.Reason != "" {
+				in.wait = w
+			}
+		}
+	}
+}
+
 // mayStartEngine reports whether a worker of in may start now (engineWait), keeps what it waits for for its report,
 // and logs a wait when it begins and when it ends.
 func (a *Agent) mayStartEngine(in *instance) bool {

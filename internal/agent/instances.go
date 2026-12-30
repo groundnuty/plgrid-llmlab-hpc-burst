@@ -184,6 +184,19 @@ func (a *Agent) applyList(is []agentapi.DesiredInstance) []TunnelInstance {
 	for _, in := range a.listed {
 		in.desiredNow = desired[in.uid]
 	}
+	// Every stop of this pass comes before any start (shared.go): an Instance no longer listed is told to stop, and so
+	// is every process of a listed one that this desired state replaces, before any listed Instance runs, so no engine
+	// starts in the pass in which another engine on its device begins to end; engineWait sees that one ending.
+	for _, in := range a.listed {
+		if !desired[in.uid] {
+			a.idleInstance(in)
+		}
+	}
+	for n, i := range runs {
+		if in := order[n]; !in.refused {
+			a.stopReplaced(in, i)
+		}
+	}
 	var serve []TunnelInstance
 	for n, i := range runs {
 		in := order[n]
@@ -195,11 +208,11 @@ func (a *Agent) applyList(is []agentapi.DesiredInstance) []TunnelInstance {
 		a.convergeRouter(in, i)
 		serve = append(serve, TunnelInstance{UID: in.uid, Socket: in.own.fwd.Path(), Dir: in.own.dir})
 	}
+	a.restateWaits()
 	for _, in := range a.listed {
 		if desired[in.uid] {
 			continue
 		}
-		a.idleInstance(in)
 		if in.anyLive() {
 			order = append(order, in)
 			continue
