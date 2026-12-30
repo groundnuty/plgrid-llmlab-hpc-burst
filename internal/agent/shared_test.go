@@ -530,12 +530,14 @@ func TestASharedInstanceNeverStartsMoreWorkersUncapped(t *testing.T) {
 		Name: agentapi.WorkerName(1), EngineSocket: agentapi.ContainerEngineSocket(agentapi.WorkerName(1)),
 	})
 	h.set(d)
-	r = h.waitReport("worker-1 failed its start", 30*time.Second, func(r agentapi.Report) bool {
+	// The first report with worker-1 is from the pass that tried to start it: there it has failed its start, where a
+	// wrong implementation would show it started.
+	r = h.waitReport("worker-1 in a report", 30*time.Second, func(r agentapi.Report) bool {
 		if r.Instance == nil {
 			return false
 		}
 		for _, w := range r.Instance.Workers {
-			if w.Name == agentapi.WorkerName(1) && w.Phase == agentapi.PartExited {
+			if w.Name == agentapi.WorkerName(1) {
 				return true
 			}
 		}
@@ -548,8 +550,8 @@ func TestASharedInstanceNeverStartsMoreWorkersUncapped(t *testing.T) {
 				t.Errorf("worker-0 is %s with PID %d, want still running as %d", w.Phase, w.PID, pid)
 			}
 		case agentapi.WorkerName(1):
-			if w.ExitCode == nil || *w.ExitCode != 127 || !strings.Contains(w.LogTail, "is one worker's") {
-				t.Errorf("worker-1: exit %v, log tail %q; want 127 and the reason", w.ExitCode, w.LogTail)
+			if w.Phase != agentapi.PartExited || w.ExitCode == nil || *w.ExitCode != 127 || !strings.Contains(w.LogTail, "is one worker's") {
+				t.Errorf("worker-1 is %s, exit %v, log tail %q; want its start failed, 127 and the reason", w.Phase, w.ExitCode, w.LogTail)
 			}
 		}
 	}
