@@ -341,6 +341,10 @@ func TestUpgradeHealthCheckTakesAFrontWithoutKeys(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(s.l.dir, "last-up.json"), []byte(lu), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			// The record must be one the launcher reads, or a pass would only be the no-record case again.
+			if _, err := ReadLastUp(s.l.dir); err != nil {
+				t.Fatalf("the hand-written last-up.json is not read: %v", err)
+			}
 		}
 		s.writeSupervisorFile(s.supRec, EntryRecord{Name: "front", Health: s.health, State: entryRunning, Proc: &s.childRec})
 		addr := clientStub(t, code)
