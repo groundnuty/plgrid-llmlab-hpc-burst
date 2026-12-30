@@ -109,7 +109,7 @@ func (p *pass) overlap(in *v1alpha1.Instance) (overlapCheck, error) {
 
 func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 	pv := p.pvOf(in.Labels)
-	a := p.allocs[in.Spec.AllocationRef.Name]
+	a := p.allocNamed(in.Spec.AllocationRef.Name)
 	if pv == nil || !pv.usable() || pv.tooShort != "" || a == nil || a.Spec.ForProvider.Batch == nil || p.specErr != "" || p.md == nil {
 		return overlapCheck{beside: true}, nil
 	}

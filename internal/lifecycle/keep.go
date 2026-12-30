@@ -192,7 +192,12 @@ func failureReleaseCause(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) stri
 // writeReleaseCause records the release cause on the Allocation before anything else of the release is written, so a
 // release cut short and retried by the tombstone keeps it (HBEP-7, Keep on failure, The bounds: its cause, naming the
 // bound, is recorded on the Allocation before the delete).
-func (p *pass) writeReleaseCause(a *v1alpha1.Allocation, why string) error {
+func (p *pass) writeReleaseCause(a *v1alpha1.Allocation, why string, failing types.UID) error {
+	// A release cause refuses every claim, so it is written only past the release gate (shareHeld), as deleteAllocation
+	// writes it, the failing Instance, not ended yet, aside; without a share record the gate holds nothing.
+	if held, err := p.shareHeld(a, failing); held || err != nil {
+		return err
+	}
 	cause := releaseCause(why)
 	if a.Annotations[v1alpha1.AnnotationReleaseCause] == cause {
 		return nil
@@ -259,10 +264,12 @@ func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, rea
 	_, maxRetries, ok := keepSettings(pv)
 	// A deployment that is gone or shutting down places nothing more, so nothing is kept for it.
 	if p.md == nil || p.shutdown || p.keepWindowExcluded(in) || !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
-		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) {
+		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) || p.foreign[alloc.Name] != nil {
+		// Nor on a shared Allocation another deployment created: warm placement, which takes the retry, places only on
+		// this deployment's own (HBEP-259).
 		return keepDecision{}
 	}
-	for _, o := range p.liveOn(alloc.Name) {
+	for _, o := range p.occupants(alloc.Name) {
 		if o.UID != in.UID {
 			return keepDecision{} // a shared Allocation: kept only when the failed Instance was its last (HBEP-259)
 		}

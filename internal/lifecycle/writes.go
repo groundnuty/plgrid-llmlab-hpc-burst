@@ -143,6 +143,11 @@ func (p *pass) deleteAllocation(a *v1alpha1.Allocation, why string) error {
 	if !a.DeletionTimestamp.IsZero() {
 		return nil
 	}
+	// The release gate of a shared Allocation, read from this object, whose resourceVersion the cause's Update carries
+	// (HBEP-259, phase 1, The share record; shareHeld). Without a share record it holds nothing.
+	if held, err := p.shareHeld(a, ""); held || err != nil {
+		return err
+	}
 	// An Allocation that an Executing Operation committed to release is released for that Operation, whichever
 	// path of the pass deletes it: the cause is the Operation's alone (operationCause; HBEP-10, Audit).
 	if c, ok := p.operationCause(a); ok {

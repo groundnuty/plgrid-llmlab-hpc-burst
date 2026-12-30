@@ -137,6 +137,12 @@ type pass struct {
 
 	allocs map[string]*v1alpha1.Allocation
 	insts  []*v1alpha1.Instance
+	// shares are the pass's Allocations that carry a share record (HBEP-259, phase 1), by name, each with the Instances
+	// of every other deployment on it and those deployments; foreign are the shared Allocations another deployment
+	// created that an Instance of this deployment is on (shares.go, loadShares). Both stay empty while no Allocation
+	// carries a record, and every decision is then as before.
+	shares  map[string]*shareView
+	foreign map[string]*v1alpha1.Allocation
 	// ops are the Operations that name this ModelDeployment, in the order they were created (operations.go). They are
 	// read at the start of run, before step 6, so every Allocation delete of the pass sees which one an Executing
 	// Operation committed (deleteAllocation, operationCause); opsLoaded says they were.
@@ -386,7 +392,8 @@ func (p *pass) observe() error {
 		}
 		return a.Name < b.Name
 	})
-	return nil
+	// What the share records need, read only for a record (shares.go).
+	return p.loadShares()
 }
 
 // ownedBy reports whether the Instance belongs to the ModelDeployment: its

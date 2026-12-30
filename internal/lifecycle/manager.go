@@ -426,7 +426,7 @@ type lifecycleWatch struct {
 // to the check at the same line.
 func lifecycleWatches(c client.Client) []lifecycleWatch {
 	return []lifecycleWatch{
-		{&v1alpha1.Allocation{}, handler.EnqueueRequestsFromMapFunc(allocationToDeployment)},
+		{&v1alpha1.Allocation{}, handler.EnqueueRequestsFromMapFunc(allocationToDeployments(c))},
 		{&v1alpha1.Instance{}, handler.EnqueueRequestsFromMapFunc(instanceToDeployment)},
 		{&v1alpha1.Provider{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 			return deploymentsAllowing(ctx, c, map[string]bool{o.GetName(): true})
@@ -544,6 +544,45 @@ func allocationToDeployment(_ context.Context, o client.Object) []reconcile.Requ
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: a.Namespace, Name: a.Spec.ModelDeploymentRef.Name}}}
+}
+
+// allocationToDeployments maps an Allocation to the deployment that created it (allocationToDeployment) and, when it
+// carries a share record, to every other deployment on it: each one its record names, and each one with an Instance on
+// it, read from the cache (HBEP-259, phase 1, Who sees whom: "its events map to all of them"). An Allocation without a
+// record maps as before, with no read. A record that does not decode maps to the deployments with an Instance on it.
+func allocationToDeployments(c client.Reader) func(context.Context, client.Object) []reconcile.Request {
+	return func(ctx context.Context, o client.Object) []reconcile.Request {
+		out := allocationToDeployment(ctx, o)
+		a, ok := o.(*v1alpha1.Allocation)
+		if !ok || !hasShareRecord(a) {
+			return out
+		}
+		names := map[string]bool{}
+		for _, r := range out {
+			names[r.Name] = true
+		}
+		if entries, err := v1alpha1.DecodeShares(a.Annotations[v1alpha1.AnnotationShares]); err == nil {
+			for _, e := range entries {
+				names[e.Deployment] = true
+			}
+		}
+		var il v1alpha1.InstanceList
+		if err := c.List(ctx, &il, client.InNamespace(a.Namespace)); err == nil {
+			for i := range il.Items {
+				if il.Items[i].Spec.AllocationRef.Name != a.Name {
+					continue
+				}
+				if d, ok := controllerDeployment(&il.Items[i]); ok {
+					names[d] = true
+				}
+			}
+		}
+		reqs := make([]reconcile.Request, 0, len(names))
+		for _, n := range orderedKeys(names) {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: a.Namespace, Name: n}})
+		}
+		return reqs
+	}
 }
 
 // instanceToDeployment maps an Instance to its controller owner, also once the

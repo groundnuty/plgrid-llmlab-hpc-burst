@@ -201,7 +201,7 @@ func (b *planBuilder) emptiedBy(a *v1alpha1.Allocation, taken map[types.UID]bool
 	if a == nil {
 		return false
 	}
-	for _, in := range b.p.liveOn(a.Name) {
+	for _, in := range b.p.occupants(a.Name) {
 		if !taken[in.UID] {
 			return false
 		}
@@ -253,7 +253,7 @@ func (b *planBuilder) release(r v1alpha1.ReleaseParameters) string {
 		return "a Release names its Allocations or a selector"
 	}
 	for _, a := range chosen {
-		if live := p.liveOn(a.Name); len(live) > 0 {
+		if live := p.occupants(a.Name); len(live) > 0 {
 			return fmt.Sprintf("Allocation %s hosts a live Instance (%s): a Release covers Allocations that host none; scale or end the deployment instead", a.Name, live[0].Name)
 		}
 	}
