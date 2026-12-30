@@ -210,8 +210,9 @@ func (p *pass) instsOn(alloc string) []*v1alpha1.Instance {
 }
 
 // shareHeld is the release gate (HBEP-259, phase 1, The share record: "the release writes it, by compare-and-swap, only
-// when the share record lists no live Instance"): an Allocation that carries a record and on which an Instance of any
-// deployment lives, the Instance except aside (the one whose end asks for the release), is not released. The one rule
+// when no Instance on the Allocation lives, of any of its deployments, other than the one whose end asks for the
+// release"): an Allocation that carries a record and on which an Instance of any deployment lives, listed in the record
+// or not, the Instance except aside (the one whose end asks for the release), is not released. The one rule
 // for every release on a shared Allocation follows from it: a failure, a deletion or a cancel ends its own Instance
 // and leaves the Allocation to its co-tenant (endAlone). The gate is read from the object whose resourceVersion the
 // release cause's Update carries (deleteAllocation), so a claim written since the pass read it fails that Update and
@@ -331,17 +332,20 @@ func (p *pass) owesRelease(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bo
 	return false
 }
 
-// keepsFinalizer reports whether an ended Instance keeps its drain finalizer for now: it owes its Allocation a release
-// that a co-tenant holds back (a shared Allocation, not released), so it must not vanish before the release is made
-// (HBEP-7, Release: the release is made durable before the finalizer goes). Without a share record it is false.
+// keepsFinalizer reports whether an ended Instance keeps its drain finalizer for now (HBEP-259, phase 1, Failures and
+// release: The held finalizer): it owes its Allocation a release that a co-tenant holds back (a shared Allocation, not
+// released), so it must not vanish before the release is made. Both callers ask it only after the release was tried, so
+// an owed release on an Allocation not being deleted is one the gate held. The hold ends when the release is made, or
+// when the Instance has ended alone (owesRelease). Without a share record it is false.
 func (p *pass) keepsFinalizer(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bool {
 	return alloc != nil && hasShareRecord(alloc) && alloc.DeletionTimestamp.IsZero() && p.owesRelease(in, alloc)
 }
 
 // neverBack reports whether this deployment may never place on the Allocation again (HBEP-259, phase 1, Failures and
-// release: "a deployment never places on an Allocation where its ended Instance failed (the tombstone says so)"): an
-// Instance of this deployment failed on it while a co-tenant lived and was marked to end alone there (annotationEndedAlone). A
-// failure that owes its release keeps the Allocation from warm placement anyway (releasePending), and a kept failure
+// release: "a deployment never places on an Allocation where its ended Instance failed (the tombstone's `ended-alone`
+// mark says so)"): an Instance of this deployment failed on it while a co-tenant lived and was marked to end alone there
+// (annotationEndedAlone). A failure that owes its release keeps the Allocation from warm placement anyway
+// (releasePending), and a kept failure
 // is keep on failure's retry, which places on it by design. Without a share record it is false, so placement is as
 // before. The claim that turns sharing on refuses a claim by such a deployment on the same reading.
 func (p *pass) neverBack(a *v1alpha1.Allocation) bool {

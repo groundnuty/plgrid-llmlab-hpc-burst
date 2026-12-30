@@ -939,3 +939,223 @@ func TestShareRecordAFailedAllocationReadFailsThePass(t *testing.T) {
 		})
 	}
 }
+
+// shDrain is the drain finalizer's name, spelled out (HBEP-11, Draining before deletion).
+const shDrain = "hpcburst.groundnuty.github.io/drain"
+
+// TestShareRecordRetentionCountsANeverBackDeployment: md-y's y1 failed on md-x's shared Allocation while x1 lived, so it
+// ended alone there: its ended-alone mark is written and its claim is gone from the record, and md-y can never place on
+// that Allocation again. x1 has ended since (cleanly), so the Allocation is empty and its record lists nobody: md-y is
+// one of its deployments only by y1's tombstone (HBEP-259, phase 1, Who sees whom). Its release time still counts
+// (Retention, amended 2026-12-30): md-x alone (ReleaseWhenIdle 10m, idle since 07:00) would release it at 08:00, but md-y
+// keeps it until 10:00, the latest, and it goes only past 10:00, naming both. First, y1's own tombstone releases nothing
+// (it owes no release, having ended alone), so retention is the only rule deciding. Control: with no Instance of md-y on
+// it, the same Allocation goes at 08:00, so what keeps it is md-y's never-back Instance.
+func TestShareRecordRetentionCountsANeverBackDeployment(t *testing.T) {
+	until := metav1.NewTime(shT0.Add(2 * time.Hour)) // 10:00
+	fixture := func(t *testing.T, withY1 bool) *shFix {
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		mdy.Spec.RetentionPolicy = &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionKeep, Until: &until}
+		a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, "[]")
+		a.Spec.RetentionPolicy = &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: dur(10 * time.Minute)}
+		a.Annotations["hpcburst.groundnuty.github.io/idle-since"] = "2026-12-30T07:00:00Z"
+		x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded)
+		x1End := metav1.NewTime(shT0.Add(-time.Hour))
+		x1.Status.EndTime = &x1End
+		objs := []client.Object{mdx, mdy, a, x1}
+		if withY1 {
+			// A FAILED Instance that ended alone: a failure's reason, the mark naming the Allocation, no claim in the record,
+			// and its finalizer gone (both writes landed).
+			y1 := shInst("y1", mdy, "alloc-a", v1alpha1.InstanceEnded)
+			y1End := metav1.NewTime(shT0.Add(-90 * time.Minute))
+			y1.Status.EndReason, y1.Status.EndTime = "QualificationFailed", &y1End
+			y1.Annotations = map[string]string{shEndedAlone: "alloc-a"}
+			objs = append(objs, y1)
+		}
+		return newShFix(t, nil, objs...)
+	}
+	retain := func(t *testing.T, f *shFix, at time.Time) (*pass, *v1alpha1.Allocation) {
+		t.Helper()
+		p := f.pass("md-x", at)
+		if err := p.retention(); err != nil {
+			t.Fatal(err)
+		}
+		return p, f.alloc("alloc-a")
+	}
+
+	f := fixture(t, true)
+	if y1 := f.inst("y1"); y1.Status.EndReason != "QualificationFailed" || y1.Annotations[shEndedAlone] != "alloc-a" || f.alloc("alloc-a").Annotations[shKey] != "[]" {
+		t.Fatalf("the fixture is not a failure that ended alone: reason %q, mark %q, record %s", y1.Status.EndReason, y1.Annotations[shEndedAlone], f.alloc("alloc-a").Annotations[shKey])
+	}
+	py := f.pass("md-y", shT0)
+	if err := py.instances(); err != nil {
+		t.Fatal(err)
+	}
+	if a := f.alloc("alloc-a"); !a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "" {
+		t.Fatalf("y1's tombstone released the Allocation (cause %q): a failure that ended alone owes no release", a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+
+	p, a := retain(t, f, shT0)
+	if !a.DeletionTimestamp.IsZero() {
+		t.Fatalf("released at 08:00 (%q): md-y, never back, still keeps it until 10:00", a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+	if !p.next.Equal(until.Time) {
+		t.Errorf("the next pass is asked for %s, want 2026-12-30T10:00:00Z, md-y's release time", p.next.Format(time.RFC3339))
+	}
+	_, a = retain(t, f, until.Add(time.Second))
+	want := "md-x: released when idle, after 10m0s; md-y: kept until 2026-12-30T10:00:00Z"
+	if a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != want {
+		t.Errorf("past 10:00: deleting %v, cause %q; want released, %q", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause], want)
+	}
+
+	// Control: no Instance of md-y on it, so md-x is its only deployment.
+	f = fixture(t, false)
+	if _, a = retain(t, f, shT0); a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "released when idle, after 10m0s" {
+		t.Errorf("control, md-x alone: deleting %v, cause %q; want released at 08:00, released when idle, after 10m0s", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+	}
+}
+
+// TestShareRecordAHeldFinalizer is the held finalizer (HBEP-259, phase 1, Failures and release, amended 2026-12-30): on an
+// Allocation with a share record, a failed Instance keeps its drain finalizer while it owes a release that a live
+// co-tenant holds back, and loses it once the release is made, or once it has ended alone.
+func TestShareRecordAHeldFinalizer(t *testing.T) {
+	// x1 has no claim in the record (placed without one), so it can't end alone: its failure owes the release until
+	// nothing on the Allocation lives. Its finalizer stays through the failing pass and a later one while y1 lives, and
+	// goes in the pass that makes the release once y1 has ended.
+	t.Run("the release is made", func(t *testing.T) {
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		f := newShFix(t, nil, mdx, mdy, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-y", "y1"))),
+			shInst("x1", mdx, "alloc-a", v1alpha1.InstanceStarting), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceReady))
+		if fin := f.inst("x1").Finalizers; len(fin) != 1 || fin[0] != shDrain {
+			t.Fatalf("x1 starts with finalizers %v, want [%s]", fin, shDrain)
+		}
+		p := f.pass("md-x", shT0)
+		if err := p.fail(ownInst(t, p, "x1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+			t.Fatal(err)
+		}
+		x1 := f.inst("x1")
+		if x1.Status.Phase != "ended" || x1.Status.EndReason != "QualificationFailed" || x1.Annotations[shEndedAlone] != "" {
+			t.Fatalf("x1 is %q, reason %q, mark %q; want ended, QualificationFailed, unmarked (it has no claim)", x1.Status.Phase, x1.Status.EndReason, x1.Annotations[shEndedAlone])
+		}
+		if len(x1.Finalizers) != 1 || x1.Finalizers[0] != shDrain {
+			t.Errorf("after its failure under the live y1, x1's finalizers are %v, want [%s]: it owes the release y1 holds back", x1.Finalizers, shDrain)
+		}
+		if a := f.alloc("alloc-a"); !a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "" || a.Annotations[shKey] != shRecord(shEntry("md-y", "y1")) {
+			t.Fatalf("y1 lives: deleting %v, cause %q, record %s; want held, the record as it was", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause], a.Annotations[shKey])
+		}
+
+		p = f.pass("md-x", shT0.Add(time.Minute))
+		if err := p.instances(); err != nil {
+			t.Fatal(err)
+		}
+		if fin := f.inst("x1").Finalizers; len(fin) != 1 || fin[0] != shDrain {
+			t.Errorf("a later pass with y1 still live: x1's finalizers are %v, want [%s]", fin, shDrain)
+		}
+		if a := f.alloc("alloc-a"); !a.DeletionTimestamp.IsZero() {
+			t.Fatalf("released under the live y1 (cause %q)", a.Annotations[v1alpha1.AnnotationReleaseCause])
+		}
+
+		y1 := f.inst("y1")
+		et := metav1.NewTime(shT0.Add(time.Minute))
+		y1.Status.Phase, y1.Status.EndReason, y1.Status.EndTime = v1alpha1.InstanceEnded, v1alpha1.ReasonDrained, &et
+		if err := f.c.Status().Update(context.Background(), y1); err != nil {
+			t.Fatal(err)
+		}
+		p = f.pass("md-x", shT0.Add(2*time.Minute))
+		if err := p.instances(); err != nil {
+			t.Fatal(err)
+		}
+		if a := f.alloc("alloc-a"); a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "Instance x1 failed: QualificationFailed" {
+			t.Fatalf("nothing lives on it: deleting %v, cause %q; want released by x1's failure", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause])
+		}
+		if fin := f.inst("x1").Finalizers; len(fin) != 0 {
+			t.Errorf("the release is made and x1 keeps its finalizers %v", fin)
+		}
+	})
+
+	// x1 has a claim; the failing pass marks it, then its claim's removal is refused once (a conflict), so the pass stops
+	// with x1 marked, its claim still there, and its finalizer on. The next pass, y1 still live, removes the claim: x1 has
+	// ended alone, its finalizer goes, and the Allocation stays.
+	t.Run("it ends alone", func(t *testing.T) {
+		refuse := true
+		funcs := interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*v1alpha1.Allocation); ok && refuse {
+				refuse = false
+				return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("allocations").GroupResource(), obj.GetName(), errInjected)
+			}
+			return c.Update(ctx, obj, opts...)
+		}}
+		mdx, mdy := shMD("md-x"), shMD("md-y")
+		f := newShFix(t, &funcs, mdx, mdy, shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1"))),
+			shInst("x1", mdx, "alloc-a", v1alpha1.InstanceStarting), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceReady))
+		if fin := f.inst("x1").Finalizers; len(fin) != 1 || fin[0] != shDrain {
+			t.Fatalf("x1 starts with finalizers %v, want [%s]", fin, shDrain)
+		}
+		p := f.pass("md-x", shT0)
+		if err := p.fail(ownInst(t, p, "x1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); !apierrors.IsConflict(err) {
+			t.Fatalf("the failing pass returned %v, want the injected conflict on the claim's removal", err)
+		}
+		x1 := f.inst("x1")
+		if x1.Status.Phase != "ended" || x1.Annotations[shEndedAlone] != "alloc-a" {
+			t.Fatalf("x1 is %q with mark %q; want ended and marked alloc-a before its claim's removal", x1.Status.Phase, x1.Annotations[shEndedAlone])
+		}
+		if len(x1.Finalizers) != 1 || x1.Finalizers[0] != shDrain {
+			t.Errorf("marked with its claim still in the record, x1's finalizers are %v, want [%s]: it still owes the release", x1.Finalizers, shDrain)
+		}
+		if got, want := f.alloc("alloc-a").Annotations[shKey], shRecord(shEntry("md-x", "x1"), shEntry("md-y", "y1")); got != want {
+			t.Fatalf("the refused removal changed the record to %s, want %s", got, want)
+		}
+
+		p = f.pass("md-x", shT0.Add(time.Minute))
+		if err := p.instances(); err != nil {
+			t.Fatal(err)
+		}
+		a := f.alloc("alloc-a")
+		if !a.DeletionTimestamp.IsZero() || a.Annotations[v1alpha1.AnnotationReleaseCause] != "" || a.Annotations[shKey] != shRecord(shEntry("md-y", "y1")) {
+			t.Fatalf("y1 lives: deleting %v, cause %q, record %s; want the Allocation kept, x1's claim gone", !a.DeletionTimestamp.IsZero(), a.Annotations[v1alpha1.AnnotationReleaseCause], a.Annotations[shKey])
+		}
+		if fin := f.inst("x1").Finalizers; len(fin) != 0 {
+			t.Errorf("x1 has ended alone and keeps its finalizers %v", fin)
+		}
+	})
+}
+
+// TestShareRecordAFailureOnAnotherDeploymentsAllocationIsNotKept (HBEP-7, Keep on failure, the shared-Allocation bullet,
+// amended 2026-12-30): md-y's y1 fails, on keepOnFailure's Provider, on an Allocation md-x created, when y1 is the only
+// Instance living on it (md-x's x1 ended). It isn't kept, since warm placement places md-y's retry only on md-y's own
+// Allocations: it is released at once for y1's failure, with no kept mark. Control: the same failure on an Allocation md-y
+// created is kept, so it is the creator that decides.
+func TestShareRecordAFailureOnAnotherDeploymentsAllocationIsNotKept(t *testing.T) {
+	for _, creator := range []string{"md-x", "md-y"} {
+		t.Run("created by "+creator, func(t *testing.T) {
+			mdx, mdy := shMD("md-x"), shMD("md-y")
+			f := newShFix(t, nil, mdx, mdy, shAlloc("alloc-a", creator, v1alpha1.AllocationRunning, shRecord(shEntry("md-y", "y1"))),
+				shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded), shInst("y1", mdy, "alloc-a", v1alpha1.InstanceStarting))
+			p := f.pass("md-y", shT0)
+			p.pvByName = map[string]*providerView{rigProvider: keepOnFailureView()}
+			a := p.allocNamed("alloc-a")
+			if a == nil {
+				t.Fatal("md-y's pass reads no Allocation for y1")
+			}
+			if err := p.fail(ownInst(t, p, "y1"), a, v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
+				t.Fatal(err)
+			}
+			got := f.alloc("alloc-a")
+			if creator == "md-y" {
+				if !got.DeletionTimestamp.IsZero() || got.Annotations[kfLitKept] == "" {
+					t.Errorf("control, md-y's own Allocation: deleting %v, kept mark %q; want kept after the failure", !got.DeletionTimestamp.IsZero(), got.Annotations[kfLitKept])
+				}
+				return
+			}
+			if got.DeletionTimestamp.IsZero() || got.Annotations[v1alpha1.AnnotationReleaseCause] != "Instance y1 failed: QualificationFailed" {
+				t.Errorf("md-x's Allocation: deleting %v, cause %q; want released at once, Instance y1 failed: QualificationFailed", !got.DeletionTimestamp.IsZero(), got.Annotations[v1alpha1.AnnotationReleaseCause])
+			}
+			if m := got.Annotations[kfLitKept]; m != "" {
+				t.Errorf("md-x's Allocation carries the kept mark %q for md-y's failure", m)
+			}
+			if m := f.inst("y1").Annotations[kfLitKept]; m != "" {
+				t.Errorf("y1 is marked kept after its failure (%q) on an Allocation md-y did not create", m)
+			}
+		})
+	}
+}
