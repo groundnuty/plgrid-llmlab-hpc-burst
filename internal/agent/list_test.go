@@ -600,6 +600,17 @@ func TestListModeStopsARemovedInstanceAndReportsItUntilGone(t *testing.T) {
 	if want := []agent.TunnelInstance{{UID: lUIDB, Socket: filepath.Join(h.runDir, lUIDB, "serve.sock"), Dir: filepath.Join(h.runDir, lUIDB)}}; !slices.Equal(listed, want) {
 		t.Errorf("the tunnel was last told %+v, want B alone", listed)
 	}
+	// Listed again, A runs again in the namespace this agent made for it, with a new process.
+	d = h.listState(b, a)
+	d.Settings.StopGrace = agentapi.Duration(2 * time.Second)
+	h.set(d)
+	r = h.waitReport("A running again", 20*time.Second, listRunning(lUIDA, lUIDB))
+	if w := listWorker0(listInst(r, lUIDA)); w.EngineSocket != filepath.Join(h.runDir, lUIDA, "run", "worker-0.sock") {
+		t.Errorf("A listed again listens on %q", w.EngineSocket)
+	}
+	if n := len(h.execs()); n != 3 {
+		t.Errorf("%d execs, want A's two and B's one", n)
+	}
 }
 
 // Idle applies to every listed Instance: each worker stops, each stays reported in its order, and the tunnel
@@ -658,29 +669,29 @@ func TestListModeReportsFollowTheDesiredOrder(t *testing.T) {
 	a, b := entryA(""), entryB("")
 	h.set(h.listState(b, a))
 	h.waitReport("both listed Instances running", 30*time.Second, listRunning(lUIDA, lUIDB))
-	time.Sleep(1500 * time.Millisecond) // several reports at the report interval
-	n := 0
-	for _, r := range h.backend.Reports(hAllocUID) {
-		if len(r.Instances) == 2 {
-			n++
-			if got := listUIDs(r); !slices.Equal(got, []string{lUIDB, lUIDA}) {
-				t.Fatalf("a report lists %v, want the desired order B, A", got)
+	both := func(rs []agentapi.Report) []agentapi.Report {
+		var out []agentapi.Report
+		for _, r := range rs {
+			if len(r.Instances) == 2 {
+				out = append(out, r)
 			}
 		}
+		return out
 	}
-	if n < 5 {
-		t.Fatalf("%d reports of both Instances, want at least 5 to tell an order", n)
+	// At least 5 reports of both, at the report interval, to tell an order from a map's.
+	eventually(t, 20*time.Second, "5 reports of both Instances", func() bool { return len(both(h.backend.Reports(hAllocUID))) >= 5 })
+	for _, r := range both(h.backend.Reports(hAllocUID)) {
+		if got := listUIDs(r); !slices.Equal(got, []string{lUIDB, lUIDA}) {
+			t.Fatalf("a report lists %v, want the desired order B, A", got)
+		}
 	}
 	h.set(h.listState(a, b))
 	h.waitReport("the new order", 10*time.Second, func(r agentapi.Report) bool {
 		return slices.Equal(listUIDs(r), []string{lUIDA, lUIDB})
 	})
 	since := len(h.backend.Reports(hAllocUID))
-	time.Sleep(1500 * time.Millisecond)
+	eventually(t, 20*time.Second, "5 reports after the new order", func() bool { return len(h.backend.Reports(hAllocUID))-since >= 5 })
 	later := h.backend.Reports(hAllocUID)[since:]
-	if len(later) < 5 {
-		t.Fatalf("%d reports after the new order, want at least 5", len(later))
-	}
 	for _, r := range later {
 		if got := listUIDs(r); !slices.Equal(got, []string{lUIDA, lUIDB}) {
 			t.Fatalf("a report after the new order lists %v, want A, B", got)
@@ -813,28 +824,62 @@ func TestListModeRefusesAnInstanceWhoseSocketPathDoesNotFit(t *testing.T) {
 	}
 }
 
-// A listed Instance whose namespace cannot be made (here, its directory's path is taken by a file) is refused alone:
-// it is reported with its staging failed, the report naming no path, while the other runs. Fails a refusal that
-// stops the whole list, or one that reports the path.
+// A listed Instance whose namespace cannot be made fresh is refused alone: it is reported with its staging failed,
+// the report naming no path, while the other runs. Its path taken by a file is one case; the others are what an
+// engine of the single mode, whose run directory is the flat one bound read-write, could leave there for a later
+// listed Instance (#828): a symlink to another directory, or a directory of its own whose run directory is a
+// symlink. Nothing is made in, or bound from, what the symlinks point at. Fails a namespace made with MkdirAll (which
+// takes over an existing directory or a symlink to one), and a refusal that stops the whole list or reports a path.
 func TestListModeRefusesOnlyTheInstanceWhoseNamespaceCannotBeMade(t *testing.T) {
-	h := newHarness(t, harnessOptions{hub: listHub()})
-	if err := os.WriteFile(filepath.Join(h.runDir, lUIDA), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	h.set(h.listState(entryA(""), entryB("")))
-	r := h.waitReport("B running", 30*time.Second, listRunning(lUIDB))
-	in := listInst(r, lUIDA)
-	if in == nil || in.Staging == nil || in.Staging.Phase != agentapi.StagingFailed || !strings.HasPrefix(in.Staging.Message, "refused: ") {
-		t.Fatalf("A's report %+v, want refused", in)
-	}
-	if strings.Contains(in.Staging.Message, h.root) {
-		t.Errorf("A's refusal names a path: %q", in.Staging.Message)
-	}
-	if got := listUIDs(r); !slices.Equal(got, []string{lUIDA, lUIDB}) {
-		t.Errorf("the report lists %v, want both in the desired order", got)
-	}
-	execOf(t, h.execs(), filepath.Join(h.runDir, lUIDB, "run"))
-	if len(h.execs()) != 1 {
-		t.Errorf("%d execs, want B's alone", len(h.execs()))
+	for _, tc := range []struct {
+		name  string
+		plant func(t *testing.T, at, elsewhere string)
+	}{
+		{"a file at its path", func(t *testing.T, at, _ string) {
+			if err := os.WriteFile(at, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a symlink to another directory", func(t *testing.T, at, elsewhere string) {
+			if err := os.Symlink(elsewhere, at); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a directory whose run directory is a symlink", func(t *testing.T, at, elsewhere string) {
+			if err := os.Mkdir(at, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, filepath.Join(at, "run")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, harnessOptions{hub: listHub()})
+			elsewhere := filepath.Join(h.root, "elsewhere")
+			if err := os.Mkdir(elsewhere, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tc.plant(t, filepath.Join(h.runDir, lUIDA), elsewhere)
+			h.set(h.listState(entryA(""), entryB("")))
+			r := h.waitReport("B running", 30*time.Second, listRunning(lUIDB))
+			in := listInst(r, lUIDA)
+			if in == nil || in.Staging == nil || in.Staging.Phase != agentapi.StagingFailed || !strings.HasPrefix(in.Staging.Message, "refused: ") {
+				t.Fatalf("A's report %+v, want refused", in)
+			}
+			if strings.Contains(in.Staging.Message, h.root) {
+				t.Errorf("A's refusal names a path: %q", in.Staging.Message)
+			}
+			if got := listUIDs(r); !slices.Equal(got, []string{lUIDA, lUIDB}) {
+				t.Errorf("the report lists %v, want both in the desired order", got)
+			}
+			execOf(t, h.execs(), filepath.Join(h.runDir, lUIDB, "run"))
+			if len(h.execs()) != 1 {
+				t.Errorf("%d execs, want B's alone", len(h.execs()))
+			}
+			if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+				t.Errorf("the agent made %v (%v) in the directory a symlink points at", entries, err)
+			}
+		})
 	}
 }

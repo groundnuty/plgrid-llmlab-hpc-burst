@@ -156,6 +156,8 @@ type Agent struct {
 	// listed holds the list mode's Instances (instances.go), in the order of the reports: the last desired order,
 	// then those no longer desired that are still stopping. Never at once with inst.
 	listed []*instance
+	// madeSpaces holds every list-mode Instance directory this agent made (makeOwnSpace).
+	madeSpaces map[string]bool
 	// malformedLogged is the Version of the last malformed desired state
 	// logged, so one is logged once, not at every converge.
 	malformedLogged string

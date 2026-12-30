@@ -269,8 +269,11 @@ func publicText(err error) string {
 
 // makeOwnSpace makes a list-mode Instance's namespace under the run directory and its log directory, and listens on
 // its serving socket. It checks first that each socket path in it fits a Unix socket address (maxSocketPath), as
-// MakeRunDir does for the flat layout. The engine home is made and checked before every launch (ensureEngineHome),
-// as the flat layout's is. On an error the returned space has its paths and no forwarder.
+// MakeRunDir does for the flat layout. The Instance's directory and its run directory are made fresh by this agent
+// and never taken over: in single mode the flat run directory is bound read-write into an engine, which could have
+// left a directory or a symlink at <runDir>/<UID> for a later listed Instance to bind (#828). One the agent made
+// itself, for a UID listed again, is used again. The engine home is made and checked before every launch
+// (ensureEngineHome), as the flat layout's is. On an error the returned space has its paths and no forwarder.
 func (a *Agent) makeOwnSpace(uid string) (*ownSpace, error) {
 	dir := filepath.Join(a.o.RunDir, uid)
 	sp := &ownSpace{
@@ -295,10 +298,19 @@ func (a *Agent) makeOwnSpace(uid string) (*ownSpace, error) {
 			}
 		}
 	}
-	for _, d := range []string{dir, sp.run, sp.logs} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return sp, nsError("its directories cannot be made", err)
+	if !a.madeSpaces[dir] {
+		for _, d := range []string{dir, sp.run} {
+			if err := os.Mkdir(d, 0o700); err != nil {
+				return sp, nsError("its directories cannot be made", err)
+			}
 		}
+		if a.madeSpaces == nil {
+			a.madeSpaces = map[string]bool{}
+		}
+		a.madeSpaces[dir] = true
+	}
+	if err := os.MkdirAll(sp.logs, 0o700); err != nil {
+		return sp, nsError("its log directory cannot be made", err)
 	}
 	fwd, err := NewForwarder(ServingSocket(dir))
 	if err != nil {
