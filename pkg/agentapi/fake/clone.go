@@ -30,14 +30,24 @@ func cloneRegister(r agentapi.RegisterRequest) agentapi.RegisterRequest {
 }
 
 func cloneDesired(d agentapi.DesiredState) agentapi.DesiredState {
-	d.Instance = clonePtr(d.Instance, func(i agentapi.DesiredInstance) agentapi.DesiredInstance {
-		i.Launch = cloneLaunch(i.Launch)
-		i.Workers = slices.Clone(i.Workers)
-		i.Checks = clonePtr(i.Checks, cloneChecksRequest)
-		i.GPUIndex = clonePtr(i.GPUIndex, same[int32])
-		return i
-	})
+	d.Instance = clonePtr(d.Instance, cloneDesiredInstance)
+	if d.Instances != nil {
+		// The several-Instance list (HBEP-259, phase 1), each entry copied as the single Instance is.
+		insts := make([]agentapi.DesiredInstance, len(d.Instances))
+		for n, i := range d.Instances {
+			insts[n] = cloneDesiredInstance(i)
+		}
+		d.Instances = insts
+	}
 	return d
+}
+
+func cloneDesiredInstance(i agentapi.DesiredInstance) agentapi.DesiredInstance {
+	i.Launch = cloneLaunch(i.Launch)
+	i.Workers = slices.Clone(i.Workers)
+	i.Checks = clonePtr(i.Checks, cloneChecksRequest)
+	i.GPUIndex = clonePtr(i.GPUIndex, same[int32])
+	return i
 }
 
 func cloneLaunch(l agentapi.Launch) agentapi.Launch {

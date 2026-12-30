@@ -509,3 +509,51 @@ func TestALoneSharedInstanceIsCappedAndAnUnregisteredDeviceNeverStarts(t *testin
 		t.Errorf("%d execs, want only the first Instance's: an engine ran on an unregistered device", n)
 	}
 }
+
+// A shared Instance's device and share are fixed by its first desired state, as its launch is, and so is its one
+// worker: a later desired state for the same Instance that drops the device and the share and asks for two workers
+// (a contradiction no controller should send) starts no engine of it uncapped. The first worker keeps its process,
+// and the second fails its start and says why, though the job's CUDA_VISIBLE_DEVICES has a device for it. Fails a
+// later desired state's workers run from the shared launch on the job's devices, without the cap (Carbon's round).
+func TestASharedInstanceNeverStartsMoreWorkersUncapped(t *testing.T) {
+	h := newHarness(t, harnessOptions{baseEnv: []string{"CUDA_VISIBLE_DEVICES=0,1"}, gpus: []agentapi.GPU{
+		{Index: 0, Name: "A100", MemoryMiB: 81920}, {Index: 1, Name: "A100", MemoryMiB: 81920},
+	}})
+	d := h.runState("", 1, 0, nil)
+	d.Instance.GPUIndex = shDev(0)
+	d.Instance.Launch.ShareBytes = 40 * shGiB
+	h.set(d)
+	r := h.waitReport("the shared Instance running", 30*time.Second, running)
+	pid := worker0(r).PID
+	d = h.runState("", 1, 0, nil)
+	d.Instance.Workers = append(d.Instance.Workers, agentapi.DesiredWorker{
+		Name: agentapi.WorkerName(1), EngineSocket: agentapi.ContainerEngineSocket(agentapi.WorkerName(1)),
+	})
+	h.set(d)
+	r = h.waitReport("worker-1 failed its start", 30*time.Second, func(r agentapi.Report) bool {
+		if r.Instance == nil {
+			return false
+		}
+		for _, w := range r.Instance.Workers {
+			if w.Name == agentapi.WorkerName(1) && w.Phase == agentapi.PartExited {
+				return true
+			}
+		}
+		return false
+	})
+	for _, w := range r.Instance.Workers {
+		switch w.Name {
+		case agentapi.WorkerName(0):
+			if w.Phase != agentapi.PartRunning || w.PID != pid {
+				t.Errorf("worker-0 is %s with PID %d, want still running as %d", w.Phase, w.PID, pid)
+			}
+		case agentapi.WorkerName(1):
+			if w.ExitCode == nil || *w.ExitCode != 127 || !strings.Contains(w.LogTail, "is one worker's") {
+				t.Errorf("worker-1: exit %v, log tail %q; want 127 and the reason", w.ExitCode, w.LogTail)
+			}
+		}
+	}
+	if n := len(h.execs()); n != 1 {
+		t.Errorf("%d execs, want the first worker's only: a second engine ran uncapped", n)
+	}
+}

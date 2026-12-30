@@ -315,6 +315,43 @@ func TestBackendOwnsTheDesiredStateItStoresAndServes(t *testing.T) {
 	eq(t, "served after the agent changed its copy", again.Instance, wantState.Instance)
 }
 
+// The list form (HBEP-259, phase 1) is owned as the single form is: each listed Instance, its device (B2's GPUIndex)
+// included, is a copy, so a caller that changes its value after SetDesired, or an agent that changes what it was
+// served, changes nothing the Backend stores. Fails a list shared with the caller, and a device pointer shared.
+func TestBackendOwnsTheListedInstancesItStoresAndServes(t *testing.T) {
+	b := fake.NewBackend()
+	if _, err := b.Register(bgndCtx, caller(agent1), agentapi.RegisterRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	listed := func() agentapi.DesiredState {
+		d := richDesired()
+		i := *d.Instance
+		dev := int32(1)
+		i.GPUIndex = &dev
+		i.Launch.ShareBytes = 7
+		d.Instance, d.Instances = nil, []agentapi.DesiredInstance{i}
+		return d
+	}
+	set := listed()
+	b.SetDesired(allocUID, set)
+	scrambleListed(&set) // the caller changes its value after SetDesired
+	got := desiredOf(t, b)
+	want := listed()
+	want.Version = got.Version
+	eq(t, "served after the caller changed its value", got, want)
+
+	scrambleListed(&got) // the agent changes what it was served
+	again := desiredOf(t, b)
+	eq(t, "served after the agent changed its copy", again.Instances, want.Instances)
+}
+
+// scrambleListed changes every part of a listed desired state's first Instance that scrambleDesired changes in the
+// single form, and its device.
+func scrambleListed(d *agentapi.DesiredState) {
+	scrambleDesired(&agentapi.DesiredState{Instance: &d.Instances[0]})
+	*d.Instances[0].GPUIndex = 9
+}
+
 func richReport() agentapi.Report {
 	start := t0.Add(time.Second)
 	read := t0.Add(2 * time.Second)

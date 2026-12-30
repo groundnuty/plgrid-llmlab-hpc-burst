@@ -73,9 +73,22 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 		Key:           in.key,
 		BaseEnv:       a.o.BaseEnv,
 	}
-	// Several workers: each runs the launch on its own socket and its own slice of the job's devices
-	// (HBEP-7, Several workers). One worker runs the launch as it is.
-	if in.workerCount > 1 {
+	switch {
+	case in.gpuIndex != nil:
+		// A named device (HBEP-259, phase 1): the engine sees it alone, and an engine with a share is capped at it
+		// (shared.go). The device, and the share in the launch, are fixed by the Instance's first desired state,
+		// which checkInstance allowed for one worker only; a later desired state with more workers for the same
+		// Instance runs none of them, so no engine of a shared Instance ever starts uncapped on the job's devices.
+		if in.workerCount != 1 {
+			return fail(fmt.Errorf("its device %d is one worker's, and the desired state has %d workers", *in.gpuIndex, in.workerCount))
+		}
+		var err error
+		if ex.Devices, ex.Launch, err = a.deviceLaunch(in); err != nil {
+			return fail(err)
+		}
+	case in.workerCount > 1:
+		// Several workers: each runs the launch on its own socket and its own slice of the job's devices
+		// (HBEP-7, Several workers). One worker runs the launch as it is.
 		idx, err := workerIndex(dw.Name)
 		if err != nil {
 			return fail(err)
@@ -84,13 +97,6 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 			return fail(err)
 		}
 		if ex.Devices, err = workerDevices(a.o.BaseEnv, idx, in.workerCount, int(in.launch.GPUs)); err != nil {
-			return fail(err)
-		}
-	} else if in.gpuIndex != nil {
-		// A named device (HBEP-259, phase 1; checkInstance allows it for one worker of one GPU only): the engine sees
-		// it alone, and an engine with a share is capped at it (shared.go).
-		var err error
-		if ex.Devices, ex.Launch, err = a.deviceLaunch(in); err != nil {
 			return fail(err)
 		}
 	}
