@@ -182,9 +182,11 @@ func setSize(t *testing.T, path string, n int64) {
 // (5 MiB: a 4 MiB agent and the frpc), each by the apparent sizes of the files it writes. One byte short of both
 // refuses, naming the sizes, with no step that reaches k3s past the binary's resolution and no backup; exactly both
 // fits. With the copy equal to the live builds (only the controller changed), no refreshed copy is written, so only
-// the backup's counts. The fake disk answers the free space alone: a size read from it fails the test.
+// the backup's counts. The fake disk answers the free space alone: a size read from it fails the test. The rig's
+// store is backed up beside them and counted too: 5 bytes, "v1" in state.db and "tok" in the server token (putStore;
+// TestUpgradeSpaceCountsTheStoreBackup sizes it).
 func TestUpgradeSpaceCountsBothBuildCopies(t *testing.T) {
-	const ran, live = 3 << 20, 5 << 20
+	const ran, live, store = 3 << 20, 5 << 20, 5
 	run := func(t *testing.T, newAgents bool, free int64) (*upgradeRig, error) {
 		r := newUpgradeRig(t)
 		setSize(t, r.agent, 2<<20)
@@ -223,21 +225,21 @@ func TestUpgradeSpaceCountsBothBuildCopies(t *testing.T) {
 		}
 	}
 	t.Run("new agents, one byte short of both copies", func(t *testing.T) {
-		r, err := run(t, true, ran+live-1)
+		r, err := run(t, true, store+ran+live-1)
 		refused(t, r, err, "3 MiB for the backup's copy", "5 MiB for the refreshed copy")
 	})
 	t.Run("new agents, room for both copies", func(t *testing.T) {
-		if _, err := run(t, true, ran+live); err != nil {
+		if _, err := run(t, true, store+ran+live); err != nil {
 			t.Fatalf("refused with room for both copies: %v", err)
 		}
 	})
 	t.Run("the same agents, room for the backup's copy alone", func(t *testing.T) {
-		if _, err := run(t, false, ran); err != nil {
+		if _, err := run(t, false, store+ran); err != nil {
 			t.Fatalf("refused with room for the one copy written: %v", err)
 		}
 	})
 	t.Run("the same agents, one byte short of the backup's copy", func(t *testing.T) {
-		r, err := run(t, false, ran-1)
+		r, err := run(t, false, store+ran-1)
 		refused(t, r, err, "3 MiB for the backup's copy", "0 B for the refreshed copy")
 	})
 }

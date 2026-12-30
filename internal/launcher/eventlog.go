@@ -297,10 +297,10 @@ func (s *State) eventLogGate(l layout, d diskReader) func() (bool, string) {
 }
 
 // checkUpgradeFloor is upgrade's own use of the floor, made before anything stops: the upgrade
-// replaces the previous copy with a new one of the store, and writes the agent builds' copies
-// (buildCopies) on the same state directory, so it refuses when
+// replaces the previous copy with a new one of the log's store, and writes the API store's backup and
+// the agent builds' copies (buildCopies) on the same state directory, so it refuses when
 //
-//	free + prevCopyBytes − storeBytes − builds.backup − builds.refresh < floor
+//	free + prevCopyBytes − storeBytes − builds.store − builds.backup − builds.refresh < floor
 //
 // naming the sizes. The log's store is as it is now, running, since the copy is made of it.
 func checkUpgradeFloor(d diskReader, l layout, c EventLogConfig, builds buildCopies) error {
@@ -316,13 +316,16 @@ func checkUpgradeFloor(d diskReader, l layout, c EventLogConfig, builds buildCop
 	if err != nil {
 		return fmt.Errorf("the size of the previous upgrade's copy of the event log's store: %w", err)
 	}
-	if left := free + prev - store - builds.backup - builds.refresh; left < c.Floor {
-		agents := ""
+	if left := free + prev - store - builds.store - builds.backup - builds.refresh; left < c.Floor {
+		api, agents := "", ""
+		if builds.store > 0 {
+			api = fmt.Sprintf(", less %s for the backup of the API store and the server token", FormatByteSize(builds.store))
+		}
 		if builds.backup+builds.refresh > 0 {
 			agents = fmt.Sprintf(", less %s for the backup's copy of the agent builds that ran and %s for the refreshed copy of the builds that run after the upgrade", FormatByteSize(builds.backup), FormatByteSize(builds.refresh))
 		}
-		return fmt.Errorf("refusing to upgrade: the copy of the event log's store would leave %s free (%s free on the store's file system, plus the previous copy's %s, less the store's %s%s), under the floor of %s; nothing was stopped. Free space, or lower --event-log-floor with down and up",
-			FormatByteSize(left), FormatByteSize(free), FormatByteSize(prev), FormatByteSize(store), agents, FormatByteSize(c.Floor))
+		return fmt.Errorf("refusing to upgrade: the copy of the event log's store and the backup would leave %s free (%s free on the store's file system, plus the previous copy's %s, less the store's %s%s%s), under the floor of %s; nothing was stopped. Free space, or lower --event-log-floor with down and up",
+			FormatByteSize(left), FormatByteSize(free), FormatByteSize(prev), FormatByteSize(store), api, agents, FormatByteSize(c.Floor))
 	}
 	return nil
 }
