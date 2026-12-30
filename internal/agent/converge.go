@@ -85,6 +85,17 @@ type instance struct {
 	// flat layout. refused: a list-mode Instance whose namespace could not be made; it is reported and never runs.
 	own     *ownSpace
 	refused bool
+
+	// A shared device (shared.go; HBEP-259, phase 1). gpuIndex is the Instance's device as its first desired state
+	// named it (DesiredInstance.GPUIndex), nil when it named none; like the launch, a later desired state cannot
+	// change it, and deviceWarned says that one tried. imageDone: the image step of the staging for stageGen is
+	// over, built or failed. desiredNow: a list-mode Instance the newest desired state lists, so its build holds
+	// back the engines (buildPending). engineWaitWhy is why its worker's start last waited, "" when it did not.
+	gpuIndex      *int32
+	deviceWarned  bool
+	imageDone     bool
+	desiredNow    bool
+	engineWaitWhy string
 }
 
 // worker is one engine process of the Instance.
@@ -302,6 +313,26 @@ func checkInstance(in agentapi.DesiredInstance, instances int) error {
 			}
 		}
 	}
+	// A named device and a share (HBEP-259, phase 1): a device is one worker's one GPU, and a share needs one, and a
+	// launch that does not cap its engine itself, since the agent sets the cap.
+	if in.GPUIndex != nil {
+		if *in.GPUIndex < 0 {
+			return fmt.Errorf("its device index %d is negative", *in.GPUIndex)
+		}
+		if n != 1 || in.Launch.GPUs != 1 {
+			return fmt.Errorf("it names device %d with %d workers of %d GPUs; a named device is one worker's one GPU", *in.GPUIndex, n, in.Launch.GPUs)
+		}
+	}
+	if sh := in.Launch.ShareBytes; sh < 0 {
+		return fmt.Errorf("its share %d bytes is negative", sh)
+	} else if sh > 0 {
+		if in.GPUIndex == nil {
+			return fmt.Errorf("it has a share of %d bytes and names no device", sh)
+		}
+		if a := setsOwnCap(in.Launch.Command); a != "" {
+			return fmt.Errorf("it has a share and its launch caps its engine itself (%q); the agent sets the cap", a)
+		}
+	}
 	if c := in.Checks; c != nil && c.WarmUp != nil {
 		if t, most := c.WarmUp.TargetSessions, agentapi.MaxWorkerTargetSessions(instances); t < 1 || t > most {
 			if instances > 1 {
@@ -381,7 +412,12 @@ func (a *Agent) newInstance(i agentapi.DesiredInstance) *instance {
 	}
 	a.keys = append(a.keys, key)
 	a.log.Info("new Instance", "instance", i.Name, "uid", i.UID, "generation", i.Generation)
-	return &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
+	in := &instance{uid: i.UID, launch: i.Launch, key: key, generation: i.Generation, firstGen: i.Generation, stageGen: i.Generation}
+	if i.GPUIndex != nil {
+		idx := *i.GPUIndex
+		in.gpuIndex = &idx
+	}
+	return in
 }
 
 // runInstance converges one Instance the agent holds on its desired state.
@@ -389,6 +425,10 @@ func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 	if !in.launchWarned && !reflect.DeepEqual(in.launch, i.Launch) {
 		in.launchWarned = true
 		a.log.Warn("the desired state carries another launch for the same Instance; the original launch keeps running", "uid", in.uid)
+	}
+	if !in.deviceWarned && !sameDevice(in.gpuIndex, i.GPUIndex) {
+		in.deviceWarned = true
+		a.log.Warn("the desired state names another device for the same Instance; the original device is kept", "uid", in.uid)
 	}
 	in.keyStored = i.KeyStored
 	in.hubToken = i.HubToken
@@ -415,6 +455,7 @@ func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 		a.cancelStaging(in)
 		in.stageGen = i.Generation
 		in.staged = false
+		in.imageDone = false
 		in.staging = agentapi.Staging{}
 	}
 	if !in.staged {
@@ -430,7 +471,13 @@ func (a *Agent) runInstance(in *instance, i agentapi.DesiredInstance) {
 			return
 		}
 		if !in.stageRunning && in.staging.Phase != agentapi.StagingFailed {
-			a.startStaging(in)
+			// Image builds run one at a time (shared.go): a listed Instance waits while any build runs. A single-mode
+			// Instance, the only one, never waits.
+			if in.own != nil && a.buildsRunning > 0 {
+				in.staging = agentapi.Staging{Phase: agentapi.StagingInProgress, Message: msgBuildQueued, BuildPeakTmpBytes: in.buildPeak}
+			} else {
+				a.startStaging(in)
+			}
 		}
 		a.runChecks(in, i)
 		return
@@ -449,13 +496,16 @@ func (a *Agent) convergeWorkers(in *instance, i agentapi.DesiredInstance) {
 		w := in.find(dw.Name)
 		switch {
 		case w == nil:
-			in.workers = append(in.workers, a.startWorker(in, dw, i.Generation))
+			// A listed Instance's engine starts after every image, and alone on its device (shared.go).
+			if a.mayStartEngine(in) {
+				in.workers = append(in.workers, a.startWorker(in, dw, i.Generation))
+			}
 		case i.Generation > w.instGen || dw.Generation > w.generation:
 			if w.downAt.IsZero() {
 				w.downAt = a.clock()
 			}
 			a.terminate(w)
-			if !w.live() && a.restartReleased(in, w) {
+			if !w.live() && a.restartReleased(in, w) && a.mayStartEngine(in) {
 				if f := restartStartHook; f != nil {
 					f(w.name)
 				}
@@ -541,6 +591,14 @@ func (a *Agent) clock() time.Time {
 // restartStartHook, when set by a test, runs just before a restarted worker's new process starts.
 var restartStartHook func(worker string)
 
+// sameDevice reports whether two named devices are the same, or both unnamed.
+func sameDevice(a, b *int32) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 func desires(ws []agentapi.DesiredWorker, name string) bool {
 	for _, w := range ws {
 		if w.Name == name {
@@ -583,6 +641,10 @@ func (a *Agent) startStaging(in *instance) {
 	ctx, cancel := context.WithCancel(a.ctx)
 	in.stageCancel = cancel
 	in.stageRunning = true
+	in.imageDone = false
+	// The image build runs from here until Stager.Image returns, whatever becomes of the staging meanwhile: a cancelled
+	// one's build still runs until Image sees the cancel (shared.go: builds one at a time).
+	a.buildsRunning++
 	in.staging = agentapi.Staging{Phase: agentapi.StagingInProgress, BuildPeakTmpBytes: in.buildPeak}
 	gen := in.stageGen
 	restage := gen > in.firstGen // a whole-Instance restart: rung 2
@@ -603,9 +665,11 @@ func (a *Agent) startStaging(in *instance) {
 		// review, Opus 3; Astra B4).
 		peak := imgRes.BuildPeakTmpBytes
 		a.post(func() {
+			a.buildsRunning--
 			if !current() {
 				return
 			}
+			in.imageDone = true
 			if in.staging.Message == msg {
 				in.staging.Message = ""
 			}
@@ -731,7 +795,7 @@ func (a *Agent) cancelStaging(in *instance) {
 		in.stageCancel()
 		in.stageCancel = nil
 	}
-	if in.stageRunning {
+	if in.stageRunning || (in.staging.Phase == agentapi.StagingInProgress && in.staging.Message == msgBuildQueued) {
 		in.stageRunning = false
 		in.staging = agentapi.Staging{}
 	}

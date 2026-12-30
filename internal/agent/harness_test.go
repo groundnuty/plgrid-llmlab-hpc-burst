@@ -124,6 +124,11 @@ type harnessOptions struct {
 	// runDir, when set, is the agent's run directory (Options.RunDir) in place of <root>/run: a path of a
 	// length the test chose. The test makes and removes it.
 	runDir string
+	// gpus are the GPUs the agent registers (Options.Registration.GPUs), whose memory caps a shared engine.
+	gpus []agentapi.GPU
+	// engineWrapAt, when set, wraps the engine behind each worker's socket after engineWrap, knowing the socket, so
+	// a test can act on one Instance's engine alone.
+	engineWrapAt func(socket string, e agent.Engine) agent.Engine
 }
 
 // newHarness starts a real agent against a fake Backend behind a fake Gate,
@@ -216,6 +221,9 @@ func newHarness(t *testing.T, o harnessOptions) *harness {
 		if o.engineWrap != nil {
 			e = o.engineWrap(e)
 		}
+		if o.engineWrapAt != nil {
+			e = o.engineWrapAt(socket, e)
+		}
 		return e
 	}
 	h.agent, err = agent.New(agent.Options{
@@ -227,7 +235,7 @@ func newHarness(t *testing.T, o harnessOptions) *harness {
 		LogDir:               root,
 		CacheDir:             h.cacheDir,
 		HomeDir:              h.homeDir,
-		Registration:         agentapi.RegisterRequest{RestartCount: o.restart, Node: "node-test", CPUArch: "x86_64"},
+		Registration:         agentapi.RegisterRequest{RestartCount: o.restart, Node: "node-test", CPUArch: "x86_64", GPUs: o.gpus},
 		BaseEnv:              baseEnv,
 		Tunnel:               o.tunnel,
 		Logger:               slog.New(teeHandlers(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug}), o.logTee)),

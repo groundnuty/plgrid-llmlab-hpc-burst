@@ -86,6 +86,13 @@ func (a *Agent) startWorker(in *instance, dw agentapi.DesiredWorker, instGen int
 		if ex.Devices, err = workerDevices(a.o.BaseEnv, idx, in.workerCount, int(in.launch.GPUs)); err != nil {
 			return fail(err)
 		}
+	} else if in.gpuIndex != nil {
+		// A named device (HBEP-259, phase 1; checkInstance allows it for one worker of one GPU only): the engine sees
+		// it alone, and an engine with a share is capped at it (shared.go).
+		var err error
+		if ex.Devices, ex.Launch, err = a.deviceLaunch(in); err != nil {
+			return fail(err)
+		}
 	}
 	ex.RouterKeepAlive = in.routerDesired != nil
 	env, err := ex.Env()

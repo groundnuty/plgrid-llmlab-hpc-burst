@@ -166,7 +166,7 @@ func (a *Agent) applyList(is []agentapi.DesiredInstance) []TunnelInstance {
 	}
 	desired := make(map[string]bool, len(is))
 	order := make([]*instance, 0, len(a.listed)+len(is))
-	var serve []TunnelInstance
+	runs := make([]agentapi.DesiredInstance, 0, len(is))
 	for _, i := range is {
 		desired[i.UID] = true
 		in := a.listedByUID(i.UID)
@@ -177,6 +177,16 @@ func (a *Agent) applyList(is []agentapi.DesiredInstance) []TunnelInstance {
 			a.listed = append(a.listed, in)
 		}
 		order = append(order, in)
+		runs = append(runs, i)
+	}
+	// Every listed Instance is held, and marked desired or not, before any of them runs: an engine's start waits on
+	// the images of all the desired ones (shared.go), a new one's included.
+	for _, in := range a.listed {
+		in.desiredNow = desired[in.uid]
+	}
+	var serve []TunnelInstance
+	for n, i := range runs {
+		in := order[n]
 		if in.refused {
 			in.keyStored = i.KeyStored
 			continue
