@@ -292,22 +292,22 @@ func TestAStoppingCoTenantHoldsTheDeviceUntilItsProcessGroupEnds(t *testing.T) {
 // engine starts on a device while another engine there is ending). B, listed first, and A share device 0, both running;
 // A's engine ignores TERM and the stop grace is far longer than the test. B's engine is killed, whole group, so it has
 // exited and nothing of it is left. Then one desired state restarts B (its worker generation 1) and stops A's engine:
-// A no longer listed, or A's Instance generation raised (rung 2). In the pass that applies it, where an agent that ran
-// B's restart before A's stop would start B beside an A being stopped, B has not restarted and says it waits for A's
-// engine to end (EngineEnding, A), with A's group shown still running. Once the test kills A's group, B restarts.
-// Fails a pass that starts an engine and only then begins to stop another on its device.
+// A no longer listed, or A's worker generation raised (rung 1; a rung-2 raise holds B for A's image from the pass's
+// start, which shared_restage_test.go pins). In the pass that applies it, where an agent that ran B's restart before
+// A's stop would start B beside an A being stopped, B has not restarted and says it waits for A's engine to end
+// (EngineEnding, A), with A's group shown still running. Once the test kills A's group, B restarts. Fails a pass that
+// starts an engine and only then begins to stop another on its device.
 func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		next func(h *harness, a, b shEntry) agentapi.DesiredState
-		// restaged: A runs a new engine after the stop, which ignores TERM too.
-		restaged bool
+		// restarted: A runs a new engine after the stop, which ignores TERM too.
+		restarted bool
 	}{
 		{"A no longer listed", func(h *harness, a, b shEntry) agentapi.DesiredState { return h.sharedState(b) }, false},
-		{"A's Instance generation raised", func(h *harness, a, b shEntry) agentapi.DesiredState {
-			d := h.sharedState(b, a)
-			d.Instances[1].Generation = 2
-			return d
+		{"A's worker generation raised", func(h *harness, a, b shEntry) agentapi.DesiredState {
+			a.workerGen = 1
+			return h.sharedState(b, a)
 		}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -351,14 +351,14 @@ func TestAStartAndAStopInOnePassStopFirst(t *testing.T) {
 				w := listWorker0(listInst(r, lUIDB))
 				return w != nil && w.Generation == 1 && w.Phase == agentapi.PartRunning
 			})
-			if !c.restaged {
+			if !c.restarted {
 				return
 			}
-			// A's restaged engine ignores TERM too: the test kills it, so the agent's own end does not wait out the
+			// A's restarted engine ignores TERM too: the test kills it, so the agent's own end does not wait out the
 			// stop grace.
 			r = h.waitReport("A's new engine running", 30*time.Second, func(r agentapi.Report) bool {
-				in, w := listInst(r, lUIDA), listWorker0(listInst(r, lUIDA))
-				return in != nil && in.Generation == 2 && w != nil && w.Phase == agentapi.PartRunning
+				w := listWorker0(listInst(r, lUIDA))
+				return w != nil && w.Generation == 1 && w.Phase == agentapi.PartRunning
 			})
 			pg := listWorker0(listInst(r, lUIDA)).PID
 			if err := syscall.Kill(-pg, syscall.SIGKILL); err != nil {

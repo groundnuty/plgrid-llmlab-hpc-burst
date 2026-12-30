@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -128,4 +129,164 @@ func TestARestageThatNeedsABuildBesideALoadedCoTenantIsRefused(t *testing.T) {
 	if s := listStaging(r, lUIDA); s.Phase != agentapi.StagingDone || s.Reason != "" {
 		t.Fatalf("A's rebuilt restage's staging is %+v: want done, with no reason", s)
 	}
+}
+
+// restageBesideARestart drives a rung-2 restage of B (device 1) beside a rung-1 restart of A (device 0), A listed
+// first, so A's turn in the pass comes before B's (HBEP-259, phase 1, What the gates cover: "A listed Instance's engine
+// waits for every listed Instance's image"; Failures and release: a restage whose image is cached, or that rebuilds
+// with no co-tenant loaded, restages in place). Both run; A's engine is killed, whole group (it crashed), and so is
+// B's unless oldStillStops, where B's engine ignores TERM and the stop grace is far longer than the test; when rebuild,
+// B's image is removed from the staging cache. Then one desired state restarts A (its worker generation 1) and restages
+// B (its Instance generation 2). Asserted, each on the report of the pass where a wrong gate shows:
+//   - oldStillStops: in the pass that finds B's old engine stopping, with its group shown still running, A has not
+//     restarted and says it waits for B's image (Image, B); the test then kills B's old group;
+//   - B's restage is not refused (no BuildBesideLoadedCoTenant, no "image build refused" in the log): it stays in place;
+//   - in the first report with B's new engine, A has restarted: A waited for B's image step only, not for longer;
+//   - rebuild: B's image is pulled once more, and the report announcing that build shows A not restarted, waiting for
+//     B's image; cached: no pull.
+func restageBesideARestart(t *testing.T, rebuild, oldStillStops bool) {
+	t.Helper()
+	h := newHarness(t, harnessOptions{hub: listHub(), gpus: []agentapi.GPU{
+		{Index: 0, Name: "A100", MemoryMiB: 81920}, {Index: 1, Name: "A100", MemoryMiB: 81920},
+	}})
+	modesB := ""
+	if oldStillStops {
+		modesB = "ignore-term"
+	}
+	a := shEntry{entryA(""), shDev(0), 40 * shGiB, shDigestA}
+	b := shEntry{entryB(modesB), shDev(1), 30 * shGiB, shDigestB}
+	state := func(aWorkerGen, bGen int64) agentapi.DesiredState {
+		a := a
+		a.workerGen = aWorkerGen
+		d := h.sharedState(a, b)
+		d.Instances[1].Generation = bGen
+		d.Settings.StopGrace = agentapi.Duration(10 * time.Minute)
+		return d
+	}
+	h.set(state(0, 1))
+	r := h.waitReport("both engines running", 30*time.Second, listRunning(lUIDA, lUIDB))
+	pgidA, pgidB := listWorker0(listInst(r, lUIDA)).PID, listWorker0(listInst(r, lUIDB)).PID
+	t.Cleanup(func() { _ = syscall.Kill(-pgidB, syscall.SIGKILL) })
+	var rest []int
+	if oldStillStops {
+		eventually(t, 30*time.Second, "B's engine and its child logged", func() bool {
+			return strings.Contains(strings.Join(readLines(t, h.engLogOf(lUIDB)), "\n"), `"pids"`)
+		})
+		rest = listEnginePIDs(t, h, lUIDB)
+	}
+	if rebuild {
+		if err := os.Remove(filepath.Join(h.stagingDir, agentapi.StagedImagePath(shDigestB, agentapi.ImageFormatSIF))); err != nil {
+			t.Fatalf("removing B's staged image: %v", err)
+		}
+	}
+	crashed := []string{lUIDA}
+	if err := syscall.Kill(-pgidA, syscall.SIGKILL); err != nil {
+		t.Fatalf("killing A's group: %v", err)
+	}
+	if !oldStillStops {
+		crashed = append(crashed, lUIDB)
+		if err := syscall.Kill(-pgidB, syscall.SIGKILL); err != nil {
+			t.Fatalf("killing B's group: %v", err)
+		}
+	}
+	h.waitReport("the killed engines exited", 30*time.Second, func(r agentapi.Report) bool {
+		for _, u := range crashed {
+			if w := listWorker0(listInst(r, u)); w == nil || w.Phase != agentapi.PartExited {
+				return false
+			}
+		}
+		return true
+	})
+	pulls := h.pullsOf(shDigestB)
+	refusals := func() int { return strings.Count(h.logs.String(), `msg="image build refused"`) }
+
+	h.set(state(1, 2))
+	if oldStillStops {
+		r = h.waitReport("B's old engine stopping", 30*time.Second, func(r agentapi.Report) bool {
+			w := listWorker0(listInst(r, lUIDB))
+			return w != nil && w.Phase == agentapi.PartStopping
+		})
+		stillRuns(t, append([]int{pgidB}, rest...))
+		if w := listWorker0(listInst(r, lUIDA)); w == nil || w.Generation != 0 || w.Phase != agentapi.PartExited {
+			t.Fatalf("with B's old engine still stopping, before B's restage has staged anything, A's worker is %+v: want its crashed process, not restarted", w)
+		}
+		wantWait(t, "with B's old engine still stopping", r, lUIDA, "Image", lUIDB)
+		if err := syscall.Kill(-pgidB, syscall.SIGKILL); err != nil {
+			t.Fatalf("killing B's old group: %v", err)
+		}
+	}
+	// The restage ends one of two ways: refused, which sends B to rung 3, or in place, B's new engine started.
+	r = h.waitReport("B's restage refused, or B's new engine started", 30*time.Second, func(r agentapi.Report) bool {
+		in := listInst(r, lUIDB)
+		return listStaging(r, lUIDB).Phase == agentapi.StagingFailed || in != nil && in.Generation == 2 && listWorker0(in) != nil
+	})
+	if s := listStaging(r, lUIDB); s.Phase == agentapi.StagingFailed {
+		t.Fatalf("B's rung-2 restage failed beside A's restart (%s): staging %+v; A's worker %+v", s.Reason, s, listWorker0(listInst(r, lUIDA)))
+	}
+	if w := listWorker0(listInst(r, lUIDA)); w == nil || w.Generation != 1 {
+		t.Fatalf("B's new engine started while A's worker is %+v: A, which waits for B's image step only, should have restarted first", w)
+	}
+	if n := refusals(); n != 0 {
+		t.Fatalf("the agent logged %d image build refusals: want none", n)
+	}
+	want := pulls
+	if rebuild {
+		want++
+	}
+	if n := h.pullsOf(shDigestB); n != want {
+		t.Fatalf("B's image was pulled %d times in all, want %d (rebuild %v)", n, want, rebuild)
+	}
+	if rebuild {
+		announcing := reportsFrom(h, func(r agentapi.Report) bool {
+			return strings.HasPrefix(listStaging(r, lUIDB).Message, "building image")
+		})
+		if len(announcing) == 0 {
+			t.Fatal("no report announced B's rebuild")
+		}
+		if w := listWorker0(listInst(announcing[0], lUIDA)); w == nil || w.Generation != 0 {
+			t.Fatalf("the report announcing B's rebuild shows A's worker %+v: want A not restarted, beside no loaded engine", w)
+		}
+		wantWait(t, "in the report announcing B's rebuild", announcing[0], lUIDA, "Image", lUIDB)
+	}
+	r = h.waitReport("both running at their new generations", 30*time.Second, func(r agentapi.Report) bool {
+		in, wa := listInst(r, lUIDB), listWorker0(listInst(r, lUIDA))
+		return listRunning(lUIDA, lUIDB)(r) && in.Generation == 2 && wa.Generation == 1
+	})
+	if s := listStaging(r, lUIDB); s.Phase != agentapi.StagingDone || s.Reason != "" {
+		t.Fatalf("B's restage's staging is %+v: want done, with no reason", s)
+	}
+	if oldStillStops {
+		// B's new engine ignores TERM too: the test kills it, so the agent's own end does not wait out the stop grace.
+		pg := listWorker0(listInst(r, lUIDB)).PID
+		if err := syscall.Kill(-pg, syscall.SIGKILL); err != nil {
+			t.Fatalf("killing B's new group: %v", err)
+		}
+		h.waitReport("B's new engine gone", 30*time.Second, func(r agentapi.Report) bool {
+			w := listWorker0(listInst(r, lUIDB))
+			return w != nil && w.Phase == agentapi.PartExited
+		})
+	}
+}
+
+// (i) A rung-2 restage that needs its image rebuilt, beside a co-tenant restarting earlier in the same pass: the
+// co-tenant waits for the image, and the restage rebuilds in place. Fails an image gate that counts the restaged image
+// as pending only from the restaged Instance's own turn in the pass (the co-tenant then starts, and the rebuild is
+// refused beside it, sending B to rung 3).
+func TestARestageRebuildsInPlaceBesideACoTenantRestartingEarlierInThePass(t *testing.T) {
+	restageBesideARestart(t, true, false)
+}
+
+// (ii) The same while the restaged Instance's old engine is still stopping: the co-tenant waits for the image from
+// the pass that raises B's generation, through B's old engine's stop, and the restage rebuilds in place. Fails an image
+// gate that counts the restaged image as pending only once its old engine has ended.
+func TestARestageRebuildsInPlaceWhileItsOldEngineStillStops(t *testing.T) {
+	restageBesideARestart(t, true, true)
+}
+
+// (iii) A rung-2 restage of a cached image, under (i)'s and (ii)'s conditions, stays in place: no pull, no refusal,
+// and the co-tenant restarts as soon as B's image step is over, before B's new engine starts. Fails a gate that keeps
+// the co-tenant waiting past the restage's image step.
+func TestACachedRestageStaysInPlaceBesideACoTenantsRestart(t *testing.T) {
+	t.Run("a co-tenant restarting earlier in the pass", func(t *testing.T) { restageBesideARestart(t, false, false) })
+	t.Run("its old engine still stopping", func(t *testing.T) { restageBesideARestart(t, false, true) })
 }

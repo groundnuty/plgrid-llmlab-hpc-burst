@@ -183,10 +183,18 @@ func (x *instance) engineLoaded() bool {
 }
 
 // buildPending reports whether x is a listed Instance the desired state runs whose image is still to be staged for
-// its current generation: not refused, not staged, its staging not failed, and its image step not over (imageDone).
-// One waiting for its file list, or queued behind another build, is pending.
+// the generation it is desired at: not refused, and either a whole-Instance restart (rung 2) not yet applied (its
+// desired generation above the one it staged for: its old engine may still be stopping, or its turn in this pass not
+// yet come), or, for its current generation, not staged, its staging not failed, and its image step not over
+// (imageDone). One waiting for its file list, or queued behind another build, is pending. So a co-tenant's engine
+// waits for a restaged Instance's image from the start of the pass that raises its generation, and its rebuild, if it
+// needs one, never meets that co-tenant's engine loaded (refuseBuild; HBEP-259, phase 1, What the gates cover: "A
+// listed Instance's engine waits for every listed Instance's image").
 func (x *instance) buildPending() bool {
-	return x.own != nil && x.desiredNow && !x.refused && !x.staged && !x.imageDone && x.staging.Phase != agentapi.StagingFailed
+	if x.own == nil || !x.desiredNow || x.refused {
+		return false
+	}
+	return x.desiredGen > x.stageGen || !x.staged && !x.imageDone && x.staging.Phase != agentapi.StagingFailed
 }
 
 // engineStarting reports whether a worker of x has started and not yet answered its health probe.
@@ -227,7 +235,9 @@ func (a *Agent) engineWait(in *instance) agentapi.Wait {
 		if x == in || !x.buildPending() {
 			continue
 		}
-		if !x.haveFiles || x.filesGen != x.stageGen {
+		// The generation its image is to be staged for: a pending restart's, else its current one. Until its own turn in
+		// the pass has taken the restart's file list this can say FileList; restateWaits says the wait at the pass's end.
+		if gen := max(x.stageGen, x.desiredGen); !x.haveFiles || x.filesGen != gen {
 			return agentapi.Wait{Reason: agentapi.WaitFileList, Instance: x.uid,
 				Message: "Instance " + x.uid + "'s image is still to be staged, and its staging waits for its file list: every image is staged before any engine starts"}
 		}

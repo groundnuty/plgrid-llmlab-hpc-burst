@@ -165,10 +165,12 @@ func (a *Agent) applyList(is []agentapi.DesiredInstance) []TunnelInstance {
 		a.inst = nil
 	}
 	desired := make(map[string]bool, len(is))
+	gens := make(map[string]int64, len(is))
 	order := make([]*instance, 0, len(a.listed)+len(is))
 	runs := make([]agentapi.DesiredInstance, 0, len(is))
 	for _, i := range is {
 		desired[i.UID] = true
+		gens[i.UID] = i.Generation
 		in := a.listedByUID(i.UID)
 		if in == nil {
 			if in = a.newListedInstance(i); in == nil {
@@ -179,10 +181,12 @@ func (a *Agent) applyList(is []agentapi.DesiredInstance) []TunnelInstance {
 		order = append(order, in)
 		runs = append(runs, i)
 	}
-	// Every listed Instance is held, and marked desired or not, before any of them runs: an engine's start waits on
-	// the images of all the desired ones (shared.go), a new one's included.
+	// Every listed Instance is held, and marked desired or not, with the Instance generation it is desired at, before
+	// any of them runs: an engine's start waits on the images of all the desired ones (shared.go), a new one's and a
+	// restaged one's included, from the start of the pass.
 	for _, in := range a.listed {
 		in.desiredNow = desired[in.uid]
+		in.desiredGen = gens[in.uid]
 	}
 	// Every stop of this pass comes before any start (shared.go): an Instance no longer listed is told to stop, and so
 	// is every process of a listed one that this desired state replaces, before any listed Instance runs, so no engine

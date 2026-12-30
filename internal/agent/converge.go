@@ -101,6 +101,11 @@ type instance struct {
 	engineWaitWhy string
 	wait          agentapi.Wait
 	buildRefused  string
+
+	// desiredGen is the Instance generation the newest desired state gives a list-mode Instance it lists, recorded
+	// before any listed Instance runs (applyList): above stageGen, a whole-Instance restart (rung 2) is pending whose
+	// image is still to be staged, from the start of the pass, before runInstance has reset its staging.
+	desiredGen int64
 }
 
 // worker is one engine process of the Instance.
