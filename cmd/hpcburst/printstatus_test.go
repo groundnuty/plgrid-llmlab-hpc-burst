@@ -155,6 +155,32 @@ func TestPrintStatusOpenFiles(t *testing.T) {
 	}
 }
 
+// TestPrintStatusFrontKeysNotReported: a front whose /healthz states no keys member (one built before
+// v0.1.0-alpha.6) gets the line "front client keys not reported (a front built before v0.1.0-alpha.6)" in
+// place of the keys line, with the probe's line after it; a front that states its keys gets the keys line and
+// not this one (the science agent's rulings of 30 Dec 2026). The lines are literals.
+func TestPrintStatusFrontKeysNotReported(t *testing.T) {
+	yes := true
+	text := func(e launcher.EntryHealth) string {
+		var b bytes.Buffer
+		printStatus(&b, &launcher.StatusReport{Health: launcher.Healthy, Version: "v1", Supervisor: &launcher.SupervisorHealth{Running: true, PID: 6}, Controllers: []launcher.EntryHealth{e}})
+		return b.String()
+	}
+	base := launcher.EntryHealth{Name: "front", Running: true, PID: 8, State: "running", Health: "127.0.0.1:2", HealthzOK: &yes,
+		ClientProbe: &launcher.ClientProbe{Addr: "127.0.0.1:3", Status: 401}}
+	old := base
+	old.KeysNote = launcher.KeysNotReported
+	const note, probe = "front client keys not reported (a front built before v0.1.0-alpha.6)\n", "front client 127.0.0.1:3: keyless 401\n"
+	if out := text(old); !strings.Contains(out, note+probe) || strings.Contains(out, "front client keys:") {
+		t.Errorf("a front with no keys member:\n%s", out)
+	}
+	stated := base
+	stated.Keys = &launcher.FrontKeys{Generation: 2, Count: 1, SHA256: "aa", Attempts: 1}
+	if out := text(stated); strings.Contains(out, "not reported") || !strings.Contains(out, "front client keys: generation 2, 1 in force (sha256 aa), 1 reloads tried\n"+probe) {
+		t.Errorf("a front that states its keys:\n%s", out)
+	}
+}
+
 // TestFrontText: the recorded front as the status and up lines print it. Direct and ssh print the
 // mode and the address, as before; host-dialed has no address and says so.
 func TestFrontText(t *testing.T) {
