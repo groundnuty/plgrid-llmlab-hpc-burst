@@ -120,7 +120,7 @@ func (p *pass) noProvider() {
 		}
 	}
 	refused := len(p.sizingRefused)
-	if len(p.hostShareRefused) > 0 && p.md != nil && len(hostShareOf(p.providers, p.md.Spec.Resources).fits) > 0 {
+	if len(p.hostShareRefused) > 0 && p.md != nil && p.hostShareFitsUnrefused() {
 		// An allowed Provider's partition fits the host share, but that Provider can't take the Instance now (it is
 		// unusable or too short): that is its own condition (ProviderUnavailable, PartitionTooShort), never an
 		// unsupported spec (HBEP-7, Provisioning: a host share above the profile).
@@ -151,6 +151,26 @@ func (p *pass) noProvider() {
 		}
 	}
 	p.degrade(v1alpha1.ReasonProviderUnavailable, "no allowed batch Provider can take a new Allocation")
+}
+
+// hostShareFitsUnrefused reports whether an allowed Provider whose partition fits the deployment's host share can't take
+// the Instance for a reason of its own, which noProvider then leaves to that reason. For a deployment with a GPU share,
+// only a fitting Provider the sizing didn't refuse counts (HBEP-259, phase 1, Validation by the controller: "a refusal is
+// SpecUnsupported"): one that fits the host share but refused the share itself (no gpuMemory, a share above 95% of it,
+// spec.resources above the job, a share refusal record) is refused for the spec as the others are, so a mixed refusal
+// across Providers is SpecUnsupported. For any other deployment it is any fitting Provider, as before (#834's no-Provider
+// accounting, kept byte for byte).
+func (p *pass) hostShareFitsUnrefused() bool {
+	fits := hostShareOf(p.providers, p.md.Spec.Resources).fits
+	if p.md.Spec.Share == nil {
+		return len(fits) > 0
+	}
+	for _, name := range fits {
+		if _, refused := p.sizingRefused[name]; !refused {
+			return true
+		}
+	}
+	return false
 }
 
 // firstByProvider returns the entry of the first Provider, in the allowed
