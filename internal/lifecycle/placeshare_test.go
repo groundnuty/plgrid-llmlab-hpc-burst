@@ -1313,61 +1313,81 @@ func TestAnUnconfirmedInstanceThatGoesEndsDrainedOwingNothing(t *testing.T) {
 }
 
 // TestAConflictedRefusalRemovesTheClaimFirstAndAnchorsNothing (HBEP-259, phase 1, The confirm; Who sees whom): z1's
-// confirm meets a conflict (md-y's y1 has come onto alloc-a and its job started since md-z's pass read it), and the read
-// after it refuses the confirm. z1's claim goes from that read, and z1 ends; no idle anchor is written from the pass's
+// confirm meets a conflict (md-y's y1 has come onto alloc-a since md-z's pass read it), and the read after it refuses
+// the confirm, its job started or z1's claim gone. z1 ends, its claim gone; no idle anchor is written from the pass's
 // older view, neither by z1's end nor by md-z's later tombstone z2 on alloc-a, which the pass visits after z1 with the
-// Allocation as it observed it.
+// Allocation as it observed it, not as the refused confirm read it.
 func TestAConflictedRefusalRemovesTheClaimFirstAndAnchorsNothing(t *testing.T) {
-	var injected atomic.Bool
-	var z1UID string
-	funcs := &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-		a, ok := obj.(*v1alpha1.Allocation)
-		if ok && z1UID != "" && strings.Contains(a.Annotations[shKey], z1UID) && injected.CompareAndSwap(false, true) {
-			var cur v1alpha1.Allocation
-			if err := c.Get(ctx, client.ObjectKeyFromObject(a), &cur); err != nil {
-				return err
+	for _, row := range []struct {
+		name      string
+		claimGone bool // the read finds z1's claim gone, so z1's end removes nothing; else the job started
+	}{
+		{"the job started", false},
+		{"z1's claim is gone", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var injected atomic.Bool
+			var z1UID, x1Claim string
+			funcs := &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				a, ok := obj.(*v1alpha1.Allocation)
+				if ok && z1UID != "" && strings.Contains(a.Annotations[shKey], z1UID) && injected.CompareAndSwap(false, true) {
+					var cur v1alpha1.Allocation
+					if err := c.Get(ctx, client.ObjectKeyFromObject(a), &cur); err != nil {
+						return err
+					}
+					if row.claimGone {
+						cur.Annotations[shKey] = `[` + x1Claim + `]`
+						if err := c.Update(ctx, &cur); err != nil {
+							return err
+						}
+					} else {
+						st := metav1.NewTime(shT0)
+						cur.Status.AtProvider.Phase, cur.Status.AtProvider.StartTime = v1alpha1.AllocationRunning, &st
+						if err := c.Status().Update(ctx, &cur); err != nil {
+							return err
+						}
+					}
+					if err := c.Create(ctx, shInst("y1", shMD("md-y"), "alloc-a", v1alpha1.InstanceReady)); err != nil {
+						return err
+					}
+					return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("allocations").GroupResource(), a.Name, errInjected)
+				}
+				return c.Update(ctx, obj, opts...)
+			}}
+			f, z1 := psUnconfirmedOn(t, funcs, v1alpha1.AllocationPending, true, nil)
+			for _, c := range strings.Split(strings.Trim(f.alloc("alloc-a").Annotations[shKey], "[]"), "},{") {
+				if strings.Contains(c, `"instance":"x1"`) {
+					x1Claim = "{" + strings.Trim(c, "{}") + "}"
+				}
 			}
-			st := metav1.NewTime(shT0)
-			cur.Status.AtProvider.Phase, cur.Status.AtProvider.StartTime = v1alpha1.AllocationRunning, &st
-			if err := c.Status().Update(ctx, &cur); err != nil {
-				return err
+			z2 := shInst("z2", shMD("md-z"), "alloc-a", v1alpha1.InstanceEnded) // sorts after z1: the pass visits it later
+			z2.OwnerReferences[0].UID = f.inst("z1").OwnerReferences[0].UID     // md-z's own
+			if err := f.c.Create(context.Background(), z2); err != nil {
+				t.Fatal(err)
 			}
-			if err := c.Create(ctx, shInst("y1", shMD("md-y"), "alloc-a", v1alpha1.InstanceReady)); err != nil {
-				return err
+			if got := f.inst("z2"); got.Status.Phase != v1alpha1.InstanceEnded || x1Claim == "" {
+				t.Fatalf("z2 is %q in the store (want ended) and x1's claim %q: the case is not set up", got.Status.Phase, x1Claim)
 			}
-			return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("allocations").GroupResource(), a.Name, errInjected)
-		}
-		return c.Update(ctx, obj, opts...)
-	}}
-	mdz := shMD("md-z")
-	z2 := shInst("z2", mdz, "alloc-a", v1alpha1.InstanceEnded) // sorts after z1: the pass visits it later
-	f, z1 := psUnconfirmedOn(t, funcs, v1alpha1.AllocationPending, true, nil)
-	// z2 must be md-z's own: rebuild it under the fixture's md-z.
-	z2.OwnerReferences[0].UID = f.inst("z1").OwnerReferences[0].UID
-	if err := f.c.Create(context.Background(), z2); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.inst("z2"); got.Status.Phase != v1alpha1.InstanceEnded {
-		t.Fatalf("z2 is %q in the store, want ended: the later tombstone is not exercised", got.Status.Phase)
-	}
-	z1UID = string(z1.UID)
-	err := f.pass("md-z", shT0).instances()
-	if err != nil && !apierrors.IsConflict(err) {
-		t.Fatalf("md-z's pass: %v, want none or a conflict", err)
-	}
-	if !injected.Load() {
-		t.Fatal("z1's confirm was never written: the interleaving did not happen")
-	}
-	got := f.inst("z1")
-	if got.Status.EndReason != v1alpha1.ReasonDrained || len(got.Finalizers) != 0 {
-		t.Errorf("z1 ended %q with finalizers %v, want Drained with its finalizer gone", got.Status.EndReason, got.Finalizers)
-	}
-	a := f.alloc("alloc-a")
-	if claims := strings.Join(psClaims(t, a), ","); claims != "md-x/x1" {
-		t.Errorf("alloc-a's record holds %s, want z1's claim gone with its end", claims)
-	}
-	if v, ok := a.Annotations["hpcburst.groundnuty.github.io/idle-since"]; ok {
-		t.Errorf("alloc-a carries idle-since %s, written from a view older than y1's arrival", v)
+			z1UID = string(z1.UID)
+			err := f.pass("md-z", shT0).instances()
+			if err != nil && !apierrors.IsConflict(err) {
+				t.Fatalf("md-z's pass: %v, want none or a conflict", err)
+			}
+			if !injected.Load() {
+				t.Fatal("z1's confirm was never written: the interleaving did not happen")
+			}
+			got := f.inst("z1")
+			if got.Status.EndReason != v1alpha1.ReasonDrained || len(got.Finalizers) != 0 {
+				t.Errorf("z1 ended %q with finalizers %v, want Drained with its finalizer gone", got.Status.EndReason, got.Finalizers)
+			}
+			a := f.alloc("alloc-a")
+			if claims := strings.Join(psClaims(t, a), ","); claims != "md-x/x1" {
+				t.Errorf("alloc-a's record holds %s, want z1's claim gone with its end", claims)
+			}
+			if v, ok := a.Annotations["hpcburst.groundnuty.github.io/idle-since"]; ok {
+				t.Errorf("alloc-a carries idle-since %s, written from a view older than y1's arrival", v)
+			}
+		})
 	}
 }
 
