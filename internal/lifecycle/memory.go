@@ -36,6 +36,9 @@ type memory struct {
 	// recorded, by its key, with when it was first seen (crash.go).
 	exits    map[types.UID][]*exitSeen
 	exitKeys map[string]time.Time
+	// deviceExits are each shared Allocation's recent worker exits, by its UID, as its list-mode reports showed them
+	// (cotenancy.go): a co-tenant's exit pairs with a later one on its device.
+	deviceExits map[types.UID][]deviceExit
 }
 
 // collisionMemo is a deployment's IDs computed with a display-form collision.

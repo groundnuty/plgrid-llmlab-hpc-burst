@@ -109,7 +109,7 @@ func (p *pass) overlap(in *v1alpha1.Instance) (overlapCheck, error) {
 
 func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 	pv := p.pvOf(in.Labels)
-	a := p.allocNamed(in.Spec.AllocationRef.Name)
+	a := p.allocFor(in)
 	if pv == nil || !pv.usable() || pv.tooShort != "" || a == nil || a.Spec.ForProvider.Batch == nil || p.specErr != "" || p.md == nil {
 		return overlapCheck{beside: true}, nil
 	}
@@ -127,6 +127,11 @@ func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 	var skip []string
 	withRepl := map[string]bool{}
 	for _, repl := range p.replacementMembers(in) {
+		// The slot of the Allocation it is on: a joined replacement whose mark names another Allocation than the one of
+		// its name holds none of that name (HBEP-259, phase 1, The joined mark).
+		if joinedElsewhere(repl, p.allocNamed(repl.Spec.AllocationRef.Name)) {
+			continue
+		}
 		skip = append(skip, in.Namespace+"/"+repl.Spec.AllocationRef.Name)
 		withRepl[repl.Labels[v1alpha1.LabelProvider]] = true
 	}

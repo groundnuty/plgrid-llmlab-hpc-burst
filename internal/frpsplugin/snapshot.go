@@ -135,12 +135,14 @@ func BuildSnapshot(allocs []v1alpha1.Allocation, insts []v1alpha1.Instance, read
 	}
 	var snap Snapshot
 	listed := map[namespaced]int{} // an Allocation's identity to its index in snap.Allocations
+	listedAlloc := map[namespaced]*v1alpha1.Allocation{}
 	for _, c := range cands {
 		if credCount[c.cred] > 1 {
 			skip("Allocation", string(c.alloc.UID), SkipCredentialShared)
 			continue
 		}
 		listed[namespaced{c.alloc.Namespace, c.alloc.Name}] = len(snap.Allocations)
+		listedAlloc[namespaced{c.alloc.Namespace, c.alloc.Name}] = c.alloc
 		snap.Allocations = append(snap.Allocations, AllocationEntry{UID: string(c.alloc.UID), Credential: c.cred})
 	}
 
@@ -158,8 +160,8 @@ func BuildSnapshot(allocs []v1alpha1.Allocation, insts []v1alpha1.Instance, read
 			continue
 		}
 		at, ok := listed[namespaced{in.Namespace, in.Spec.AllocationRef.Name}]
-		if !ok {
-			continue // its Allocation has ended, is skipped (reported there), or is not known
+		if !ok || joinedElsewhere(in, listedAlloc[namespaced{in.Namespace, in.Spec.AllocationRef.Name}]) {
+			continue // its Allocation has ended, is skipped (reported there), or is not known, or is not the one it joined
 		}
 		uid := string(in.UID)
 		switch {
@@ -180,4 +182,20 @@ func BuildSnapshot(allocs []v1alpha1.Allocation, insts []v1alpha1.Instance, read
 		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.UID, b.UID), cmp.Compare(a.Reason, b.Reason))
 	})
 	return snap, skipped
+}
+
+// annotationJoined is HBEP-259's joined mark on an Instance: the UID of the shared Allocation it joined, which the
+// lifecycle controller writes in the Instance's create request (internal/lifecycle, annotationJoined).
+const annotationJoined = v1alpha1.Group + "/joined"
+
+// joinedElsewhere reports whether the Instance joined another Allocation than a, the one of its name: its joined mark
+// names another UID, or a carries no share record (HBEP-259, phase 1, The joined mark: such an Allocation "is read as
+// gone for that Instance"). An Instance without the mark is placed on a by its name, as before.
+func joinedElsewhere(in *v1alpha1.Instance, a *v1alpha1.Allocation) bool {
+	u, joined := in.Annotations[annotationJoined]
+	if !joined || a == nil {
+		return false
+	}
+	_, record := a.Annotations[v1alpha1.AnnotationShares]
+	return string(a.UID) != u || !record
 }

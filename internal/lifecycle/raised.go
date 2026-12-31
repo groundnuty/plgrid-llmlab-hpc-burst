@@ -37,6 +37,8 @@ var raisedByLifecycle = map[string][]string{
 		v1alpha1.ReasonAllocationLost, v1alpha1.ReasonAllocationRefused, v1alpha1.ReasonRequeued,
 		string(v1alpha1.ConditionSubmittedAsOther), string(v1alpha1.ConditionRelayEndedForGood),
 		v1alpha1.ReasonAllocationEndedEarly, reasonHeartbeatMissed, v1alpha1.ReasonOperationPartlyFailed,
+		// HBEP-259, phase 1: a claim the job can't hold (sharefit.go), and a refused build's move (verify.go).
+		v1alpha1.ReasonShareDoesNotFit, v1alpha1.ReasonBuildBesideLoadedCoTenant,
 	},
 	eventReplaced:   {v1alpha1.EventReasonHandedOver, v1alpha1.ReasonHedgeLost, v1alpha1.ReasonRankedOut, v1alpha1.EventReasonEarlyHandover},
 	eventEndingSoon: {v1alpha1.EventReasonNoReplacementReady, v1alpha1.ReasonWindowEnding},

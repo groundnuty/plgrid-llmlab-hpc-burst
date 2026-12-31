@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,7 +26,10 @@ type registration struct {
 	node            string
 	cpuArch         string
 	gpus            []agentapi.GPU
-	at              time.Time
+	// instances is the agent's capability to run several Instances (agentapi.RegisterRequest.Instances): only then is
+	// it sent a list (HBEP-259, phase 1, The agent: Shareable, and mixed versions).
+	instances bool
+	at        time.Time
 	// seq is the Seq of the last report kept from this agent instance, 0 while
 	// none was numbered: a numbered report is kept only if it is newer
 	// (agentapi.KeepsReport). It lives and dies with the registration, in memory.
@@ -130,12 +134,29 @@ func (b *Backend) Register(ctx context.Context, c agentapi.Caller, r agentapi.Re
 	if _, ok := s.regs[c.AgentInstanceID]; !ok {
 		s.regs[c.AgentInstanceID] = &registration{
 			agentInstanceID: c.AgentInstanceID, restartCount: r.RestartCount, jobID: c.JobID,
-			node: r.Node, cpuArch: r.CPUArch, gpus: append([]agentapi.GPU(nil), r.GPUs...), at: b.Clock.Now(),
+			node: r.Node, cpuArch: r.CPUArch, gpus: append([]agentapi.GPU(nil), r.GPUs...), instances: r.Instances, at: b.Clock.Now(),
 		}
 	}
 	b.mu.Unlock()
 	b.enqueueFor(ctx, c)
 	return agentapi.RegisterResponse{ProtocolVersion: agentapi.ProtocolVersion}, nil
+}
+
+// registrationOf is a copy of the caller's registration, false when it has none.
+func (b *Backend) registrationOf(c agentapi.Caller) (registration, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s, ok := b.agents[c.AllocationUID]
+	if !ok {
+		return registration{}, false
+	}
+	r, ok := s.regs[c.AgentInstanceID]
+	if !ok {
+		return registration{}, false
+	}
+	out := *r
+	out.gpus = slices.Clone(r.gpus)
+	return out, true
 }
 
 func (b *Backend) registered(c agentapi.Caller) bool {
@@ -178,17 +199,24 @@ func (b *Backend) Report(ctx context.Context, c agentapi.Caller, r agentapi.Repo
 		return err
 	}
 	// Before anything is stored: a refused report has no effect, and the
-	// earlier one stays the latest.
-	if r.Instance != nil {
-		if err := checkWorkerNames(r.Instance.Workers); err != nil {
+	// earlier one stays the latest. A list (HBEP-259, phase 1) is checked
+	// entry by entry, as the single form is.
+	for _, ir := range reportedInstances(&r) {
+		if err := checkWorkerNames(ir.Workers); err != nil {
 			return err
 		}
 	}
-	if r.Instance != nil && r.Instance.Key != "" {
-		if err := b.storeKey(ctx, c, r.Instance.UID, r.Instance.Key); err != nil {
+	if r.Instances != nil {
+		r.Instances = slices.Clone(r.Instances) // the keys are blanked below, never in the caller's report
+	}
+	for _, ir := range reportedInstances(&r) {
+		if ir.Key == "" {
+			continue
+		}
+		if err := b.storeKey(ctx, c, ir.UID, ir.Key); err != nil {
 			return err
 		}
-		r.Instance.Key = "" // never kept beyond its file
+		ir.Key = "" // never kept beyond its file
 	}
 	// The decision and the store are one step under the lock.
 	b.mu.Lock()
@@ -205,15 +233,42 @@ func (b *Backend) Report(ctx context.Context, c agentapi.Caller, r agentapi.Repo
 	}
 	rc := r
 	s.report, s.reportAt, s.reportFrom = &rc, now, c.AgentInstanceID
-	if r.Instance != nil {
-		for _, w := range r.Instance.Workers {
+	for _, ir := range reportedInstances(&rc) {
+		for _, w := range ir.Workers {
 			if w.Health != nil {
-				s.track(r.Instance.UID, w, now)
+				s.track(ir.UID, w, now)
 			}
 		}
 	}
 	b.mu.Unlock()
 	b.enqueueFor(ctx, c)
+	return nil
+}
+
+// reportedInstances are a report's Instances: its single Instance, or each of its list's (HBEP-259, phase 1), as
+// pointers into the report.
+func reportedInstances(r *agentapi.Report) []*agentapi.InstanceReport {
+	var out []*agentapi.InstanceReport
+	if r.Instance != nil {
+		out = append(out, r.Instance)
+	}
+	for i := range r.Instances {
+		out = append(out, &r.Instances[i])
+	}
+	return out
+}
+
+// instanceReportOf is the report's entry for the Instance of that UID: its single Instance, or the list's entry, found
+// by UID (HBEP-259, phase 1); nil when it reports none for it.
+func instanceReportOf(r *agentapi.Report, uid string) *agentapi.InstanceReport {
+	if r == nil {
+		return nil
+	}
+	for _, ir := range reportedInstances(r) {
+		if ir.UID == uid {
+			return ir
+		}
+	}
 	return nil
 }
 
@@ -399,14 +454,19 @@ func (b *Backend) instanceByUID(ctx context.Context, c agentapi.Caller, uid stri
 	}
 	for i := range list.Items {
 		in := &list.Items[i]
-		if string(in.UID) == uid && in.Spec.AllocationRef.Name == c.Allocation {
+		// On the caller's Allocation: by name, and, for a joined Instance, by the UID its mark names (HBEP-259, phase 1,
+		// The joined mark), so a joined Instance of an earlier Allocation of the same name is not.
+		if string(in.UID) == uid && in.Spec.AllocationRef.Name == c.Allocation && (joinedOf(in) == "" || string(joinedOf(in)) == c.AllocationUID) {
 			return in, nil
 		}
 	}
 	return nil, nil
 }
 
-// enqueueFor asks for a pass over the caller's Allocation's ModelDeployment.
+// enqueueFor asks for a pass over every deployment on the caller's Allocation: the one that created it, and, when it
+// carries a share record, every other deployment on it (allocationToDeployments; HBEP-259, phase 1, Who sees whom), so
+// a report of a member's Instance reaches its own deployment's pass. Without a record it is the creator alone, read as
+// before.
 func (b *Backend) enqueueFor(ctx context.Context, c agentapi.Caller) {
 	if b.Enqueue == nil {
 		return
@@ -421,7 +481,9 @@ func (b *Backend) enqueueFor(ctx context.Context, c agentapi.Caller) {
 			s.md = a.Spec.ModelDeploymentRef.Name
 		}
 		b.mu.Unlock()
-		b.Enqueue(types.NamespacedName{Namespace: a.Namespace, Name: a.Spec.ModelDeploymentRef.Name})
+	}
+	for _, r := range allocationToDeployments(b.Reader)(ctx, &a) {
+		b.Enqueue(r.NamespacedName)
 	}
 }
 

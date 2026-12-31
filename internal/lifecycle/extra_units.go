@@ -193,7 +193,7 @@ func extraUnits(r handoverReads, a unitAsk) []extraUnit {
 		if m.Labels[v1alpha1.LabelProvider] != r.provider || (a.exclude != "" && m.UID == a.exclude) {
 			return
 		}
-		al := v.allocs[m.Spec.AllocationRef.Name]
+		al := boundAlloc(m, v.allocs[m.Spec.AllocationRef.Name])
 		if primary && al != nil && !notYetRunning(al) {
 			return // Running: a reserved slot above; ended: it holds none
 		}
@@ -295,7 +295,9 @@ func replacementHedgeMembers(v deploymentView, u selUnit, each bool) []*v1alpha1
 			continue
 		}
 		if !each {
-			out = append(out, hedgeRepresentative(g.members, func(in *v1alpha1.Instance) *v1alpha1.Allocation { return v.allocs[in.Spec.AllocationRef.Name] }))
+			out = append(out, hedgeRepresentative(g.members, func(in *v1alpha1.Instance) *v1alpha1.Allocation {
+				return boundAlloc(in, v.allocs[in.Spec.AllocationRef.Name])
+			}))
 			continue
 		}
 		out = append(out, g.members...)

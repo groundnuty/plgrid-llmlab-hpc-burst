@@ -145,6 +145,17 @@ func (p *pass) targetOf(pv *providerView, o placeOpts, record bool) *placeTarget
 		}
 		return nil
 	}
+	// A share refused on the Provider by a refusal record whose values still hold (HBEP-259, phase 1, When the job doesn't
+	// fit what was claimed; sharefit.go): refused as the sizing refuses, SpecUnsupported when every Provider refuses.
+	if why := p.refusedOn(pv); why != "" && p.sharesPlacement() {
+		if record && !o.quiet {
+			if p.sizingRefused == nil {
+				p.sizingRefused = map[string]string{}
+			}
+			p.sizingRefused[pv.name] = why
+		}
+		return nil
+	}
 	return &placeTarget{cid: cid, params: params}
 }
 

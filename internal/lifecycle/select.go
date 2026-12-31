@@ -275,5 +275,7 @@ func selectionOfView(md *v1alpha1.ModelDeployment, v deploymentView) selection {
 		}
 		return a.Name < b.Name
 	})
-	return selection{insts: insts, stale: stale, allocOf: func(in *v1alpha1.Instance) *v1alpha1.Allocation { return v.allocs[in.Spec.AllocationRef.Name] }}
+	return selection{insts: insts, stale: stale, allocOf: func(in *v1alpha1.Instance) *v1alpha1.Allocation {
+		return boundAlloc(in, v.allocs[in.Spec.AllocationRef.Name])
+	}}
 }

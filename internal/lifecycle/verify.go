@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,7 +40,16 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 	if several(in) {
 		return p.startingWorkers(in, alloc, av, st)
 	}
-	if signal := p.startSignal(in, av, st); signal != "" {
+	// A listed Instance's deadline allows for the time it waited on a co-tenant (HBEP-259, phase 1, A waiting Instance
+	// says why; cotenancy.go): 0 for any other.
+	allow, err := p.coTenantAllowance(in, av)
+	if err != nil {
+		return err
+	}
+	if signal := p.startSignal(in, av, st, allow); signal != "" {
+		if signal == v1alpha1.ReasonPartExited && p.coTenantCrash(in, alloc, av) {
+			signal = signalCoTenantCrash // restarted by its ladder, recorded as such (Crashes are correlated)
+		}
 		return p.malfunction(in, alloc, signal, st)
 	}
 	ir := av.report
@@ -50,6 +60,14 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 	// (the agent's contract), so it takes the whole-Instance rung at once
 	// rather than waiting for health.startTimeout.
 	if st2 := ir.Staging; st2 != nil && st2.Phase == agentapi.StagingFailed && ir.Generation == restartGeneration(in, v1alpha1.PartInstance) {
+		// On a shared Allocation, a build the agent refused beside a loaded co-tenant takes the Instance to rung 3: it ends
+		// with BuildBesideLoadedCoTenant, a failed end that holds no deployment ID and counts toward the loop pause, and
+		// ends alone while a co-tenant lives (HBEP-259, phase 1, A restage that needs a build).
+		if st2.Reason == agentapi.StagingReasonBuildBesideLoadedCoTenant && hasShareRecord(alloc) {
+			return p.failNoted(in, alloc, v1alpha1.ReasonBuildBesideLoadedCoTenant,
+				fmt.Sprintf("its whole-Instance restart needs its image built again, and the agent refused to build it beside a loaded co-tenant on Allocation %s: %s", alloc.Name, st2.Message),
+				fmt.Sprintf("the agent refused the image build of the Instance's restage beside a loaded co-tenant on Allocation %s; the Instance moves to another Allocation", alloc.Name))
+		}
 		return p.restart(in, alloc, signalStaging, v1alpha1.PartInstance, st, stagingFailedNote)
 	}
 	if in.Status.Phase == v1alpha1.InstanceStarting && workerRunning(ir, in) {
@@ -90,7 +108,11 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 		if c.WarmUp == nil {
 			return nil
 		}
-		state, msg, tp := judgeWarmUp(c.WarmUp, sh.targetSessions)
+		// A listed Instance's warm-up ran at its share, at most, and is judged, and keyed by the gate, at it (warmUpShare;
+		// HBEP-259, phase 1, The agent: Several Instances): the qualification above judged its full targetSessions.
+		warm := sh
+		warm.targetSessions = warmUpShare(sh.targetSessions, alloc)
+		state, msg, tp := judgeWarmUp(c.WarmUp, warm.targetSessions)
 		switch state {
 		case warmUpFailed:
 			return p.failCheck(in, alloc, v1alpha1.ConditionWarmedUp, msg)
@@ -102,7 +124,7 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 		// again, and a second fails the Instance. Otherwise its verdict is recorded in the write that
 		// records the warm-up. It gives no work once the gate has given its verdict, which no later warm-up
 		// changes.
-		work, err := p.gateJudge(in, sh, []gateWorker{{name: v1alpha1.WorkerName(0), tp: tp, warm: c.WarmUp, record: in.Status.VerificationRecord}})
+		work, err := p.gateJudge(in, warm, []gateWorker{{name: v1alpha1.WorkerName(0), tp: tp, warm: c.WarmUp, record: in.Status.VerificationRecord}})
 		if err != nil {
 			return err
 		}
@@ -175,7 +197,7 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 // part that exited at the current generation (a clean exit too; L-2.9), or a
 // start past health.startTimeout from its start instruction, or from its last
 // restart.
-func (p *pass) startSignal(in *v1alpha1.Instance, av agentView, st settings) string {
+func (p *pass) startSignal(in *v1alpha1.Instance, av agentView, st settings, allow time.Duration) string {
 	if av.report != nil && !av.unreachable && workerExited(av.report, in) {
 		return v1alpha1.ReasonPartExited
 	}
@@ -187,7 +209,8 @@ func (p *pass) startSignal(in *v1alpha1.Instance, av agentView, st settings) str
 	if r := in.Status.Restarts; len(r) > 0 && r[len(r)-1].Time.After(start) {
 		start = r[len(r)-1].Time.Time
 	}
-	deadline := start.Add(st.startTimeout)
+	// allow: the time a listed Instance waited on a co-tenant since that start (coTenantAllowance).
+	deadline := start.Add(st.startTimeout + allow)
 	if p.now.Before(deadline) {
 		p.at(deadline)
 		return ""
@@ -466,10 +489,13 @@ func (p *pass) becomeReady(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) er
 }
 
 // firstOnAllocation reports whether the Instance is the first created on its
-// Allocation: start-to-ready is measured only for it (HBEP-7, Handover).
+// Allocation: start-to-ready is measured only for it (HBEP-7, Handover). Two
+// Instances are on one Allocation when they name it and carry the same joined
+// mark (none, or the one Allocation's UID): a joined Instance of an earlier
+// Allocation of the same name was on another (HBEP-259, phase 1, The joined mark).
 func (p *pass) firstOnAllocation(in *v1alpha1.Instance) bool {
 	for _, o := range p.insts {
-		if o.UID != in.UID && o.Spec.AllocationRef.Name == in.Spec.AllocationRef.Name && o.CreationTimestamp.Before(&in.CreationTimestamp) {
+		if o.UID != in.UID && o.Spec.AllocationRef.Name == in.Spec.AllocationRef.Name && joinedOf(o) == joinedOf(in) && o.CreationTimestamp.Before(&in.CreationTimestamp) {
 			return false
 		}
 	}

@@ -236,7 +236,8 @@ func (c *instanceCollector) collect(out []prometheus.Metric) []prometheus.Metric
 		} else {
 			rep = nil
 		}
-		if rep == nil || rep.Instance == nil || rep.Instance.UID != string(e.uid) {
+		ir := instanceReportOf(rep, string(e.uid)) // its entry, by UID, in the single form or a list (HBEP-259, phase 1)
+		if ir == nil {
 			// No report of this Instance from its agent since this controller
 			// started, so no worker is reported: the alpha Instance's one
 			// desired worker (the Backend's desiredInstance) stands in, and
@@ -247,12 +248,12 @@ func (c *instanceCollector) collect(out []prometheus.Metric) []prometheus.Metric
 			out = collectUnreported(out, e, unreachable)
 			continue
 		}
-		av := agentView{report: rep.Instance, reportAt: at, reportTime: rep.Time, unreachable: unreachable, now: now, probeInterval: e.probeInterval}
-		gen := strconv.FormatInt(rep.Instance.Generation, 10)
+		av := agentView{report: ir, reportAt: at, reportTime: rep.Time, unreachable: unreachable, now: now, probeInterval: e.probeInterval}
+		gen := strconv.FormatInt(ir.Generation, 10)
 		reported := map[string]bool{}
-		for i := range rep.Instance.Workers {
-			out = collectWorker(out, e, av, &rep.Instance.Workers[i], gen)
-			reported[rep.Instance.Workers[i].Name] = true
+		for i := range ir.Workers {
+			out = collectWorker(out, e, av, &ir.Workers[i], gen)
+			reported[ir.Workers[i].Name] = true
 		}
 		// With several workers, a worker of launch.workers that the report lacks shows as unknown, never
 		// absent (HBEP-7, Several workers, Metrics; HBEP-8, Unknown samples: stale, unless the agent is
@@ -303,8 +304,12 @@ func (c *instanceCollector) live(ctx context.Context) ([]instanceEntry, error) {
 		if name := in.Spec.AllocationRef.Name; name != "" {
 			var a v1alpha1.Allocation
 			switch err := c.cache.Get(ctx, client.ObjectKey{Namespace: in.Namespace, Name: name}, &a); {
-			case err == nil:
+			case err == nil && boundTo(in, &a):
+				// The Allocation it is on: one of its name it isn't on (a joined Instance's earlier Allocation of the same
+				// name was another; HBEP-259, phase 1, The joined mark) is gone for it, and no report of its agent is its.
 				e.allocUID = a.UID
+			case err == nil:
+				// Not the one it is on: no Allocation, as for one that is gone.
 			case !apierrors.IsNotFound(err):
 				return nil, fmt.Errorf("get Allocation %s/%s: %w", in.Namespace, name, err)
 			}

@@ -66,7 +66,7 @@ func (p *pass) windowLatestEnd() (time.Time, bool) {
 		return time.Time{}, false
 	}
 	var leaseEnd *metav1.Time
-	if a := p.allocNamed(in.Spec.AllocationRef.Name); a != nil && a.Status.AtProvider.HardEnd != nil {
+	if a := p.allocFor(in); a != nil && a.Status.AtProvider.HardEnd != nil {
 		leaseEnd = a.Status.AtProvider.HardEnd
 	} else if in.Status.LeaseEnd != nil {
 		leaseEnd = in.Status.LeaseEnd

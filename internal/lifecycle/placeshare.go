@@ -76,15 +76,54 @@ func joinedOf(in *v1alpha1.Instance) types.UID {
 	return types.UID(in.Annotations[annotationJoined])
 }
 
-// allocFor is the pass's Allocation an Instance is on (allocNamed), read for that Instance (HBEP-259, phase 1, The joined
-// mark): for a joined Instance, an Allocation of its name with no share record, or with a UID other than its mark's, is
-// not the one it joined, so it is gone for it, never an unshared one. Without the mark it is allocNamed.
-func (p *pass) allocFor(in *v1alpha1.Instance) *v1alpha1.Allocation {
-	a := p.allocNamed(in.Spec.AllocationRef.Name)
-	if u := joinedOf(in); u != "" && a != nil && (a.UID != u || !hasShareRecord(a)) {
+// boundTo reports whether the Instance is on the Allocation a, as every reader that ties an Instance to its Allocation
+// reads it (HBEP-259, phase 1, The joined mark): the Instance names a, and, when it carries the joined mark, a is the
+// Allocation the mark names, by UID, and carries a share record. An Allocation of its name with another UID, or with no
+// record, is not the one a joined Instance joined: it is gone for that Instance, never an unshared one, and never one it
+// lives on. Without the mark it is the name, as before. Every reader binds through it, either way round: an Instance's
+// Allocation (allocFor, boundAlloc), and the Instances on an Allocation (liveOn, instsOn, loadShares, instancesOn).
+func boundTo(in *v1alpha1.Instance, a *v1alpha1.Allocation) bool {
+	if a == nil || in.Spec.AllocationRef.Name != a.Name {
+		return false
+	}
+	u := joinedOf(in)
+	return u == "" || (a.UID == u && hasShareRecord(a))
+}
+
+// joinedElsewhere reports whether the Instance carries the joined mark and a, an Allocation of its name, is not the one
+// the mark names (another UID, or no share record): for a reader that keeps its own lookup's meaning for every other
+// Instance (the reserved slots, whose map holds entries for Allocations not listed yet).
+func joinedElsewhere(in *v1alpha1.Instance, a *v1alpha1.Allocation) bool {
+	u := joinedOf(in)
+	return u != "" && a != nil && (a.UID != u || !hasShareRecord(a))
+}
+
+// boundAlloc is a, the Allocation of the Instance's name a view found, when the Instance is on it (boundTo); nil when
+// it isn't: for a view that reads Allocations by name with no pass (the cluster-wide views, the metrics collector).
+func boundAlloc(in *v1alpha1.Instance, a *v1alpha1.Allocation) *v1alpha1.Allocation {
+	if a == nil || !boundTo(in, a) {
 		return nil
 	}
 	return a
+}
+
+// allocFor is the pass's Allocation an Instance is on (allocNamed), read for that Instance (HBEP-259, phase 1, The joined
+// mark): for a joined Instance, an Allocation of its name with no share record, or with a UID other than its mark's, is
+// not the one it joined, so it is gone for it, never an unshared one (boundTo). Without the mark it is allocNamed. Every
+// pass reader of an Instance's Allocation reads it here (allocOf among them).
+func (p *pass) allocFor(in *v1alpha1.Instance) *v1alpha1.Allocation {
+	return boundAlloc(in, p.allocNamed(in.Spec.AllocationRef.Name))
+}
+
+// onNamed reports whether the Instance is on the pass's Allocation of that name (allocNamed), bound by boundTo; with no
+// Allocation of that name in the pass it is the name alone, as before (the Instance's Allocation is gone, and there is
+// none of that name for it to be taken for).
+func (p *pass) onNamed(in *v1alpha1.Instance, alloc string) bool {
+	if in.Spec.AllocationRef.Name != alloc {
+		return false
+	}
+	a := p.allocNamed(alloc)
+	return a == nil || boundTo(in, a)
 }
 
 // sharedSizingRefusal is the controller's refusal of a share on a Provider, against its partition (HBEP-259, phase 1,
@@ -450,11 +489,12 @@ func (p *pass) groupAllocs(g shareGroup) ([]*v1alpha1.Allocation, error) {
 	return out, nil
 }
 
-// instancesOn reads, from the API, the Instances of the namespace on each of the Allocations, by Allocation name.
+// instancesOn reads, from the API, the Instances of the namespace on each of the Allocations, by Allocation name: an
+// Instance on one (boundTo), so a joined Instance of an earlier Allocation of the same name isn't taken for one on it.
 func (p *pass) instancesOn(allocs []*v1alpha1.Allocation) (map[string][]*v1alpha1.Instance, error) {
-	names := map[string]bool{}
+	byName := map[string]*v1alpha1.Allocation{}
 	for _, a := range allocs {
-		names[a.Name] = true
+		byName[a.Name] = a
 	}
 	var il v1alpha1.InstanceList
 	if err := p.r.Reader.List(p.ctx, &il, client.InNamespace(p.key.Namespace)); err != nil {
@@ -463,8 +503,8 @@ func (p *pass) instancesOn(allocs []*v1alpha1.Allocation) (map[string][]*v1alpha
 	out := map[string][]*v1alpha1.Instance{}
 	for i := range il.Items {
 		in := &il.Items[i]
-		if n := in.Spec.AllocationRef.Name; names[n] {
-			out[n] = append(out[n], in)
+		if a := byName[in.Spec.AllocationRef.Name]; a != nil && boundTo(in, a) {
+			out[a.Name] = append(out[a.Name], in)
 		}
 	}
 	return out, nil

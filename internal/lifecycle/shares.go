@@ -148,7 +148,9 @@ func (p *pass) loadShares() error {
 		}
 		for i := range il.Items {
 			in := &il.Items[i]
-			if in.Spec.AllocationRef.Name != a.Name || own[in.UID] {
+			// On it as boundTo binds it: another deployment's joined Instance of an earlier Allocation of this name is not
+			// on it, and neither holds its release nor makes its deployment one of its deployments (The joined mark).
+			if !boundTo(in, a) || own[in.UID] {
 				continue
 			}
 			sv.others = append(sv.others, in)
@@ -214,12 +216,12 @@ func (p *pass) occupants(alloc string) []*v1alpha1.Instance {
 	return out
 }
 
-// instsOn returns every Instance on the Allocation, ended ones included: this deployment's, then, with a share record,
-// every other deployment's.
+// instsOn returns every Instance on the Allocation, ended ones included: this deployment's (onNamed: a joined Instance
+// of an earlier Allocation of the same name isn't on it), then, with a share record, every other deployment's.
 func (p *pass) instsOn(alloc string) []*v1alpha1.Instance {
 	var out []*v1alpha1.Instance
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == alloc {
+		if p.onNamed(in, alloc) {
 			out = append(out, in)
 		}
 	}
@@ -370,7 +372,7 @@ func (p *pass) keepsFinalizer(in *v1alpha1.Instance, alloc *v1alpha1.Allocation)
 // before. The claim that turns sharing on refuses a claim by such a deployment on the same reading.
 func (p *pass) neverBack(a *v1alpha1.Allocation) bool {
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == a.Name && !p.stale[in.UID] && in.Annotations[annotationEndedAlone] == a.Name {
+		if boundTo(in, a) && !p.stale[in.UID] && in.Annotations[annotationEndedAlone] == a.Name {
 			return true
 		}
 	}

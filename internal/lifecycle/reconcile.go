@@ -137,6 +137,10 @@ type pass struct {
 	// holdEnds are the failed Instances of the unlifted crash-loop hold records, each with its trigger: one not ended
 	// yet had its end cut short, which resumeHoldEnd carries out.
 	holdEnds map[types.UID]string
+	// holdExempt are the Instances whose RestartLoop end this pass makes would not be one without the restarts their
+	// co-tenants' crashes caused (signalCoTenantCrash): that end holds no deployment ID (HBEP-259, phase 1, Crashes are
+	// correlated; cotenancy.go).
+	holdExempt map[types.UID]bool
 	// windowEndedNow: this pass recorded a serving window's end (recordEnd), so step 10 writes the window's block
 	// from this pass's values once more before it freezes it (servingwindow.go, windowStatus).
 	windowEndedNow bool
@@ -177,6 +181,9 @@ type pass struct {
 	// sizingRefused collects the Providers that refused the spec's size, by
 	// name, with the refusal.
 	sizingRefused map[string]string
+	// shareRefusals are the namespace's share refusal records, read only for a deployment that places as a share group's
+	// member (loadShareRefusals; sharefit.go).
+	shareRefusals []shareRefusal
 	// hostShareRefused names the Providers of sizingRefused that refused only the deployment's host share
 	// (hostshare.go): an unsupported spec only when no allowed Provider's partition fits it (noProvider).
 	hostShareRefused map[string]bool
@@ -406,7 +413,11 @@ func (p *pass) observe() error {
 		return a.Name < b.Name
 	})
 	// What the share records need, read only for a record (shares.go).
-	return p.loadShares()
+	if err := p.loadShares(); err != nil {
+		return err
+	}
+	// The share refusals, read only for a member of a share group behind the switch (sharefit.go).
+	return p.loadShareRefusals()
 }
 
 // ownedBy reports whether the Instance belongs to the ModelDeployment: its
@@ -548,11 +559,12 @@ func (p *pass) pvOf(labels map[string]string) *providerView {
 	return p.pvByName[labels[v1alpha1.LabelProvider]]
 }
 
-// liveOn returns the Instances that are not ended on an Allocation.
+// liveOn returns the Instances that are not ended on an Allocation: on it as onNamed binds them, so a joined Instance
+// of an earlier Allocation of the same name isn't one of them (HBEP-259, phase 1, The joined mark).
 func (p *pass) liveOn(alloc string) []*v1alpha1.Instance {
 	var out []*v1alpha1.Instance
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == alloc && !ended(in) {
+		if p.onNamed(in, alloc) && !ended(in) {
 			out = append(out, in)
 		}
 	}

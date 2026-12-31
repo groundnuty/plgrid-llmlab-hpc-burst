@@ -313,6 +313,21 @@ const (
 	ReasonAllocationRefused = "AllocationRefused"
 	// ReasonQualificationFailed: a qualification or warm-up check failed.
 	ReasonQualificationFailed = "QualificationFailed"
+	// ReasonShareDoesNotFit: the job's agent registered devices, or an agent
+	// build, that can't hold the Instance's claim in its Allocation's share
+	// record: the shares on its device exceed the device's registered memory
+	// (every claim but the first there ends), or the agent lacks the instances
+	// capability (every claim ends). A failed end that counts toward the loop
+	// pause and triggers no crash-loop hold (HBEP-259, phase 1, The agent: When
+	// the job doesn't fit what was claimed; HBEP-8).
+	ReasonShareDoesNotFit = "ShareDoesNotFit"
+	// ReasonBuildBesideLoadedCoTenant: the agent refused the image build of the
+	// Instance's whole-Instance restart (rung 2) on a shared device beside a
+	// loaded co-tenant, so the Instance moved to rung 3: it ends alone and places
+	// again on another Allocation. A failed end that counts toward the loop pause
+	// and triggers no crash-loop hold (HBEP-259, phase 1, Failures and release: A
+	// restage that needs a build; HBEP-8).
+	ReasonBuildBesideLoadedCoTenant = "BuildBesideLoadedCoTenant"
 	// ReasonDrained: the Instance drained and ended normally.
 	ReasonDrained = "Drained"
 	// ReasonHedgeLost: the Instance was a hedge's member and another member

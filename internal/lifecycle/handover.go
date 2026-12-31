@@ -263,7 +263,7 @@ func (p *pass) replacements() error {
 		if m := hedges[hedgeKey(in)]; len(m) > 1 && hedgeWinner(m) == nil {
 			continue
 		}
-		a := p.allocNamed(in.Spec.AllocationRef.Name)
+		a := p.allocFor(in)
 		pv := p.pvOf(in.Labels)
 		if a == nil || a.Status.AtProvider.StartTime == nil || pv == nil || pv.profile == nil || !pv.hasClass {
 			continue
@@ -309,7 +309,7 @@ func (p *pass) replacements() error {
 		}
 		started := false
 		if repl != nil {
-			if ra := p.allocNamed(repl.Spec.AllocationRef.Name); ra != nil && ra.Status.AtProvider.StartTime != nil {
+			if ra := p.allocFor(repl); ra != nil && ra.Status.AtProvider.StartTime != nil {
 				started = true
 			}
 		}

@@ -107,7 +107,7 @@ const keptEventAction = eventDegraded
 // becomes ready). A superseded mark holds nothing and counts no retry.
 func (p *pass) keptMarkSuperseded(a *v1alpha1.Allocation, m keptMark) bool {
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name != a.Name || slices.Contains(m.UIDs, in.UID) || in.Status.ReadyTime == nil {
+		if !boundTo(in, a) || slices.Contains(m.UIDs, in.UID) || in.Status.ReadyTime == nil {
 			continue
 		}
 		if !ended(in) {

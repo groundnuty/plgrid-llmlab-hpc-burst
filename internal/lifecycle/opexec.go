@@ -639,7 +639,7 @@ func (p *pass) actOnTarget(op *v1alpha1.Operation, t v1alpha1.CommittedTarget) e
 		if in == nil || ended(in) {
 			return nil
 		}
-		alloc := p.allocNamed(in.Spec.AllocationRef.Name)
+		alloc := p.allocFor(in)
 		if scaleAboveZero(op) && startedSinceCommit(t, alloc) {
 			// Under a Scale above zero a CancelPending Instance whose job started since the commit is not taken: ending or draining
 			// it is a release nobody approved. It keeps starting and serving, fails JobStartedSinceCommit with its Allocation
@@ -924,11 +924,15 @@ func (p *pass) committedReleaseCause(a *v1alpha1.Allocation) (string, bool) {
 	return "", false
 }
 
-// failureOn returns the reason, and the Instance's name, of an Instance on the named Allocation that ended with a failure
-// (releaseRequired).
-func (p *pass) failureOn(alloc string) (reason, instance string, ok bool) {
+// failureOn returns the reason, and the Instance's name, of an Instance on the named Allocation of that UID (onNamed;
+// a joined Instance only when its mark names that UID, so one of an earlier Allocation of the name isn't named once the
+// Allocation is gone: HBEP-259, phase 1, The joined mark) that ended with a failure (releaseRequired).
+func (p *pass) failureOn(alloc string, uid types.UID) (reason, instance string, ok bool) {
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == alloc && p.owesRelease(in, p.allocNamed(alloc)) {
+		if u := joinedOf(in); u != "" && u != uid {
+			continue
+		}
+		if p.onNamed(in, alloc) && p.owesRelease(in, p.allocNamed(alloc)) {
 			return in.Status.EndReason, in.Name, true
 		}
 	}

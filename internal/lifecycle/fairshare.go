@@ -169,10 +169,17 @@ func fairShareStep(v fsView, provider string, c fsCap, now time.Time, drainStart
 	if s.kind == fsInProgress {
 		return s
 	}
-	live := map[string]bool{} // namespace/Allocation name of every live Instance
+	allocByName := map[string]*v1alpha1.Allocation{}
+	for _, a := range v.allocs {
+		allocByName[a.Namespace+"/"+a.Name] = a
+	}
+	// namespace/Allocation name of every live Instance, on the Allocation of that name it is on (boundTo): a joined
+	// Instance of an earlier Allocation of the same name doesn't make this one live (HBEP-259, phase 1, The joined mark).
+	live := map[string]bool{}
 	for _, in := range v.insts {
-		if !ended(in) {
-			live[in.Namespace+"/"+in.Spec.AllocationRef.Name] = true
+		key := in.Namespace + "/" + in.Spec.AllocationRef.Name
+		if a := allocByName[key]; !ended(in) && (a == nil || boundTo(in, a)) {
+			live[key] = true
 		}
 	}
 	// Step 1: an empty Allocation of ours on the Provider, of a deployment whose retention sets releaseForFairShare,
@@ -200,14 +207,10 @@ func fairShareStep(v fsView, provider string, c fsCap, now time.Time, drainStart
 	// with a ready replacement (an Instance naming it as its predecessor), of a deployment the cap may free and that is
 	// not windowed, never an unfinished Operation's target, whose natural drain start is within earlyHandoverWithin; the
 	// nearest drain start first, then by name.
-	allocByName := map[string]*v1alpha1.Allocation{}
-	for _, a := range v.allocs {
-		allocByName[a.Namespace+"/"+a.Name] = a
-	}
 	readyRepl := map[string]bool{} // namespace/predecessor name
 	for _, in := range v.insts {
 		pred := in.Annotations[v1alpha1.AnnotationPredecessor]
-		if pred != "" && replacementServes(in, allocByName[in.Namespace+"/"+in.Spec.AllocationRef.Name], v.opUIDs) {
+		if pred != "" && replacementServes(in, boundAlloc(in, allocByName[in.Namespace+"/"+in.Spec.AllocationRef.Name]), v.opUIDs) {
 			readyRepl[in.Namespace+"/"+pred] = true
 		}
 	}
@@ -223,7 +226,7 @@ func fairShareStep(v fsView, provider string, c fsCap, now time.Time, drainStart
 			!readyRepl[in.Namespace+"/"+in.Name] || v.opUIDs[in.UID] {
 			continue
 		}
-		a := allocByName[in.Namespace+"/"+in.Spec.AllocationRef.Name]
+		a := boundAlloc(in, allocByName[in.Namespace+"/"+in.Spec.AllocationRef.Name])
 		if a == nil || !onFairShareProvider(a, provider) || a.Status.AtProvider.Phase != v1alpha1.AllocationRunning || !a.DeletionTimestamp.IsZero() || v.opUIDs[a.UID] {
 			continue
 		}

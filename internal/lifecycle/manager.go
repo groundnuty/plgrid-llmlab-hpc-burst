@@ -569,7 +569,8 @@ func allocationToDeployments(c client.Reader) func(context.Context, client.Objec
 		var il v1alpha1.InstanceList
 		if err := c.List(ctx, &il, client.InNamespace(a.Namespace)); err == nil {
 			for i := range il.Items {
-				if il.Items[i].Spec.AllocationRef.Name != a.Name {
+				// An Instance on it (boundTo): a joined Instance of an earlier Allocation of the same name is not.
+				if !boundTo(&il.Items[i], a) {
 					continue
 				}
 				if d, ok := controllerDeployment(&il.Items[i]); ok {

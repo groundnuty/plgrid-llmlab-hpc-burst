@@ -48,6 +48,15 @@ func (b *Backend) Desired(ctx context.Context, c agentapi.Caller) (agentapi.Desi
 	if err != nil {
 		return agentapi.DesiredState{}, err
 	}
+	// A shareable Allocation is run from a list, and only by an agent with the capability (HBEP-259, phase 1): never in
+	// the single form, which an older agent would run uncapped.
+	if shareable(&a) {
+		list, err := b.startSet(ctx, &a, c)
+		if err != nil || len(list) == 0 {
+			return agentapi.DesiredState{Action: agentapi.ActionIdle, Settings: settings}.WithVersion(), err
+		}
+		return agentapi.DesiredState{Action: agentapi.ActionRun, Instances: list, Settings: settings}.WithVersion(), nil
+	}
 	in, err := b.runningOn(ctx, &a, c.AgentInstanceID)
 	if err != nil {
 		return agentapi.DesiredState{}, err
@@ -112,7 +121,7 @@ func (b *Backend) runningOn(ctx context.Context, a *v1alpha1.Allocation, agentIn
 	}
 	for i := range list.Items {
 		in := &list.Items[i]
-		if in.Spec.AllocationRef.Name != a.Name || ended(in) || in.Status.Agent == nil || in.Status.StartInstructionTime == nil {
+		if !boundTo(in, a) || ended(in) || in.Status.Agent == nil || in.Status.StartInstructionTime == nil {
 			continue
 		}
 		if in.Status.Agent.AgentInstanceID == agentInstanceID {
@@ -120,6 +129,88 @@ func (b *Backend) runningOn(ctx context.Context, a *v1alpha1.Allocation, agentIn
 		}
 	}
 	return nil, nil
+}
+
+// startSet is the list a shareable Allocation's agent runs (HBEP-259, phase 1, Start order and builds: The start set;
+// The agent: Several Instances, Devices; When the job doesn't fit what was claimed). Nothing until the Allocation is
+// Running and every confirmed claim's Instance is known to the controller (in the Backend's reads, of the claim's
+// deployment and UID, on this Allocation), so no member is listed after another's engine has loaded; then every
+// confirmed live Instance at once, in the record's order, in list mode even when there is one, each with the claim's
+// share in bytes and its device: the registered GPU at the claim's position. No confirm lands once the job has
+// started, so the set is fixed. Once an Instance of it has been instructed under the caller, the wait no longer
+// applies, so an Allocation that runs is never told to idle for a claim whose Instance has gone. Left out: an
+// Instance instructed under another agent instance (as runningOn), and a claim the registration can't hold
+// (judgeShares), which its own pass ends with ShareDoesNotFit; an agent without the instances capability is listed
+// nothing. A listed Instance may run before its own start instruction: its deadlines still run from that instruction.
+func (b *Backend) startSet(ctx context.Context, a *v1alpha1.Allocation, c agentapi.Caller) ([]agentapi.DesiredInstance, error) {
+	reg, ok := b.registrationOf(c)
+	if !ok || !reg.instances {
+		return nil, nil
+	}
+	entries, err := v1alpha1.DecodeShares(a.Annotations[v1alpha1.AnnotationShares])
+	if err != nil {
+		return nil, agentapi.Errorf(agentapi.CodeUnavailable, "Allocation %s: %v", a.Name, err)
+	}
+	var list v1alpha1.InstanceList
+	if err := b.Reader.List(ctx, &list, client.InNamespace(a.Namespace)); err != nil {
+		return nil, agentapi.Errorf(agentapi.CodeUnavailable, "list Instances: %v", err)
+	}
+	byName := map[string]*v1alpha1.Instance{}
+	for i := range list.Items {
+		byName[list.Items[i].Name] = &list.Items[i]
+	}
+	claims := confirmedClaims(entries)
+	known := make([]*v1alpha1.Instance, len(claims))
+	all, begun := true, false
+	for i, e := range claims {
+		in := byName[e.Instance]
+		if in == nil {
+			all = false
+			continue
+		}
+		if d, owned := controllerDeployment(in); !owned || d != e.Deployment || in.UID != e.UID || !boundTo(in, a) {
+			all = false
+			continue
+		}
+		known[i] = in
+		// Begun once an Instance of the set was instructed under the caller, ended since or not.
+		begun = begun || (in.Status.Agent != nil && in.Status.Agent.AgentInstanceID == c.AgentInstanceID)
+	}
+	// The first run's wait: Running, and every confirmed claim's Instance known; once begun it waits for nothing.
+	if !begun && (!all || a.Status.AtProvider.Phase != v1alpha1.AllocationRunning) {
+		return nil, nil
+	}
+	refusals, err := readShareRefusals(ctx, b.Reader, a.Namespace)
+	if err != nil {
+		return nil, agentapi.Errorf(agentapi.CodeUnavailable, "%v", err)
+	}
+	misfits := judgeShares(claims, reg, overflowedOn(refusals, a))
+	var out []agentapi.DesiredInstance
+	for i, e := range claims {
+		in := known[i]
+		if in == nil || ended(in) || (in.Status.Agent != nil && in.Status.Agent.AgentInstanceID != c.AgentInstanceID) {
+			continue
+		}
+		if _, misfit := misfits[claimKey{e.Deployment, e.Instance}]; misfit {
+			continue
+		}
+		g, ok := registeredGPU(reg.gpus, e.GPUIndex)
+		if !ok {
+			continue // judgeShares holds no claim on an unregistered position: never a share with no device
+		}
+		di, err := b.desiredInstance(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		idx := int32(g.Index)
+		di.GPUIndex, di.Launch.ShareBytes = &idx, e.GPUMemory.Value()
+		// Its warm-up asks at most its share of the report's budget (warmUpShare), which the agent checks.
+		if ch := di.Checks; ch != nil && ch.WarmUp != nil {
+			ch.WarmUp.TargetSessions = warmUpShare(ch.WarmUp.TargetSessions, a)
+		}
+		out = append(out, *di)
+	}
+	return out, nil
 }
 
 // desiredInstance renders the Instance's desired state: its launch, its

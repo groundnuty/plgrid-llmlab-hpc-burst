@@ -183,7 +183,7 @@ func (p *pass) finalFailure(op *v1alpha1.Operation, t v1alpha1.CommittedTarget, 
 		if acted && p.lastReadyScaleTarget(op, t, p.instanceByUID(t.UID)) {
 			return reasonLastReadySinceCommit, lastReadyMessage, true, nil
 		}
-		if in := p.instanceByUID(t.UID); acted && in != nil && !ended(in) && scaleAboveZero(op) && startedSinceCommit(t, p.allocNamed(in.Spec.AllocationRef.Name)) {
+		if in := p.instanceByUID(t.UID); acted && in != nil && !ended(in) && scaleAboveZero(op) && startedSinceCommit(t, p.allocFor(in)) {
 			return reasonJobStartedSinceCommit, "its job started after the Operation was committed, and the approval covered cancelling a queued one: under a Scale above zero the Instance is not taken, ending it would be a release nobody approved, and it keeps starting and serving; its count is given back", true, nil
 		}
 	case v1alpha1.TargetKindAllocation:
@@ -200,7 +200,7 @@ func (p *pass) finalFailure(op *v1alpha1.Operation, t v1alpha1.CommittedTarget, 
 		if acted && releasingEffect(t.Effect) {
 			// An Instance that is a committed target and has failed for good stays live, so this Allocation is never empty.
 			for _, c := range op.Status.Committed {
-				if c.Kind == v1alpha1.TargetKindInstance && p.instanceByUID(c.UID) != nil && p.instanceByUID(c.UID).Spec.AllocationRef.Name == a.Name &&
+				if c.Kind == v1alpha1.TargetKindInstance && p.instanceByUID(c.UID) != nil && boundTo(p.instanceByUID(c.UID), a) &&
 					p.lastReadyScaleTarget(op, c, p.instanceByUID(c.UID)) {
 					return reasonLastReadySinceCommit, "the Instance on it, a target of this Operation, became the last ready one and was not drained, so the Allocation never empties: " + lastReadyMessage, true, nil
 				}
@@ -287,7 +287,7 @@ func (p *pass) outcomes(op *v1alpha1.Operation, failed map[types.UID]error, dele
 // #664, 17 Nov 2026). Once said, it is kept while the Instance's tombstone goes. It is empty when the Operation, or the
 // controller's own scale-down or retention, released it.
 func (p *pass) releasedByMessage(t v1alpha1.CommittedTarget, was *v1alpha1.TargetOutcome) string {
-	if reason, instance, ok := p.failureOn(t.Name); ok {
+	if reason, instance, ok := p.failureOn(t.Name, t.UID); ok {
 		return eventNote(fmt.Sprintf("released by %s: Instance %s failed, and its failure released the Allocation before the Operation did, so the release cause is the failure's", reason, instance))
 	}
 	if was != nil && strings.HasPrefix(was.Message, "released by ") {
