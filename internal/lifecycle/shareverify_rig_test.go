@@ -39,10 +39,13 @@ func svClaim(md, inst string, gpu int, gpuMemory string) string {
 }
 
 // svCoTenants is the fixture's record for the Instance named inst of deployment "md": its own claim of 24Gi on GPU 0,
-// a co-tenant's of 24Gi on GPU 0, and a third deployment's of 40Gi on GPU 1. Its device's co-tenancy is 2; the record
-// holds 3 claims.
+// a co-tenant's of 24Gi on GPU 0, and a third deployment's of 40Gi on GPU 1, the co-tenants' claims confirmed (an
+// unconfirmed claim on a started job is dead, and no co-tenant: HBEP-259, phase 1, The throughput gate, as amended
+// 2026-12-31). Its device's co-tenancy is 2; the record holds 3 claims.
 func svCoTenants(inst string) string {
-	return shRecord(svClaim("md", inst, 0, "24Gi"), svClaim("md-b", "md-b-0001", 0, "24Gi"), svClaim("md-c", "md-c-0001", 1, "40Gi"))
+	confirmed := func(claim, uid string) string { return strings.TrimSuffix(claim, "}") + `,"uid":"` + uid + `"}` }
+	return shRecord(svClaim("md", inst, 0, "24Gi"), confirmed(svClaim("md-b", "md-b-0001", 0, "24Gi"), "uid-md-b-0001"),
+		confirmed(svClaim("md-c", "md-c-0001", 1, "40Gi"), "uid-md-c-0001"))
 }
 
 // svSeed seeds the share record record(inst) on the Allocation of each new agent, inst being the deployment's Instance

@@ -42,7 +42,7 @@ const signalCapMismatch = "CapMismatch"
 const capSetting = "gpu-memory-utilization"
 
 // instanceShare is a shared Instance's claim: its device, its share of it, and the number of claims on that device in
-// the record, its own included.
+// the record, its own included, but for a dead one (shareOf).
 type instanceShare struct {
 	gpuIndex  int32
 	gpuMemory resource.Quantity
@@ -72,8 +72,12 @@ func shareOf(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) (s instanceShare
 		return instanceShare{}, false, nil
 	}
 	s = instanceShare{gpuIndex: entries[own].GPUIndex, gpuMemory: entries[own].GPUMemory}
-	for _, e := range entries {
-		if e.GPUIndex == s.gpuIndex {
+	// An unconfirmed claim on an Allocation whose job has started is dead: no confirm lands once the job has started (The
+	// confirm), so its Instance never runs there, and it is not counted (HBEP-259, phase 1, The throughput gate, as
+	// amended 2026-12-31). The Instance's own claim always counts.
+	started := !notYetRunning(alloc)
+	for i, e := range entries {
+		if e.GPUIndex == s.gpuIndex && (i == own || e.UID != "" || !started) {
 			s.coTenancy++
 		}
 	}
