@@ -211,7 +211,7 @@ func (p *pass) loadShareRefusals() error {
 		return nil
 	}
 	rs, err := readShareRefusals(p.ctx, p.r.Reader, p.key.Namespace)
-	p.shareRefusals, p.shareRefusalsRead = rs, err == nil
+	p.shareRefusals = rs
 	return err
 }
 
@@ -353,9 +353,10 @@ func dropsConfirmed(entries, next []v1alpha1.ShareEntry) bool {
 // record (endIfShareDoesNotFit): the claims left could fit, and the next one, never held, would be listed after the
 // first list began, its image built beside a loaded engine. The record names the claim held when it overflowed, the
 // first (keptUID), and the misfit it found first; the record's name doesn't depend on which, so a misfit's own pass
-// finds the same record. A device with a record already keeps it (overflowedOn): once a misfit is found, the pass reads
-// the namespace's records itself unless it read them already (loadShareRefusals), so a pass that never reads them for
-// placement (one of a deployment without a share, or gone) writes no second record of a device that has one. Nothing is
+// finds the same record. A device with a record already keeps it (overflowedOn): once a device overflows with no record
+// the pass knows of, the pass reads the namespace's records again, so neither a pass that never reads them for placement
+// (one of a deployment without a share, or gone) nor one that read them before another pass wrote the device's writes a
+// second record of it, which could name another claim as held. Nothing is
 // read or written for an Allocation that isn't shareable, whose agent hasn't registered with this controller (until it
 // has, nothing is listed), or whose registered devices hold its claims.
 func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEntry) error {
@@ -368,19 +369,27 @@ func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEn
 	}
 	claims := confirmedClaims(entries)
 	misfits := judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
-	if !slices.ContainsFunc(claims, func(e v1alpha1.ShareEntry) bool {
-		return misfits[claimKey{e.Deployment, e.Instance}].refusal.Kind == refusedMemory
-	}) {
+	unrecorded := func() bool {
+		return slices.ContainsFunc(claims, func(e v1alpha1.ShareEntry) bool {
+			m := misfits[claimKey{e.Deployment, e.Instance}]
+			if m.refusal.Kind != refusedMemory {
+				return false
+			}
+			_, was := overflowedOn(p.shareRefusals, a)(m.refusal.Position)
+			return !was
+		})
+	}
+	if !unrecorded() {
 		return nil // no device overflows as judged now, or each one that did has its record
 	}
-	if !p.shareRefusalsRead {
-		rs, err := readShareRefusals(p.ctx, p.r.Reader, p.key.Namespace)
-		if err != nil {
-			return err
-		}
-		p.shareRefusals, p.shareRefusalsRead = rs, true
-		misfits = judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
+	// A device that overflows with no record the pass knows of: the records are read again, since another pass may have
+	// written it since this one read them (or this one never did), and the device judged with them.
+	rs, err := readShareRefusals(p.ctx, p.r.Reader, p.key.Namespace)
+	if err != nil {
+		return err
 	}
+	p.shareRefusals = rs
+	misfits = judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
 	for _, e := range claims {
 		m, ok := misfits[claimKey{e.Deployment, e.Instance}]
 		if !ok || m.refusal.Kind != refusedMemory {

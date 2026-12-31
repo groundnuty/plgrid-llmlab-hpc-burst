@@ -182,8 +182,19 @@ func TestAMemberIsNeverListedLateAfterAnOverflow(t *testing.T) {
 // finds the device's, and writes no second one, which would name z1 as held: one record stays, and the Backend lists
 // nothing for z1, never held.
 func TestARecordedOverflowIsNeverRecordedAgain(t *testing.T) {
+	t.Run("a deployment without a share", func(t *testing.T) { roNeverAgain(t, false) })
+	t.Run("a deployment with a share, which read the records before another pass wrote the device's", func(t *testing.T) { roNeverAgain(t, true) })
+}
+
+// roNeverAgain is TestARecordedOverflowIsNeverRecordedAgain's row; with shared, md-w declares a share, so its pass reads
+// the namespace's records when it observes, and the device's record is written after that, before it removes w1's claim.
+func roNeverAgain(t *testing.T, shared bool) {
 	o := sfObjects(0, 0)
 	mdw := shMD("md-w")
+	if shared {
+		mdw.Spec.Share = &v1alpha1.GPUShare{GPUMemory: resource.MustParse("24Gi"), With: []string{"md-x", "md-z"}}
+		mdw.Spec.Resources = memShare(i32(4), "32Gi")
+	}
 	w1 := shInst("w1", mdw, "alloc-a", v1alpha1.InstanceEnded)
 	sfInstructed(o.z1, sfAgent)
 	x1UID := o.x1.UID
@@ -194,10 +205,20 @@ func TestARecordedOverflowIsNeverRecordedAgain(t *testing.T) {
 		Data: runtime.RawExtension{Raw: []byte(`{"kind":"memory","provider":"` + rigProvider + `","partition":"gpu-part","gpuMemory":"80Gi","registeredMiB":40960,` +
 			`"allocation":"alloc-a","allocationUID":"` + string(o.a.UID) + `","keptUID":"` + string(x1UID) + `","instance":"z1"}`)}}
 	w := &soWrites{}
-	f := soFix(t, w, o.mdx, o.mdz, mdw, o.a, o.z1, w1, o.id, rec)
+	objs := []client.Object{o.mdx, o.mdz, mdw, o.a, o.z1, w1, o.id}
+	if !shared {
+		objs = append(objs, rec)
+	}
+	f := soFix(t, w, objs...)
 	c := o.caller(sfAgent)
 	sfRegister(t, f, c, true, agentapi.GPU{Index: 0, Name: "NVIDIA A100-PCIE-40GB", MemoryMiB: 40960})
-	if err := f.pass("md-w", shT0).instances(); err != nil {
+	p := f.pass("md-w", shT0)
+	if shared {
+		if err := f.c.Create(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.instances(); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(psClaims(t, f.alloc("alloc-a")), ","); got != "md-z/z1" {

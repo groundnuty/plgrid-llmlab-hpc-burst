@@ -163,17 +163,19 @@ func (p *pass) noProvider() {
 }
 
 // shareFitsAProvider reports whether an allowed Provider fits a deployment with a share, as a spec against a profile:
-// its sizing takes it (jobSizing: the host share within the partition and the job, the share within its gpuMemory less
-// 5%) and no share refusal record refuses it (refusedOn). A Provider whose profile isn't known may fit: an unsupported
-// spec is never concluded from what wasn't read. Whether it can take the Instance now (usable, not too short, its class
-// not held) is its own condition (HBEP-7, Provisioning: "whether a fitting Provider is usable now ... keeps its own
-// condition").
+// its sizing refuses nothing of the spec (jobSizing returns no *unsupported: the host share within the partition and the
+// job, the share within its gpuMemory less 5%) and no share refusal record refuses it (refusedOn). A Provider with no
+// partition to judge (none allowed, or no profile) fits nothing, as hostShareOf reads it; a sizing error that is no
+// refusal of the spec (a wall limit, a profile missing a field) is that Provider's own condition, not a misfit. Whether
+// it can take the Instance now (usable, not too short, its class not held) is its own condition (HBEP-7, Provisioning:
+// "whether a fitting Provider is usable now ... keeps its own condition").
 func (p *pass) shareFitsAProvider() bool {
 	for _, pv := range p.providers {
 		if pv.profile == nil || pv.partition.Name == "" {
-			return true
+			continue
 		}
-		if _, err := jobSizing(pv, p.plan.gpus, p.plan.workers, p.md); err == nil && p.refusedOn(pv) == "" {
+		var u *unsupported
+		if _, err := jobSizing(pv, p.plan.gpus, p.plan.workers, p.md); (err == nil || !asUnsupported(err, &u)) && p.refusedOn(pv) == "" {
 			return true
 		}
 	}

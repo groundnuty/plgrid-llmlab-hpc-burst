@@ -182,10 +182,9 @@ type pass struct {
 	// name, with the refusal.
 	sizingRefused map[string]string
 	// shareRefusals are the namespace's share refusal records, read for a deployment that places as a share group's
-	// member (loadShareRefusals; sharefit.go), and by any pass where it finds a device that overflowed (recordOverflow):
-	// shareRefusalsRead says they were read. Records the pass writes are added to them.
-	shareRefusals     []shareRefusal
-	shareRefusalsRead bool
+	// member (loadShareRefusals; sharefit.go), and again by any pass where it finds a device that overflows with no record
+	// it knows of (recordOverflow). Records the pass writes are added to them.
+	shareRefusals []shareRefusal
 	// placingGroup is the share group whose lock this pass's placement holds (provisionWith), nil outside it: a joint
 	// replacement's create request claims room for its members only within it (jointClaims).
 	placingGroup *shareGroup

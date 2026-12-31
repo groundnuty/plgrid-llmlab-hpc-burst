@@ -83,6 +83,22 @@ func TestAMixedRefusalOfAShareIsSpecUnsupported(t *testing.T) {
 			t.Errorf("SpecUnsupported %v; want a's refusal: no allowed Provider fits the spec, b no more than a", su)
 		}
 	})
+	t.Run("a share whose other allowed Provider has no partition to judge: SpecUnsupported", func(t *testing.T) {
+		p := setup(true, 2, true, true, true, map[string]string{"a": aWhy}, "a")
+		p.providers[1].partition.Name = "" // b allows no partition of the profile
+		p.noProvider()
+		if su := specUnsupported(p); len(su) != 1 || su[0] != aWhy {
+			t.Errorf("SpecUnsupported %v; want a's refusal: b has no partition, so nothing fits there", su)
+		}
+	})
+	t.Run("a share whose not-Ready Provider's sizing fails without refusing the spec: that Provider's condition stands", func(t *testing.T) {
+		p := setup(true, 2, true, true, true, map[string]string{"a": aWhy}, "a")
+		p.providers[1].partition.MemPerGPU = nil // b's profile gives no memPerGpu: its sizing errs, it refuses nothing of the spec
+		p.noProvider()
+		if su := specUnsupported(p); len(su) != 0 || p.specErr != "" {
+			t.Errorf("SpecUnsupported %v while b's sizing only errs: b's own condition must stand", su)
+		}
+	})
 	t.Run("without a share, as before: b fitting the host share leaves the refusal to b", func(t *testing.T) {
 		p := setup(false, 2, false, false, false, map[string]string{"a": aWhy, "b": "another sizing refusal on Provider b"}, "a")
 		p.noProvider()
