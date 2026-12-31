@@ -108,7 +108,11 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 		if c.WarmUp == nil {
 			return nil
 		}
-		state, msg, tp := judgeWarmUp(c.WarmUp, sh.targetSessions)
+		// A listed Instance's warm-up ran at its share, at most, and is judged, and keyed by the gate, at it (warmUpShare;
+		// HBEP-259, phase 1, The agent: Several Instances): the qualification above judged its full targetSessions.
+		warm := sh
+		warm.targetSessions = warmUpShare(sh.targetSessions, alloc)
+		state, msg, tp := judgeWarmUp(c.WarmUp, warm.targetSessions)
 		switch state {
 		case warmUpFailed:
 			return p.failCheck(in, alloc, v1alpha1.ConditionWarmedUp, msg)
@@ -120,7 +124,7 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 		// again, and a second fails the Instance. Otherwise its verdict is recorded in the write that
 		// records the warm-up. It gives no work once the gate has given its verdict, which no later warm-up
 		// changes.
-		work, err := p.gateJudge(in, sh, []gateWorker{{name: v1alpha1.WorkerName(0), tp: tp, warm: c.WarmUp, record: in.Status.VerificationRecord}})
+		work, err := p.gateJudge(in, warm, []gateWorker{{name: v1alpha1.WorkerName(0), tp: tp, warm: c.WarmUp, record: in.Status.VerificationRecord}})
 		if err != nil {
 			return err
 		}

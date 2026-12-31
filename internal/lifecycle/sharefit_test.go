@@ -628,3 +628,65 @@ func TestTheBackendListsOnlyTheClaimsTheJobHolds(t *testing.T) {
 		t.Errorf("the list is %v, want x1@0/24Gi alone: z1's claim doesn't fit the registered device", got)
 	}
 }
+
+// sfWarmingUp makes z1 verified and qualified, warming up, its verification record a literal one with its shapes, and
+// md-z's workload at targetSessions 1024.
+func sfWarmingUp(o *sfObjs) *appsv1.ControllerRevision {
+	o.mdz.Spec.Workload.TargetSessions = 1024
+	st := metav1.NewTime(shT0.Add(-10 * time.Minute))
+	o.z1.Status.Phase = v1alpha1.InstanceVerifying
+	o.z1.Status.VerificationRecord = "vr-z1"
+	for _, typ := range []string{v1alpha1.ConditionVerified, v1alpha1.ConditionQualified} {
+		o.z1.Status.Conditions = append(o.z1.Status.Conditions, metav1.Condition{Type: typ, Status: metav1.ConditionTrue, Reason: v1alpha1.ReasonPassed, LastTransitionTime: st})
+	}
+	return &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "vr-z1", Namespace: rigNS}, Revision: 1,
+		Data: runtime.RawExtension{Raw: []byte(`{"instance":"z1","verdict":"Pass","rehash":{},"shapes":{"contextShort":512,"contextTypical":4096,"contextLongest":32768,"outputTypical":512,"outputLongest":4096}}`)}}
+}
+
+// TestAListedInstancesWarmUpAsksAtMostItsShare (HBEP-259, phase 1, The agent: Several Instances, as ruled on PR D2: "each
+// listed Instance's warm-up asks at most its share, ceil(1024/n) for n listed Instances, and is judged at it"): z1's
+// workload asks 1024 sessions; in a pair its warm-up asks 512, ceil(1024/2), the most the agent accepts for each of two
+// listed Instances, so the agent refuses no list and no co-tenant is frozen; x1's 4 are left as they are.
+func TestAListedInstancesWarmUpAsksAtMostItsShare(t *testing.T) {
+	o := sfObjects(0, 0)
+	sfInstructed(o.x1, sfAgent)
+	sfInstructed(o.z1, sfAgent)
+	vr := sfWarmingUp(o)
+	f := o.fix(t, vr)
+	sfRegister(t, f, o.caller(sfAgent), true, agentapi.GPU{Index: 0, Name: "NVIDIA A100-SXM4-80GB", MemoryMiB: 81920})
+	d := sfDesired(t, f, o.caller(sfAgent))
+	got := map[string]int32{}
+	for _, i := range d.Instances {
+		if i.Checks != nil && i.Checks.WarmUp != nil {
+			got[o.names()[i.UID]] = i.Checks.WarmUp.TargetSessions
+		}
+	}
+	if len(d.Instances) != 2 || got["z1"] != 512 {
+		t.Errorf("the list has %d Instances, z1's warm-up asks %d sessions; want both listed, z1 at 512 of its 1024", len(d.Instances), got["z1"])
+	}
+}
+
+// TestAListedInstancesWarmUpIsJudgedAtItsShare: z1's settled warm-up, run at its share, is recorded at 512 sessions, the
+// share it ran, not its workload's 1024.
+func TestAListedInstancesWarmUpIsJudgedAtItsShare(t *testing.T) {
+	var vr *appsv1.ControllerRevision
+	c := newCtFix(t, func(o *sfObjs) { vr = sfWarmingUp(o) })
+	if err := c.c.Create(context.Background(), vr); err != nil {
+		t.Fatal(err)
+	}
+	round := func(n int32) agentapi.WarmUpRound {
+		r := agentapi.WarmUpRound{Round: n}
+		for range 4 {
+			r.Requests = append(r.Requests, agentapi.RequestTiming{Shape: agentapi.ShapeConcurrent,
+				TimeToFirstToken: agentapi.Duration(100 * time.Millisecond), Total: agentapi.Duration(2 * time.Second), OutputTokens: 512})
+		}
+		return r
+	}
+	c.report(agentapi.InstanceReport{UID: string(c.o.x1.UID)}, agentapi.InstanceReport{UID: string(c.o.z1.UID),
+		Checks: &agentapi.CheckResults{VerificationGeneration: 1, WarmUp: &agentapi.WarmUpResult{Rounds: []agentapi.WarmUpRound{round(1), round(2)}, Done: true}}})
+	c.passOf("md-z", nil)
+	z1 := c.inst("z1")
+	if z1.Status.Throughput == nil || z1.Status.Throughput.TargetSessions != 512 {
+		t.Errorf("z1's recorded throughput is %+v; want it at 512 sessions, its share, not its workload's 1024", z1.Status.Throughput)
+	}
+}

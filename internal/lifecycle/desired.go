@@ -204,6 +204,10 @@ func (b *Backend) startSet(ctx context.Context, a *v1alpha1.Allocation, c agenta
 		}
 		idx := int32(g.Index)
 		di.GPUIndex, di.Launch.ShareBytes = &idx, e.GPUMemory.Value()
+		// Its warm-up asks at most its share of the report's budget (warmUpShare), which the agent checks.
+		if ch := di.Checks; ch != nil && ch.WarmUp != nil {
+			ch.WarmUp.TargetSessions = warmUpShare(ch.WarmUp.TargetSessions, a)
+		}
 		out = append(out, *di)
 	}
 	return out, nil

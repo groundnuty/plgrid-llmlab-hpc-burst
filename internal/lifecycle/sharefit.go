@@ -323,3 +323,23 @@ func (p *pass) endIfShareDoesNotFit(in *v1alpha1.Instance, alloc *v1alpha1.Alloc
 	return true, p.failNoted(in, alloc, v1alpha1.ReasonShareDoesNotFit, msg,
 		fmt.Sprintf("the job of Allocation %s can't hold the Instance's claim in its share record; the Instance's end message says why", alloc.Name))
 }
+
+// warmUpShare is the most concurrent sessions a listed Instance's warm-up asks, and is judged at (HBEP-259, phase 1, The
+// agent: Several Instances, as ruled on PR D2: "each listed Instance's warm-up asks at most its share, ceil(1024/n) for
+// n listed Instances, and is judged at it"): target, at most agentapi.MaxWorkerTargetSessions(n), n the confirmed claims
+// in its shareable Allocation's record. Those are every Instance its list can hold, never fewer than are listed, so the
+// agent never refuses a list for a warm-up above its share. Without a shareable Allocation it is target, as before.
+func warmUpShare(target int32, a *v1alpha1.Allocation) int32 {
+	if !shareable(a) {
+		return target
+	}
+	entries, err := v1alpha1.DecodeShares(a.Annotations[v1alpha1.AnnotationShares])
+	if err != nil {
+		return target
+	}
+	n := len(confirmedClaims(entries))
+	if n < 1 {
+		return target
+	}
+	return min(target, agentapi.MaxWorkerTargetSessions(n))
+}
