@@ -852,10 +852,24 @@ func (p *pass) removeUnusable(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, 
 			return nil, false, nil
 		}
 		// A device that overflowed keeps its judgement once these claims have left (recordOverflow): its refusal record
-		// first, judged on the record this write replaces.
+		// first, judged on the record this write replaces; with the job's agent not registered with this controller, the
+		// confirmed claims stay until it is, and only the unconfirmed ones go.
 		if dropsConfirmed(entries, kept) {
-			if err := p.recordOverflow(cur, entries); err != nil {
+			removable, err := p.recordOverflow(cur, entries, kept)
+			if err != nil {
 				return nil, false, err
+			}
+			if !removable {
+				var held []v1alpha1.ShareEntry
+				for _, e := range entries {
+					if e.UID != "" || claimIndex(kept, e.Deployment, e.Instance) >= 0 {
+						held = append(held, e)
+					}
+				}
+				if len(held) == len(entries) {
+					return nil, false, nil
+				}
+				kept = held
 			}
 		}
 		return kept, true, nil

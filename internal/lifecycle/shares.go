@@ -310,9 +310,12 @@ func (p *pass) endAlone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error
 			return err
 		}
 	}
-	// A device that overflowed keeps its judgement once this claim has left (recordOverflow): its refusal record first.
+	// A device that overflowed keeps its judgement once this claim has left (recordOverflow): its refusal record first;
+	// with the job's agent not registered with this controller, the claim stays until it is (a mark written above stays,
+	// and the next pass resumes, as for a pass cut short between the two writes).
 	if dropsConfirmed(entries, kept) {
-		if err := p.recordOverflow(alloc, entries); err != nil {
+		removable, err := p.recordOverflow(alloc, entries, kept)
+		if err != nil || !removable {
 			return err
 		}
 	}

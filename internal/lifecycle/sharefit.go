@@ -356,16 +356,25 @@ func dropsConfirmed(entries, next []v1alpha1.ShareEntry) bool {
 // finds the same record. A device with a record already keeps it (overflowedOn): once a device overflows with no record
 // the pass knows of, the pass reads the namespace's records again, so neither a pass that never reads them for placement
 // (one of a deployment without a share, or gone) nor one that read them before another pass wrote the device's writes a
-// second record of it, which could name another claim as held. Nothing is
-// read or written for an Allocation that isn't shareable, whose agent hasn't registered with this controller (until it
-// has, nothing is listed), or whose registered devices hold its claims.
-func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEntry) error {
+// second record of it, which could name another claim as held. Nothing is read or written for an Allocation that isn't
+// shareable, or whose registered devices hold its claims.
+//
+// It reports whether the claims may leave (removable). While a shareable Allocation's job has started and its agent has
+// no registration with this controller (registrations are in memory: after a controller restart, until the agent
+// registers again), whether a device overflowed can't be judged, so a confirmed claim leaves the record only when no
+// other confirmed claim stays in next, the record without the claims leaving: otherwise the claim held when the device
+// overflowed could leave unrecorded, and the agent, registering again, would be sent the next claim, never held, whose
+// image it would build while the leaving Instance's engine is still loaded (HBEP-259, phase 1, A restage that needs a
+// build: "loaded" includes an engine being stopped). The agent's registration enqueues every deployment on the
+// Allocation (Backend.Register), whose passes then judge, record and remove. Before the job starts nothing is listed,
+// so nothing waits.
+func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries, next []v1alpha1.ShareEntry) (removable bool, err error) {
 	if !shareable(a) {
-		return nil
+		return true, nil
 	}
 	regs := p.r.Backend.registrations(a.UID)
 	if len(regs) == 0 {
-		return nil
+		return notYetRunning(a) || len(confirmedClaims(next)) == 0, nil
 	}
 	claims := confirmedClaims(entries)
 	misfits := judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
@@ -380,13 +389,13 @@ func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEn
 		})
 	}
 	if !unrecorded() {
-		return nil // no device overflows as judged now, or each one that did has its record
+		return true, nil // no device overflows as judged now, or each one that did has its record
 	}
 	// A device that overflows with no record the pass knows of: the records are read again, since another pass may have
 	// written it since this one read them (or this one never did), and the device judged with them.
 	rs, err := readShareRefusals(p.ctx, p.r.Reader, p.key.Namespace)
 	if err != nil {
-		return err
+		return false, err
 	}
 	p.shareRefusals = rs
 	misfits = judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
@@ -399,10 +408,10 @@ func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEn
 			continue
 		}
 		if err := p.writeShareRefusal(p.refusalOn(m.refusal, a, e.Instance)); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // warmUpShare is the most concurrent sessions a listed Instance's warm-up asks, and is judged at (HBEP-259, phase 1, The
