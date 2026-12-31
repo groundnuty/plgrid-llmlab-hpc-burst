@@ -64,11 +64,15 @@ func (p *pass) coTenantAllowance(in *v1alpha1.Instance, av agentView) (time.Dura
 	if raw, ok := in.Annotations[annotationCoTenantWait]; !ok || json.Unmarshal([]byte(raw), &c) != nil || c.From != from {
 		c = coTenantWait{From: from}
 	}
-	waited, _ := strconv.ParseInt(c.Waited, 10, 64)
-	since, _ := time.Parse(time.RFC3339Nano, c.Since)
+	waited, errW := strconv.ParseInt(c.Waited, 10, 64)
+	since, errS := time.Parse(time.RFC3339Nano, c.Since)
+	if (c.Waited != "" && (errW != nil || waited < 0)) || (c.Since != "" && errS != nil) {
+		c, waited, since = coTenantWait{From: from}, 0, time.Time{} // unreadable: none, never a wait of unknown length
+	}
 	open := c.Since != ""
 	changed := false
-	if av.report != nil && !av.unreachable {
+	// Only a fresh report received since the start counts: one from before a restart says nothing of this start.
+	if av.report != nil && !av.unreachable && !av.reportAt.Before(start) {
 		switch waiting := av.report.Waiting != nil; {
 		case waiting && !open:
 			c.Since, since, open, changed = av.reportAt.UTC().Format(time.RFC3339Nano), av.reportAt, true, true

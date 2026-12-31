@@ -49,10 +49,26 @@ func drainingIn(r client.Reader, indexed bool) drainingFunc {
 		}
 		for i := range list.Items {
 			in := &list.Items[i]
-			if in.Spec.AllocationRef.Name == a.Name && in.Status.Phase == v1alpha1.InstanceDraining {
+			if in.Spec.AllocationRef.Name == a.Name && !joinedElsewhere(in, a) && in.Status.Phase == v1alpha1.InstanceDraining {
 				return true, nil
 			}
 		}
 		return false, nil
 	}
+}
+
+// annotationJoined is HBEP-259's joined mark on an Instance: the UID of the shared Allocation it joined, which the
+// lifecycle controller writes in the Instance's create request (internal/lifecycle, annotationJoined).
+const annotationJoined = v1alpha1.Group + "/joined"
+
+// joinedElsewhere reports whether the Instance joined another Allocation than a, the one of its name: its joined mark
+// names another UID, or a carries no share record (HBEP-259, phase 1, The joined mark: such an Allocation "is read as
+// gone for that Instance"). An Instance without the mark is on a by its name, as before.
+func joinedElsewhere(in *v1alpha1.Instance, a *v1alpha1.Allocation) bool {
+	u, joined := in.Annotations[annotationJoined]
+	if !joined || a == nil {
+		return false
+	}
+	_, record := a.Annotations[v1alpha1.AnnotationShares]
+	return string(a.UID) != u || !record
 }

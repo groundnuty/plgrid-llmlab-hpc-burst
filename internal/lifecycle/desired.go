@@ -173,7 +173,8 @@ func (b *Backend) startSet(ctx context.Context, a *v1alpha1.Allocation, c agenta
 			continue
 		}
 		known[i] = in
-		begun = begun || (!ended(in) && in.Status.Agent != nil && in.Status.Agent.AgentInstanceID == c.AgentInstanceID)
+		// Begun once an Instance of the set was instructed under the caller, ended since or not.
+		begun = begun || (in.Status.Agent != nil && in.Status.Agent.AgentInstanceID == c.AgentInstanceID)
 	}
 	// The first run's wait: Running, and every confirmed claim's Instance known; once begun it waits for nothing.
 	if !begun && (!all || a.Status.AtProvider.Phase != v1alpha1.AllocationRunning) {

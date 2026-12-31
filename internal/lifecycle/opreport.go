@@ -287,7 +287,7 @@ func (p *pass) outcomes(op *v1alpha1.Operation, failed map[types.UID]error, dele
 // #664, 17 Nov 2026). Once said, it is kept while the Instance's tombstone goes. It is empty when the Operation, or the
 // controller's own scale-down or retention, released it.
 func (p *pass) releasedByMessage(t v1alpha1.CommittedTarget, was *v1alpha1.TargetOutcome) string {
-	if reason, instance, ok := p.failureOn(t.Name); ok {
+	if reason, instance, ok := p.failureOn(t.Name, t.UID); ok {
 		return eventNote(fmt.Sprintf("released by %s: Instance %s failed, and its failure released the Allocation before the Operation did, so the release cause is the failure's", reason, instance))
 	}
 	if was != nil && strings.HasPrefix(was.Message, "released by ") {

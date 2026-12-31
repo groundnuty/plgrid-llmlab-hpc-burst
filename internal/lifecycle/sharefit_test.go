@@ -185,6 +185,20 @@ func TestASharedAllocationsFirstRunListsEveryConfirmedInstance(t *testing.T) {
 			t.Errorf("the desired state is %s %v, want x1@7/24Gi run: an idle would stop x1's engine", d.Action, got)
 		}
 	})
+	t.Run("once x1 was instructed, its end and a gone claim never idle z1", func(t *testing.T) {
+		o := sfObjects(0, 0)
+		sfInstructed(o.x1, sfAgent)
+		et := metav1.NewTime(shT0)
+		o.x1.Status.Phase, o.x1.Status.EndReason, o.x1.Status.EndTime = v1alpha1.InstanceEnded, v1alpha1.ReasonDrained, &et
+		gone := newUID() // a third confirmed claim whose Instance has gone
+		o.a.Annotations[shKey] = strings.TrimSuffix(o.a.Annotations[shKey], "]") + `,` + sfClaim("md-q", "q1", 0, gone) + `]`
+		f := o.fix(t)
+		sfRegister(t, f, o.caller(sfAgent), true, gpu)
+		d := sfDesired(t, f, o.caller(sfAgent))
+		if got := sfListed(d, o.names()); d.Action != agentapi.ActionRun || strings.Join(got, ",") != "z1@7/24Gi" {
+			t.Errorf("the desired state is %s %v, want z1@7/24Gi run: the set began when x1 was instructed", d.Action, got)
+		}
+	})
 	t.Run("an Instance instructed under another agent instance is left out", func(t *testing.T) {
 		o := sfObjects(0, 0)
 		sfInstructed(o.x1, sfAgent)
@@ -543,6 +557,55 @@ func TestAnOverflowedDeviceStaysJudgedAsItWas(t *testing.T) {
 	}
 	if got := f.inst("x1"); got.Status.Phase == v1alpha1.InstanceEnded {
 		t.Errorf("x1, the first claim, ended %q", got.Status.EndReason)
+	}
+}
+
+// TestAnOverflowedDeviceHoldsOnlyItsFirstClaim: as above, z1 has ended ShareDoesNotFit; then x1, the claim held, ends
+// (cleanly, its claim gone), so w1 is first in the record and alone would fit. It is still not held: the device
+// overflowed with x1 held, and w1 is never listed after x1's engine loaded.
+func TestAnOverflowedDeviceHoldsOnlyItsFirstClaim(t *testing.T) {
+	shared := func(name string, with ...string) *v1alpha1.ModelDeployment {
+		md := psShared(name, "24Gi", with...)
+		md.Namespace, md.UID = rigNS, newUID()
+		return md
+	}
+	mdx, mdz, mdw := shared("md-x", "md-z", "md-w"), shared("md-z", "md-x", "md-w"), shared("md-w", "md-x", "md-z")
+	x1, z1, w1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstancePending), shInst("z1", mdz, "alloc-a", v1alpha1.InstancePending), shInst("w1", mdw, "alloc-a", v1alpha1.InstancePending)
+	for _, in := range []*v1alpha1.Instance{x1, z1, w1} {
+		sfInstructed(in, sfAgent)
+		in.Status.Phase = v1alpha1.InstanceReady
+	}
+	a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, "")
+	a.Annotations[apsShareable] = "true"
+	a.Annotations[shKey] = `[` + sfClaim("md-x", "x1", 0, x1.UID) + `,` + sfClaim("md-z", "z1", 0, z1.UID) + `,` + sfClaim("md-w", "w1", 0, w1.UID) + `]`
+	z1.Annotations = map[string]string{apsJoined: string(a.UID)}
+	w1.Annotations = map[string]string{apsJoined: string(a.UID)}
+	f := newSfFix(t, mdx, mdz, mdw, a, x1, z1, w1)
+	c := agentapi.Caller{Namespace: rigNS, Allocation: "alloc-a", AllocationUID: string(a.UID), AgentInstanceID: sfAgent}
+	sfRegister(t, f, c, true, agentapi.GPU{Index: 0, Name: "NVIDIA A100-SXM4-80GB", MemoryMiB: 61440})
+	if err := f.pass("md-z", shT0).instances(); err != nil {
+		t.Fatal(err)
+	}
+	// x1 ends cleanly, and its claim leaves the record, as its end makes it.
+	got := f.inst("x1")
+	et := metav1.NewTime(shT0)
+	got.Status.Phase, got.Status.EndReason, got.Status.EndTime = v1alpha1.InstanceEnded, v1alpha1.ReasonDrained, &et
+	if err := f.c.Status().Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	st := f.alloc("alloc-a")
+	st.Annotations[shKey] = `[` + sfClaim("md-w", "w1", 0, w1.UID) + `]`
+	if err := f.c.Update(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	if d := sfDesired(t, f, c); len(d.Instances) != 0 {
+		t.Errorf("the desired state lists %d Instances after x1's end, want none: w1 was not held when the device overflowed", len(d.Instances))
+	}
+	if err := f.pass("md-w", shT0).instances(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.inst("w1"); got.Status.EndReason != v1alpha1.ReasonShareDoesNotFit {
+		t.Errorf("w1 ended %q (%s), want ShareDoesNotFit", got.Status.EndReason, got.Status.Phase)
 	}
 }
 

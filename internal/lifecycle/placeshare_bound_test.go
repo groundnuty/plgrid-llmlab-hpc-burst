@@ -152,8 +152,18 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoined(t *testing.T) {
 		o := bnObjects(v1alpha1.InstanceReady)
 		o.z0.Status = psEndedFailed(shT0.Add(-time.Hour))
 		p := o.fix(t).pass("md-z", shT0)
-		if reason, name, ok := p.failureOn("alloc-a"); ok {
+		if reason, name, ok := p.failureOn("alloc-a", o.a.UID); ok {
 			t.Errorf("failureOn(alloc-a) names %s's %s: z0 failed on the alloc-a it joined", name, reason)
+		}
+	})
+	t.Run("the failure that released an Allocation now gone (failureOn, opexec.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		o.z0.Status = psEndedFailed(shT0.Add(-time.Hour))
+		f := newShFix(t, nil, o.mdx, o.mdz, o.x1, o.z1, o.z0) // today's alloc-a is gone too
+		f.r.Config.sharing = true
+		p := f.pass("md-z", shT0)
+		if reason, name, ok := p.failureOn("alloc-a", o.a.UID); ok {
+			t.Errorf("failureOn(alloc-a, %s) names %s's %s once alloc-a is gone: z0 failed on the earlier alloc-a, %s", o.a.UID, name, reason, o.old)
 		}
 	})
 	t.Run("an Operation's act on an Instance (actOnTarget, opexec.go)", func(t *testing.T) {

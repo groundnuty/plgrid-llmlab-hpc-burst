@@ -65,7 +65,10 @@ type shareRefusal struct {
 	Allocation    string    `json:"allocation"`
 	AllocationUID types.UID `json:"allocationUID,omitempty"`
 	Position      int32     `json:"position,omitempty"`
-	Instance      string    `json:"instance"`
+	// KeptUID is, for a device, the UID of the claim held there when it overflowed: the first, the one claim it holds
+	// from then on, whichever claims leave the record later.
+	KeptUID  types.UID `json:"keptUID,omitempty"`
+	Instance string    `json:"instance"`
 }
 
 // shareable reports whether the Allocation is a shareable one with a share record: the shareable mark, which only
@@ -111,9 +114,10 @@ type shareMisfit struct {
 // held. Without the instances capability no claim is held, the first included. A claim on a position the agent
 // registered no GPU at is not held, and records no refusal (a reading: the text names a device's memory and the
 // capability; one node's registration is no reason to refuse a partition). Where the shares on a device sum to more
-// than its registered memory (MiB × 2^20 bytes), or the device has overflowed before (overflowed: its refusal record),
-// every claim on it but the first, in the record's order, is not held.
-func judgeShares(claims []v1alpha1.ShareEntry, reg registration, overflowed func(pos int32) bool) map[claimKey]shareMisfit {
+// than its registered memory (MiB × 2^20 bytes), every claim on it but the first, in the record's order, is not held;
+// and once the device has overflowed (its refusal record), only the claim then first is held there (overflowed gives
+// its UID), so no claim is held later that the first judgement did not hold.
+func judgeShares(claims []v1alpha1.ShareEntry, reg registration, overflowed func(pos int32) (types.UID, bool)) map[claimKey]shareMisfit {
 	out := map[claimKey]shareMisfit{}
 	if !reg.instances {
 		for _, e := range claims {
@@ -147,14 +151,21 @@ func judgeShares(claims []v1alpha1.ShareEntry, reg registration, overflowed func
 		for _, e := range on {
 			sum += e.GPUMemory.Value()
 		}
-		if sum <= g.MemoryMiB<<20 && !overflowed(pos) {
+		kept, was := overflowed(pos)
+		if sum <= g.MemoryMiB<<20 && !was {
 			continue
 		}
-		for _, e := range on[1:] {
+		if !was {
+			kept = on[0].UID
+		}
+		for _, e := range on {
+			if e.UID == kept {
+				continue
+			}
 			out[claimKey{e.Deployment, e.Instance}] = shareMisfit{
 				why: fmt.Sprintf("the shares on its device, GPU %d, sum to %d bytes, above the %d MiB its Allocation's agent registered for it; the first claim there keeps it",
 					g.Index, sum, g.MemoryMiB),
-				refusal: shareRefusal{Kind: refusedMemory, RegisteredMiB: g.MemoryMiB, Position: pos},
+				refusal: shareRefusal{Kind: refusedMemory, RegisteredMiB: g.MemoryMiB, Position: pos, KeptUID: kept},
 			}
 		}
 	}
@@ -201,16 +212,16 @@ func (p *pass) loadShareRefusals() error {
 	return err
 }
 
-// overflowedOn is, for an Allocation, whether the device at a position has overflowed: a memory refusal record names
-// the Allocation by UID and that position (judgeShares).
-func overflowedOn(refusals []shareRefusal, a *v1alpha1.Allocation) func(pos int32) bool {
-	return func(pos int32) bool {
+// overflowedOn is, for an Allocation, whether the device at a position has overflowed, and the claim then held there: a
+// memory refusal record names the Allocation by UID and that position (judgeShares).
+func overflowedOn(refusals []shareRefusal, a *v1alpha1.Allocation) func(pos int32) (types.UID, bool) {
+	return func(pos int32) (types.UID, bool) {
 		for _, r := range refusals {
 			if r.Kind == refusedMemory && r.AllocationUID == a.UID && r.Position == pos {
-				return true
+				return r.KeptUID, true
 			}
 		}
-		return false
+		return "", false
 	}
 }
 

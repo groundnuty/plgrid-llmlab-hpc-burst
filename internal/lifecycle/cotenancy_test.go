@@ -171,6 +171,22 @@ func TestAWaitingInstanceIsNotFailedForItsCoTenantsTime(t *testing.T) {
 			t.Errorf("x1 at T0+61m, its agent silent since the restart, is %q (%q), want ended StartTimeout: a silent agent stretches nothing", got.Status.Phase, got.Status.EndReason)
 		}
 	})
+	t.Run("a report from before a restart opens no wait for it", func(t *testing.T) {
+		tr := t0.Add(30 * time.Minute)
+		c := newCtFix(t, func(o *sfObjs) {
+			instructedAt(o)
+			o.x1.Status.Restarts = []v1alpha1.InstanceRestart{{Part: v1alpha1.WorkerName(0), Generation: 1, Time: metav1.NewTime(tr), Signal: v1alpha1.ReasonPartExited}}
+			o.x1.Annotations = map[string]string{v1alpha1.RestartGenerationAnnotation(v1alpha1.WorkerName(0)): "1"}
+		})
+		at(c, 29*time.Minute)
+		c.report(waiting(c)) // the last report, before the restart, says it waited
+		at(c, 30*time.Minute+time.Hour+time.Minute)
+		c.passOf("md-x", nil)
+		x := c.inst("x1")
+		if r := x.Status.Restarts; x.Status.Phase != v1alpha1.InstanceEnded && (len(r) == 0 || !r[len(r)-1].Time.After(tr)) {
+			t.Errorf("x1 at tr+1h01m was neither restarted nor failed: a wait reported before its restart stretched the restart's deadline")
+		}
+	})
 	t.Run("a restart at rung 1 runs its own deadline: an earlier start's wait gives it nothing, its own wait does", func(t *testing.T) {
 		tr := t0.Add(30 * time.Minute)
 		c := newCtFix(t, func(o *sfObjs) {

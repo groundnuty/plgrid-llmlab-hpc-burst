@@ -283,8 +283,8 @@ func (e *estimator) groups(ctx context.Context, op *v1alpha1.Operation, targets 
 // not found, another UID than the plan's, or not this Provider's.
 func (e *estimator) allocationOf(ctx context.Context, ns string, t v1alpha1.PlanTarget) (*v1alpha1.Allocation, error) {
 	name := t.Name
+	var in v1alpha1.Instance
 	if t.Kind == v1alpha1.TargetKindInstance {
-		var in v1alpha1.Instance
 		if err := e.cache.Get(ctx, client.ObjectKey{Namespace: ns, Name: t.Name}, &in); err != nil {
 			return nil, client.IgnoreNotFound(err)
 		}
@@ -298,6 +298,11 @@ func (e *estimator) allocationOf(ctx context.Context, ns string, t v1alpha1.Plan
 		return nil, client.IgnoreNotFound(err)
 	}
 	if t.Kind == v1alpha1.TargetKindAllocation && a.UID != t.UID {
+		return nil, nil
+	}
+	// An Instance's Allocation is the one it is on: of a joined Instance, the one its mark names (HBEP-259, phase 1, The
+	// joined mark); one of its name that it didn't join is none.
+	if t.Kind == v1alpha1.TargetKindInstance && joinedElsewhere(&in, &a) {
 		return nil, nil
 	}
 	if ref := a.Spec.ProviderConfigReference; ref == nil || ref.Name != e.provider {
