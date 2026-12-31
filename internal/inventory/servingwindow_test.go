@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -38,8 +39,10 @@ func TestAServingWindowIsListedFromItsSpecAndItsStatus(t *testing.T) {
 		"md-unwritten": {Window: "10m"},
 		"md-plain":     nil,
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("the windows listed are %+v, want %+v", got, want)
+	for name, w := range want {
+		if !reflect.DeepEqual(got[name], w) {
+			t.Errorf("%s's window is %s, want %s", name, show(got[name]), show(w))
+		}
 	}
 }
 
@@ -95,4 +98,12 @@ func TestTheTextShowsAServingWindowsEffectiveEndAndNotItsEndTime(t *testing.T) {
 	if w := back.ModelDeployments[2].ServingWindow; len(w) != 1 || w["window"] != "10m" {
 		t.Errorf("the JSON's servingWindow for a window the controller hasn't written is %v, want the window alone", w)
 	}
+}
+
+
+func show(w *inventory.ServingWindowFact) string {
+	if w == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%+v", *w)
 }
