@@ -509,6 +509,12 @@ func TestAMissingCapabilityEndsEveryClaim(t *testing.T) {
 			t.Errorf("%s has %d live Instances after the refusal, want none on its only Provider", md, n)
 		}
 	}
+	// The Provider's agent build changes: the record no longer refuses.
+	next := strings.Repeat("b", 64)
+	rg.r.Config.AgentDigest = func(string) (string, error) { return next, nil }
+	if in := psPlace(rg, "md-x"); in.Spec.AllocationRef.Name == alloc {
+		t.Errorf("md-x placed again on %s, released", alloc)
+	}
 }
 
 // TestAnOverflowedDeviceStaysJudgedAsItWas (HBEP-259, phase 1, When the job doesn't fit what was claimed): three claims

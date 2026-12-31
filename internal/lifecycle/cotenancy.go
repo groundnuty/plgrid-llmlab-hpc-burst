@@ -213,18 +213,27 @@ func (p *pass) coTenantCrash(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, 
 }
 
 // ladderSpent reports whether the restarts, those signalled skip excepted, spend the ladder for a restart forced to
-// force (climbWith's rule).
+// force (climbWith's rule), as the ladder would have climbed without the skipped ones: a whole-Instance restart that was
+// forced there (a failed staging or rehash) stays on that rung, and every other restart of the worker or the whole
+// Instance is replayed in order, on the worker's rung while it has attempts left, else on the whole Instance's. So a
+// restart pushed up to the whole Instance only because skipped restarts had spent the worker's rung counts as the worker
+// restart it would have been (HBEP-259, phase 1, Crashes are correlated: "a RestartLoop end holds only when its ladder
+// would be spent without the restarts those exempt exits caused").
 func ladderSpent(recent []v1alpha1.InstanceRestart, force, worker, skip string, attempts int32) bool {
 	var workerTries, instTries int32
 	for _, r := range recent {
 		if r.Part == v1alpha1.PartRouter || (skip != "" && r.Signal == skip) {
 			continue
 		}
-		switch r.Part {
-		case v1alpha1.PartInstance:
+		switch {
+		case r.Part == v1alpha1.PartInstance && (r.Signal == signalStaging || r.Signal == signalRehash):
 			instTries++
-		case worker:
+		case r.Part != v1alpha1.PartInstance && r.Part != worker:
+			// another worker's restart: not this ladder's
+		case workerTries < attempts:
 			workerTries++
+		default:
+			instTries++
 		}
 	}
 	switch {

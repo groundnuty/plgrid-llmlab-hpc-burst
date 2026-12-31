@@ -390,4 +390,36 @@ func TestACoTenantsCrashOnTheDeviceDoesNotCountTowardTheHold(t *testing.T) {
 			t.Errorf("%d crash-loop hold records, want 1", n)
 		}
 	})
+	// forced: z1's one worker attempt went to a co-tenant's crash (or to its own, in the control), which pushed its next
+	// restart, its own crash, up to the whole Instance; now its staging fails, a restart forced to the whole Instance.
+	forced := func(t *testing.T, workerSignal string) *ctFix {
+		c := newCtFix(t, func(o *sfObjs) {
+			ctServing(o.x1)
+			o.z1.Spec.DeploymentID = ctID
+			o.z1.Status.Phase = v1alpha1.InstanceVerifying
+			o.z1.Status.Restarts = []v1alpha1.InstanceRestart{
+				{Part: v1alpha1.WorkerName(0), Generation: 1, Time: metav1.NewTime(shT0.Add(-20 * time.Minute)), Signal: workerSignal},
+				{Part: v1alpha1.PartInstance, Generation: 1, Time: metav1.NewTime(shT0.Add(-10 * time.Minute)), Signal: v1alpha1.ReasonPartExited},
+			}
+			o.z1.Annotations[v1alpha1.RestartGenerationAnnotation(v1alpha1.WorkerName(0))] = "1"
+			o.z1.Annotations[v1alpha1.RestartGenerationAnnotation(v1alpha1.PartInstance)] = "1"
+		})
+		c.report(agentapi.InstanceReport{UID: string(c.o.x1.UID)},
+			agentapi.InstanceReport{UID: string(c.o.z1.UID), Generation: 1, Staging: &agentapi.Staging{Phase: agentapi.StagingFailed, Message: "the checkpoint download failed"}})
+		c.passOf("md-z", ctPV(1))
+		if got := c.inst("z1"); got.Status.EndReason != v1alpha1.ReasonRestartLoop {
+			t.Fatalf("z1 is %q (%q), want ended RestartLoop: its whole-Instance rung is spent", got.Status.Phase, got.Status.EndReason)
+		}
+		return c
+	}
+	t.Run("a forced whole-Instance restart after one an exempt crash pushed up holds nothing", func(t *testing.T) {
+		if n := ctHolds(t, forced(t, "CoTenantCrash")); n != 0 {
+			t.Errorf("%d crash-loop hold records, want none: without the co-tenant's crash its own crash was a worker restart, and its whole-Instance rung is not spent", n)
+		}
+	})
+	t.Run("the control: the same with its own crashes holds", func(t *testing.T) {
+		if n := ctHolds(t, forced(t, v1alpha1.ReasonPartExited)); n != 1 {
+			t.Errorf("%d crash-loop hold records, want 1", n)
+		}
+	})
 }
