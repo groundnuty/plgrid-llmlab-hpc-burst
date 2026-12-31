@@ -100,7 +100,6 @@ func TestTheTextShowsAServingWindowsEffectiveEndAndNotItsEndTime(t *testing.T) {
 	}
 }
 
-
 func show(w *inventory.ServingWindowFact) string {
 	if w == nil {
 		return "none"
