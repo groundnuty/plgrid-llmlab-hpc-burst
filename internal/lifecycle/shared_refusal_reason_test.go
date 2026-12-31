@@ -99,8 +99,9 @@ func TestAMixedRefusalOfAShareIsSpecUnsupported(t *testing.T) {
 			t.Errorf("SpecUnsupported %v while b's sizing only errs: b's own condition must stand", su)
 		}
 	})
-	t.Run("without a share, as before: b fitting the host share leaves the refusal to b", func(t *testing.T) {
-		p := setup(false, 2, false, false, false, map[string]string{"a": aWhy, "b": "another sizing refusal on Provider b"}, "a")
+	t.Run("without a share, as before: b fitting the host share leaves the refusal to b, though b refuses the spec otherwise", func(t *testing.T) {
+		p := setup(false, 2, false, false, false, map[string]string{"a": aWhy, "b": "8 GPUs on Provider b, whose nodes have 4"}, "a")
+		p.plan.gpus = 8 // above the 4 GPUs of either Provider's nodes: b's sizing refuses the spec, though b fits the host share
 		p.noProvider()
 		if su := specUnsupported(p); len(su) != 0 || p.specErr != "" {
 			t.Errorf("SpecUnsupported %v for a deployment without a share; want #834's accounting unchanged", su)
