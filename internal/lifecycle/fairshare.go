@@ -183,11 +183,13 @@ func fairShareStep(v fsView, provider string, c fsCap, now time.Time, drainStart
 		}
 	}
 	// Step 1: an empty Allocation of ours on the Provider, of a deployment whose retention sets releaseForFairShare,
-	// never one kept warm or an unfinished Operation's target; the one idle longest first, then by name.
+	// never one kept warm or an unfinished Operation's target; the one idle longest first, then by name. Never one with a
+	// share record: a shared Allocation is never a step's target, though its GPUs count above (HBEP-259, phase 1, Phase 1
+	// excludes; HBEP-7, Fair yielding: "neither step takes an Allocation with a share record").
 	var empty []*v1alpha1.Allocation
 	for _, a := range v.allocs {
 		if !onFairShareProvider(a, provider) || a.Status.AtProvider.Phase != v1alpha1.AllocationRunning || !a.DeletionTimestamp.IsZero() ||
-			live[a.Namespace+"/"+a.Name] || keptWarm(a) || v.opUIDs[a.UID] || !releaseForFairShareOf(v.mds[allocDeployment(a)]) {
+			live[a.Namespace+"/"+a.Name] || keptWarm(a) || v.opUIDs[a.UID] || !releaseForFairShareOf(v.mds[allocDeployment(a)]) || hasShareRecord(a) {
 			continue
 		}
 		empty = append(empty, a)
@@ -228,6 +230,12 @@ func fairShareStep(v fsView, provider string, c fsCap, now time.Time, drainStart
 		}
 		a := boundAlloc(in, allocByName[in.Namespace+"/"+in.Spec.AllocationRef.Name])
 		if a == nil || !onFairShareProvider(a, provider) || a.Status.AtProvider.Phase != v1alpha1.AllocationRunning || !a.DeletionTimestamp.IsZero() || v.opUIDs[a.UID] {
+			continue
+		}
+		// Never an Instance on an Allocation with a share record: draining it early frees no GPU while a co-tenant serves,
+		// and its mark would stall every later step on the Provider (HBEP-259, phase 1, Phase 1 excludes; HBEP-7, Fair
+		// yielding: "step 2 never drains an Instance on it early").
+		if hasShareRecord(a) {
 			continue
 		}
 		md := v.mds[deploymentKey(in)]
