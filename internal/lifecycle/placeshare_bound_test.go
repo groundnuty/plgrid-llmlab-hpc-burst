@@ -244,6 +244,28 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoined(t *testing.T) {
 			t.Errorf("a pass is planned at %v for z0's replacement, from today's alloc-a's start; z0's own Allocation is gone", p.next)
 		}
 	})
+	t.Run("a replacement's job start, by the drain start (replacements, handover.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstancePending)
+		o.z0.Annotations[v1alpha1.AnnotationPredecessor] = "zp"
+		o.z1.Status.Phase = v1alpha1.InstanceEnded // still read: its mark makes today's alloc-a the pass's
+		zp := shInst("zp", o.mdz, "alloc-p", v1alpha1.InstanceReady)
+		bnReady(zp, shT0.Add(-20*time.Hour))
+		le := metav1.NewTime(shT0.Add(30 * time.Minute)) // its drain start has come: z0's job must have started by now
+		zp.Status.LeaseEnd = &le
+		o.extra = []client.Object{zp, shAlloc("alloc-p", "md-z", v1alpha1.AllocationRunning, "")}
+		p := o.fix(t).pass("md-z", shT0)
+		p.pvByName = map[string]*providerView{rigProvider: keepOnFailureView()}
+		if err := p.replacements(); err != nil {
+			t.Fatal(err)
+		}
+		late := false
+		for _, d := range p.degraded {
+			late = late || d.reason == v1alpha1.ReasonReplacementLate
+		}
+		if !late {
+			t.Errorf("zp's replacement z0 reads as started by today's alloc-a's job; z0's own job never started, so it is late (degraded: %+v)", p.degraded)
+		}
+	})
 	t.Run("the Instances on a group Allocation (instancesOn, placeshare.go)", func(t *testing.T) {
 		o := bnObjects(v1alpha1.InstanceReady)
 		p := o.fix(t).pass("md-z", shT0)
@@ -371,6 +393,51 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheFairShareStep(t *testi
 		f.fill(7)
 		if s := f.step(); s.kind == fsHandover {
 			t.Errorf("step 2 hands p over early from a-p, which p didn't join; want no step on it")
+		}
+	})
+}
+
+// TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheExtraUnits: the units an extra leaves room for (extraUnits) read
+// each Instance's Allocation by name from its deployment's view (extra_units.go's two readers). md-a's Instances carry a
+// joined mark naming an earlier Allocation of their Allocation's name, so the Allocation of that name in the view is not
+// theirs.
+func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheExtraUnits(t *testing.T) {
+	has := func(units []extraUnit, uid types.UID, role unitRole) bool {
+		for _, u := range units {
+			if u.uid == uid && u.role == role {
+				return true
+			}
+		}
+		return false
+	}
+	t.Run("a chosen primary's Allocation (addMember)", func(t *testing.T) {
+		f := &unitFx{}
+		f.md("md-a", nil)
+		f.md("md-b", nil)
+		f.inst("md-a", "p", provA, "uid-p", hoT(8, 0, 10), v1alpha1.InstanceReady, map[string]string{apsJoined: "auid-earlier"})
+		f.alloc("md-a", "p", provA, true) // alloc-p, Running: not the one p joined
+		units := unitsOf(t, f, provA, rigNS+"/md-b")
+		if !has(units, "uid-p", roleOwn) {
+			t.Errorf("units %+v: p is read as on alloc-p, whose job runs; p joined another alloc-p, gone, so it counts as in flight", units)
+		}
+	})
+	t.Run("a replacement hedge's representative (replacementHedgeMembers)", func(t *testing.T) {
+		old := countEachMember
+		countEachMember = false
+		t.Cleanup(func() { countEachMember = old })
+		f := &unitFx{}
+		f.md("md-a", nil)
+		f.md("md-b", nil)
+		f.inst("md-a", "p", provA, "uid-p", hoT(8, 0, 10), v1alpha1.InstanceReady, nil)
+		f.alloc("md-a", "p", provA, true)
+		f.inst("md-a", "r2", provA, "uid-r2", hoT(8, 20, 0), v1alpha1.InstancePending, map[string]string{v1alpha1.AnnotationPredecessor: "p"})
+		f.alloc("md-a", "r2", provA, false)
+		f.inst("md-a", "r1", provA, "uid-r1", hoT(8, 30, 0), v1alpha1.InstancePending,
+			map[string]string{v1alpha1.AnnotationPredecessor: "p", v1alpha1.AnnotationHedgeGroup: "r2", apsJoined: "auid-earlier"})
+		f.alloc("md-a", "r1", provA, true) // alloc-r1's job runs, but r1 joined another alloc-r1, gone
+		units := unitsOf(t, f, provA, rigNS+"/md-b")
+		if has(units, "uid-r1", roleHandover) || !has(units, "uid-r2", roleHandover) {
+			t.Errorf("units %+v: the hedge's representative is r1, as if alloc-r1's running job were r1's; want r2, the older of two unstarted members", units)
 		}
 	})
 }
