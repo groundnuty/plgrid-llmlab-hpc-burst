@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -545,6 +546,25 @@ func TestUnusableClaimsAreRemoved(t *testing.T) {
 		}
 		if got := psClaims(t, psAlloc(rg, alloc)); len(got) != 1 || !strings.HasPrefix(got[0], "md-x/") {
 			t.Errorf("%s's record holds %v after md-x's pass, want md-x's claim alone: a gone deployment's claim goes by any pass", alloc, got)
+		}
+	})
+	t.Run("a group member that asks for no Instance, by a placing member's pass", func(t *testing.T) {
+		rg := psRig(t)
+		rg.create(psShared("md-x", "24Gi", "md-y", "md-z"))
+		alloc := psPlace(rg, "md-x").Spec.AllocationRef.Name
+		y := psShared("md-y", "24Gi", "md-x", "md-z")
+		y.Spec.Instances = 0
+		rg.create(y)
+		psAddClaim(rg, alloc, `{"deployment":"md-y","instance":"md-y-0007","gpuIndex":0,"gpuMemory":"24Gi","cpusPerGpu":4,"memPerGpu":"32Gi"}`)
+		rg.create(psShared("md-z", "24Gi", "md-x", "md-y"))
+		z1 := psPlace(rg, "md-z")
+		for _, c := range psClaims(t, psAlloc(rg, alloc)) {
+			if strings.HasPrefix(c, "md-y/") {
+				t.Errorf("%s's record still holds %s after md-z's placement: md-y asks for no Instance", alloc, c)
+			}
+		}
+		if z1.Spec.AllocationRef.Name != alloc {
+			t.Errorf("md-z's Instance is on %s, want %s", z1.Spec.AllocationRef.Name, alloc)
 		}
 	})
 	t.Run("the claim of a deployment that asks for no Instance, by any pass", func(t *testing.T) {
@@ -1084,5 +1104,137 @@ func TestTheHeadroomIsComputedWithoutOverflow(t *testing.T) {
 		if got := withinHeadroom(tc.sum, tc.mem); got != tc.fits {
 			t.Errorf("%s: withinHeadroom(%d, %d) = %v, want %v", tc.name, tc.sum, tc.mem, got, tc.fits)
 		}
+	}
+}
+
+// psUnconfirmed is md-z's z1, created under its claim on md-x's pending alloc-a and not confirmed, beside md-x's x1
+// (live, or ended cleanly when x1Ended), over a fake client with the given interceptors and the switch on.
+func psUnconfirmed(t *testing.T, funcs *interceptor.Funcs, x1Ended bool) (*shFix, *v1alpha1.Instance) {
+	t.Helper()
+	mdx, mdz := shMD("md-x"), shMD("md-z")
+	a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationPending, "")
+	a.Annotations[apsShareable] = "true"
+	x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstancePending)
+	if x1Ended {
+		x1 = shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded)
+	}
+	z1 := shInst("z1", mdz, "alloc-a", v1alpha1.InstancePending)
+	z1.Annotations = map[string]string{apsJoined: string(a.UID)}
+	a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", "") + `]`
+	f := newShFix(t, funcs, mdx, mdz, a, x1, z1)
+	f.r.Config.sharing = true
+	return f, z1
+}
+
+// TestARefusedConfirmOwesNothingAndConfirmsNothingItShouldNot (HBEP-259, phase 1, The confirm): with no co-tenant living
+// on alloc-a, a refused confirm still releases nothing; a deployment shutting down never confirms its unconfirmed
+// Instance (the shutdown ends it); and a refusal read after a conflict, whose Allocation the pass then reads newer than
+// its view of the other Instances on it, ends the Instance without writing the idle anchor on that view.
+func TestARefusedConfirmOwesNothingAndConfirmsNothingItShouldNot(t *testing.T) {
+	t.Run("no co-tenant lives: the refused confirm releases nothing", func(t *testing.T) {
+		f, _ := psUnconfirmed(t, nil, true)
+		psRun(t, f, "alloc-a")
+		if err := f.pass("md-z", shT0).instances(); err != nil {
+			t.Fatalf("md-z's pass: %v", err)
+		}
+		if z1 := f.inst("z1"); z1.Status.EndReason != v1alpha1.ReasonDrained {
+			t.Fatalf("z1 ended %q, want Drained", z1.Status.EndReason)
+		}
+		if a := f.alloc("alloc-a"); a.Annotations[apsReleaseCause] != "" || !a.DeletionTimestamp.IsZero() {
+			t.Errorf("alloc-a: cause %q, deleting %v; a refused confirm releases nothing, with no co-tenant too", a.Annotations[apsReleaseCause], !a.DeletionTimestamp.IsZero())
+		}
+	})
+	t.Run("a deployment shutting down never confirms its Instance", func(t *testing.T) {
+		var confirmed atomic.Bool
+		var z1UID string
+		f, z1 := psUnconfirmed(t, &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if a, ok := obj.(*v1alpha1.Allocation); ok && z1UID != "" && strings.Contains(a.Annotations[shKey], z1UID) {
+				confirmed.Store(true)
+			}
+			return c.Update(ctx, obj, opts...)
+		}}, false)
+		z1UID = string(z1.UID)
+		p := f.pass("md-z", shT0)
+		p.shutdown = true // as run sets it for a deployment that asks for no Instance
+		if err := p.instances(); err != nil {
+			t.Fatalf("md-z's pass: %v", err)
+		}
+		if confirmed.Load() {
+			t.Errorf("a write of alloc-a carried z1's UID: the shutting-down deployment's Instance was confirmed")
+		}
+		if got := f.inst("z1"); got.Status.EndReason != v1alpha1.ReasonDrained {
+			t.Errorf("z1 ended %q, want Drained by the shutdown", got.Status.EndReason)
+		}
+	})
+	t.Run("a refusal read after a conflict writes no idle anchor on the older view", func(t *testing.T) {
+		var injected atomic.Bool
+		var z1UID string
+		f, z1 := psUnconfirmed(t, &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			a, ok := obj.(*v1alpha1.Allocation)
+			if ok && z1UID != "" && strings.Contains(a.Annotations[shKey], z1UID) && injected.CompareAndSwap(false, true) {
+				// Before z1's confirm lands: the job starts and md-y's Instance appears on alloc-a, after md-z's pass
+				// read the Instances on it.
+				var cur v1alpha1.Allocation
+				if err := c.Get(ctx, client.ObjectKeyFromObject(a), &cur); err != nil {
+					return err
+				}
+				st := metav1.NewTime(shT0)
+				cur.Status.AtProvider.Phase, cur.Status.AtProvider.StartTime = v1alpha1.AllocationRunning, &st
+				if err := c.Status().Update(ctx, &cur); err != nil {
+					return err
+				}
+				if err := c.Create(ctx, shInst("y1", shMD("md-y"), "alloc-a", v1alpha1.InstanceReady)); err != nil {
+					return err
+				}
+				return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("allocations").GroupResource(), a.Name, errInjected)
+			}
+			return c.Update(ctx, obj, opts...)
+		}}, true)
+		z1UID = string(z1.UID)
+		if err := f.pass("md-z", shT0).instances(); err != nil {
+			t.Fatalf("md-z's pass: %v", err)
+		}
+		if !injected.Load() {
+			t.Fatal("z1's confirm was never written: the interleaving did not happen")
+		}
+		if got := f.inst("z1"); got.Status.EndReason != v1alpha1.ReasonDrained {
+			t.Errorf("z1 ended %q, want Drained", got.Status.EndReason)
+		}
+		if v, ok := f.alloc("alloc-a").Annotations["hpcburst.groundnuty.github.io/idle-since"]; ok {
+			t.Errorf("alloc-a carries idle-since %s, written while md-y's y1 lives on it", v)
+		}
+	})
+}
+
+// TestAClaimWhoseInstanceAppearedSinceTheListStays (HBEP-259, phase 1, An entry goes): md-y asks for no Instance, so its
+// claims with no Instance go by any pass; but its Instance y1, live on alloc-a, is missing from the list md-x's pass read
+// (created since), and its claim stays: it is read again before it is removed.
+func TestAClaimWhoseInstanceAppearedSinceTheListStays(t *testing.T) {
+	mdx, mdy := shMD("md-x"), shMD("md-y")
+	mdy.Spec.Instances = 0
+	x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstanceReady)
+	y1 := shInst("y1", mdy, "alloc-a", v1alpha1.InstanceReady)
+	a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning,
+		`[`+apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID))+`,`+apsClaimJSON("md-y", "y1", "24Gi", string(y1.UID))+`]`)
+	hide := &interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		err := c.List(ctx, list, opts...)
+		if il, ok := list.(*v1alpha1.InstanceList); ok {
+			var kept []v1alpha1.Instance
+			for _, in := range il.Items {
+				if in.Name != "y1" {
+					kept = append(kept, in)
+				}
+			}
+			il.Items = kept
+		}
+		return err
+	}}
+	f := newShFix(t, hide, mdx, mdy, a, x1, y1)
+	f.r.Config.sharing = true
+	if err := f.pass("md-x", shT0).cleanRecords(); err != nil {
+		t.Fatalf("md-x's cleanup: %v", err)
+	}
+	if got := strings.Join(psClaims(t, f.alloc("alloc-a")), ","); got != "md-x/x1,md-y/y1" {
+		t.Errorf("alloc-a's record holds %s, want y1's claim kept while y1 lives", got)
 	}
 }

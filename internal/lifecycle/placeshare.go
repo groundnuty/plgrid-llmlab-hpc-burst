@@ -376,14 +376,23 @@ func (p *pass) unconfirmed(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bo
 // (nothing failed), so no ended-alone mark, no failure streak and no hold. The end is made with the Allocation as the
 // pass read it, with the other deployments' Instances on it (loadShares), so its claim goes with the end (endAlone), or
 // with the Allocation when it is being deleted. It reports whether the Instance ended.
+//
+// An Instance being deleted, of a deployment shutting down, or of an earlier deployment of the same name (stale) is never
+// confirmed: it is not one this deployment places, and the shutdown ends it (shutdownInstance). And when the confirm had
+// to read the Allocation again (a conflict), the pass's view of the other deployments' Instances on it may be older than
+// that read, so the end is made without the Allocation, writing no idle anchor and no claim removal on that view; its
+// claim then goes by its tombstone on the next pass.
 func (p *pass) resumeConfirm(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) (bool, error) {
-	if !p.unconfirmed(in, alloc) {
+	if !p.unconfirmed(in, alloc) || !in.DeletionTimestamp.IsZero() || p.shutdown || p.stale[in.UID] {
 		return false, nil
 	}
-	name := alloc.Name
+	name, read := alloc.Name, alloc.ResourceVersion
 	refused, stored, err := p.confirmOn(in, alloc)
 	if err != nil || refused == "" {
 		return false, err
+	}
+	if stored != nil && stored.ResourceVersion != read {
+		stored = nil
 	}
 	return true, p.end(in, stored, v1alpha1.ReasonDrained, fmt.Sprintf("its placement on Allocation %s was not confirmed: %s", name, refused), false)
 }
@@ -681,6 +690,11 @@ func (p *pass) cleanClaims(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, g s
 		return nil, fmt.Errorf("Allocation %s: %w", a.Name, err)
 	}
 	gone := map[string]bool{}
+	for d, md := range g.members {
+		if d != p.key.Name {
+			gone[d] = wantsNone(md, p.now)
+		}
+	}
 	for _, e := range entries {
 		if e.Deployment == p.key.Name || g.members[e.Deployment] != nil || gone[e.Deployment] {
 			continue
@@ -748,6 +762,21 @@ func (p *pass) removeUnusable(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, 
 		var kept []v1alpha1.ShareEntry
 		for _, e := range entries {
 			if !p.claimUnusable(cur, e, onA, gone) {
+				kept = append(kept, e)
+				continue
+			}
+			if e.Deployment == p.key.Name && !gone[p.key.Name] {
+				continue // this deployment's own claim, judged on its own Instances, which no other pass creates
+			}
+			// Another deployment's claim: its Instance may have been created since the pass listed the Instances, so it
+			// is read again, and the claim stays while that Instance lives or failed (a failed one's goes only by its
+			// own deployment's pass).
+			var in v1alpha1.Instance
+			switch err := p.r.Reader.Get(p.ctx, client.ObjectKey{Namespace: cur.Namespace, Name: e.Instance}, &in); {
+			case apierrors.IsNotFound(err):
+			case err != nil:
+				return nil, false, fmt.Errorf("read Instance %s before removing its claim from Allocation %s: %w", e.Instance, cur.Name, err)
+			case in.Spec.AllocationRef.Name == cur.Name && (!ended(&in) || releaseRequired(&in)):
 				kept = append(kept, e)
 			}
 		}
