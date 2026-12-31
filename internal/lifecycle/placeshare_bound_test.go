@@ -441,3 +441,61 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheExtraUnits(t *testing.
 		}
 	})
 }
+
+// TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheReservedSlots: the reserved slots (reservedAndReadsOn,
+// slots_reserved.go) read a serving primary's Allocation by name: p carries a joined mark naming an earlier Allocation
+// of its Allocation's name, so the Running Allocation of that name is not p's, and p reserves no replacement slot by it.
+func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheReservedSlots(t *testing.T) {
+	f := &unitFx{}
+	f.md("md-a", nil)
+	f.inst("md-a", "p", provA, "uid-p", hoT(8, 0, 10), v1alpha1.InstanceReady, map[string]string{apsJoined: "auid-earlier"})
+	f.alloc("md-a", "p", provA, true) // alloc-p, Running: not the one p joined
+	r := f.reader(t)
+	var al v1alpha1.AllocationList
+	if err := r.List(context.Background(), &al); err != nil {
+		t.Fatal(err)
+	}
+	allocs := map[string]*v1alpha1.Allocation{}
+	for i := range al.Items {
+		allocs[al.Items[i].Namespace+"/"+al.Items[i].Name] = &al.Items[i]
+	}
+	reserved, _, err := reservedAndReadsOn(context.Background(), r, provA, unitProfile, allocs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range reserved {
+		if s.uid == "uid-p" && s.kind == slotForReplacement {
+			t.Errorf("p reserves a replacement slot by alloc-p's running job; p joined another alloc-p, gone: %+v", s)
+		}
+	}
+}
+
+// TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheShutdownPlan: an End's plan (planBuilder.shutdown,
+// opplan_shutdown.go) takes each Instance with the Allocation it is on, and plans each Allocation it takes no Instance
+// on by its own retention. md-z's own alloc-a, empty, releases when idle for 30 min, so keeping it until then needs
+// approval; md-z's z0 names alloc-a but joined an earlier Allocation of that name, so the plan takes nothing on today's
+// alloc-a through z0.
+func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheShutdownPlan(t *testing.T) {
+	mdz := shMD("md-z")
+	a := shAlloc("alloc-a", "md-z", v1alpha1.AllocationRunning, "")
+	limit := v1alpha1.Duration("30m")
+	a.Spec.RetentionPolicy = &v1alpha1.RetentionPolicy{Mode: v1alpha1.RetentionReleaseWhenIdle, IdleLimit: &limit}
+	z0 := shInst("z0", mdz, "alloc-a", v1alpha1.InstancePending)
+	z0.Annotations = map[string]string{apsJoined: string(newUID())}
+	f := newShFix(t, nil, mdz, a, z0)
+	f.r.Config.sharing = true
+	p := f.pass("md-z", shT0)
+	op := &v1alpha1.Operation{ObjectMeta: metav1.ObjectMeta{Name: "op-end", Namespace: rigNS}}
+	op.Spec.Action = v1alpha1.OperationActionEnd
+	b := &planBuilder{p: p, req: planRequest{op: op, at: shT0}}
+	b.shutdown(shutdownPlan{endsNow: true})
+	var got *v1alpha1.PlanTarget
+	for i := range b.targets {
+		if b.targets[i].Kind == v1alpha1.TargetKindAllocation && b.targets[i].Name == "alloc-a" {
+			got = &b.targets[i]
+		}
+	}
+	if got == nil || got.Effect != v1alpha1.PlanEffectKeep || !got.NeedsApproval {
+		t.Errorf("alloc-a's target is %+v; want Keep needing approval: the plan takes no Instance on it, z0 being on the Allocation it joined", got)
+	}
+}

@@ -192,7 +192,10 @@ func reservedAndReadsFrom(ctx context.Context, r client.Reader, snap slotSnapsho
 			}
 			continue
 		}
-		if _, made := allocs[allocKey]; countable(in) && !made && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
+		// The Allocation it is on (boundAlloc): one of its name it isn't on, a joined Instance's earlier Allocation's
+		// namesake, is not its (HBEP-259, phase 1, The joined mark).
+		a := boundAlloc(in, allocs[allocKey])
+		if made := a != nil; countable(in) && !made && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
 			out = append(out, reservedSlot{key: allocKey, deployment: deploymentKey(in), kind: slotForOwnAllocation, created: in.CreationTimestamp.Time, uid: string(in.UID), gpus: launchGPUs(in)})
 			continue
 		}
@@ -209,7 +212,6 @@ func reservedAndReadsFrom(ctx context.Context, r client.Reader, snap slotSnapsho
 			}
 			viaWin = true
 		}
-		a := allocs[allocKey]
 		if a != nil && notYetRunning(a) {
 			continue // a chosen primary that has not started holds no slot yet: the extra's unit set counts the one it will hold (extraUnits)
 		}
