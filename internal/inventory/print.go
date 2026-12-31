@@ -53,7 +53,12 @@ func WriteText(w io.Writer, inv *Inventory) error {
 		if d.EndTime != "" {
 			ends = "ends " + d.EndTime
 		}
-		// The recorded end outranks spec.endTime, which it ignores (HBEP-7, The recorded end).
+		// A windowed deployment ends at its window's effective end, status.servingWindow.end, the earliest of its start
+		// plus the window, spec.endTime and the latest end, not at spec.endTime alone (HBEP-7, The one-off serving window).
+		if w := d.ServingWindow; w != nil {
+			ends = windowText(w, d.EndTime)
+		}
+		// The recorded end outranks spec.endTime and the window, which it ignores (HBEP-7, The recorded end).
 		switch {
 		case d.Ended != nil && d.Ended.Reason == v1alpha1.EndRecordServingWindow:
 			ends = "window ended at " + d.Ended.Time + " (final)"
@@ -203,4 +208,26 @@ func notKnownText(names []string) string {
 		return ""
 	}
 	return "; not known " + strings.Join(names, ", ")
+}
+
+// windowText is a windowed deployment's end as the text shows it: the window, when it started, and its effective end,
+// "window W, started S, ends E"; before the first ready, "window W from the first ready, not started", with the end by
+// which it ends regardless when there is one, the controller's status.servingWindow.end (then spec.endTime alone), or
+// spec.endTime before the controller has written it.
+func windowText(w *ServingWindowFact, endTime string) string {
+	if w.Start != "" {
+		t := "window " + w.Window + ", started " + w.Start
+		if w.End != "" {
+			t += ", ends " + w.End
+		}
+		return t
+	}
+	t := "window " + w.Window + " from the first ready, not started"
+	switch {
+	case w.End != "":
+		t += ", ends by " + w.End
+	case endTime != "":
+		t += ", ends by " + endTime
+	}
+	return t
 }

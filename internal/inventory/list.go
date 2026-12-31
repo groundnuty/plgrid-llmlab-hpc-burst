@@ -294,6 +294,20 @@ func deploymentRow(md *v1alpha1.ModelDeployment, uses map[string]bool) Deploymen
 	if e := md.Status.Ended; e != nil {
 		row.Ended = &EndedFact{Time: rfc3339(e.Time.Time), Reason: e.Reason}
 	}
+	if w := md.Spec.ServingWindow; w != nil {
+		row.ServingWindow = &ServingWindowFact{Window: string(*w)}
+		if st := md.Status.ServingWindow; st != nil {
+			if st.Start != nil {
+				row.ServingWindow.Start = rfc3339(st.Start.Time)
+			}
+			if st.End != nil {
+				row.ServingWindow.End = rfc3339(st.End.Time)
+			}
+			if st.LatestEnd != nil {
+				row.ServingWindow.LatestEnd = rfc3339(st.LatestEnd.Time)
+			}
+		}
+	}
 	for name := range uses {
 		row.Providers = append(row.Providers, name)
 	}
