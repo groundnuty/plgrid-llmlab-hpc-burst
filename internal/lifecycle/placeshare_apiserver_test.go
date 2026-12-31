@@ -190,7 +190,7 @@ func (e *apsEnv) pass(c client.WithWatch, ns, name string) (*pass, error) {
 	e.t.Helper()
 	dir := e.t.TempDir()
 	r := &Reconciler{Client: c, Reader: c, Clock: e.clock, Recorder: &MemoryRecorder{},
-		Backend: &Backend{Reader: c, Clock: e.clock, CredentialsDir: dir}, Config: Config{CredentialsDir: dir, sharing: true}}
+		Backend: &Backend{Reader: c, Clock: e.clock, CredentialsDir: dir}, Config: Config{CredentialsDir: dir}}
 	p := &pass{r: r, ctx: e.ctx, key: types.NamespacedName{Namespace: ns, Name: name}, mem: r.memory()}
 	var md v1alpha1.ModelDeployment
 	if err := c.Get(e.ctx, p.key, &md); err != nil {

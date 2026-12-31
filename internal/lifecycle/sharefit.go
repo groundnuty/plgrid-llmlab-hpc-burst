@@ -40,7 +40,7 @@ import (
 // (agent build) with SpecUnsupported until the profile's gpuMemory or the Provider's agent build differs (refusedOn).
 // A device's record is also written by any pass before it removes a confirmed claim from the record (recordOverflow),
 // so the judgement survives the first claim leaving before a misfit's own pass has run.
-// All of it is gated on the shareable mark, which only placement behind the test-only switch writes.
+// All of it is gated on the shareable mark, which only the placement of a deployment with a share writes.
 
 // recordShareRefused is the value of v1alpha1.LabelRecord on a share refusal record (shareRefusal).
 const recordShareRefused = "share-refused"
@@ -73,8 +73,8 @@ type shareRefusal struct {
 	Instance string    `json:"instance"`
 }
 
-// shareable reports whether the Allocation is a shareable one with a share record: the shareable mark, which only
-// placement behind the test-only switch writes (markShareable), and a record.
+// shareable reports whether the Allocation is a shareable one with a share record: the shareable mark, which only the
+// placement of a deployment with a share writes (markShareable), and a record.
 func shareable(a *v1alpha1.Allocation) bool {
 	return a != nil && a.Annotations[v1alpha1.AnnotationShareable] == "true" && hasShareRecord(a)
 }

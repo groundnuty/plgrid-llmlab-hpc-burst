@@ -89,7 +89,7 @@ func newSfFix(t *testing.T, objs ...client.Object) *shFix {
 	clock := pfake.NewClock(shT0)
 	dir := t.TempDir()
 	r := &Reconciler{Client: c, Reader: c, Clock: clock, Recorder: &MemoryRecorder{},
-		Backend: &Backend{Reader: c, Clock: clock, CredentialsDir: dir}, Config: Config{CredentialsDir: dir, sharing: true}}
+		Backend: &Backend{Reader: c, Clock: clock, CredentialsDir: dir}, Config: Config{CredentialsDir: dir}}
 	return &shFix{t: t, c: c, r: r}
 }
 

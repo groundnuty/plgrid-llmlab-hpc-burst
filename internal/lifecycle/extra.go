@@ -177,7 +177,7 @@ func (p *pass) sizingUnderLock(name string) func(context.Context) (unitSizing, e
 		}
 		return unitSizing{
 			sizeOf: func(md *v1alpha1.ModelDeployment) (v1alpha1.BatchParameters, error) {
-				plan, err := checkServedFor(md, p.r.Config.sharing)
+				plan, err := checkServed(md)
 				if err != nil {
 					return v1alpha1.BatchParameters{}, err
 				}

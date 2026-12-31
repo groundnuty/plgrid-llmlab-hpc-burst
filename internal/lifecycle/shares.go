@@ -20,9 +20,8 @@ import (
 // Instances of every deployment on it, and its release waits until none lives. An Allocation without a record is decided
 // exactly as before: nothing here writes more or decides otherwise while no Allocation carries one, and the only read it
 // adds then is one Get by name of an Allocation an Instance of this deployment is on that is not this deployment's, whose
-// failure, like a NotFound, leaves that Instance read as before (its Allocation lost). Only placement behind the
-// test-only switch writes a claim in this build (placeshare.go; sharing is refused by the controller until the switch
-// and the refusal go together), so in production only a record written by hand reaches these paths.
+// failure, like a NotFound, leaves that Instance read as before (its Allocation lost). Only the placement of a
+// deployment that declares a share writes a claim (placeshare.go).
 
 // shareView is the pass's view of one Allocation that carries a share record.
 type shareView struct {

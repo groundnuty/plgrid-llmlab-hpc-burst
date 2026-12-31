@@ -71,7 +71,6 @@ func psClaims(t *testing.T, a *v1alpha1.Allocation) []string {
 func psRig(t *testing.T, opts ...rigOption) *rig {
 	t.Helper()
 	base := []rigOption{
-		withConfig(func(c *Config) { c.sharing = true }),
 		withPartition(func(p *v1alpha1.PartitionProfile) { p.GPUMemory = ptrTo(resource.MustParse("80Gi")) }),
 	}
 	rg := newRig(t, append(base, opts...)...)
@@ -735,16 +734,15 @@ func TestAConfirmLosesToTheJobsStartAndTheMemberPlacesAlone(t *testing.T) {
 }
 
 // TestAnUnsharedDeploymentIsUnchanged (HBEP-259, phase 1: "Each rule below reduces to today's behaviour for a deployment
-// that declares no share"): with the switch on or off, an unshared deployment's Allocation carries no share record and no
+// that declares no share"): with sharing on, an unshared deployment's Allocation carries no share record and no
 // shareable mark, its Instance no joined mark, its job is lowered by its host share as today, and no other deployment is
-// read for it; with the switch off, a deployment with a share is refused as PR A refuses it, and nothing is provisioned.
+// read for it.
 func TestAnUnsharedDeploymentIsUnchanged(t *testing.T) {
-	for _, sharing := range []bool{true, false} {
-		t.Run(map[bool]string{true: "the switch on", false: "the switch off"}[sharing], func(t *testing.T) {
+	{
+		t.Run("sharing on", func(t *testing.T) {
 			var otherReads atomic.Int32
 			opts := []rigOption{
 				withPartition(func(p *v1alpha1.PartitionProfile) { p.GPUMemory = ptrTo(resource.MustParse("80Gi")) }),
-				withConfig(func(c *Config) { c.sharing = sharing }),
 				withInterceptors(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if _, ok := obj.(*v1alpha1.ModelDeployment); ok && key.Name != "md-u" {
 						otherReads.Add(1)
@@ -773,18 +771,6 @@ func TestAnUnsharedDeploymentIsUnchanged(t *testing.T) {
 			if n := otherReads.Load(); n != 0 {
 				t.Errorf("%d reads of other ModelDeployments for an unshared deployment, want none", n)
 			}
-			if sharing {
-				return
-			}
-			rg.create(psShared("md-s", "24Gi", "md-u"))
-			provisionSettle(rg)
-			c := provisionDegraded(rg, "md-s")
-			if c.Reason != v1alpha1.ReasonSpecUnsupported || !strings.Contains(c.Message, "sharing is not enabled in this build") {
-				t.Errorf("with the switch off the shared deployment is Degraded %s %q, want PR A's refusal", c.Reason, c.Message)
-			}
-			if n := len(rg.instances("md-s")) + len(rg.allocations("md-s")); n != 0 {
-				t.Errorf("with the switch off the shared deployment has %d Instances and Allocations, want none", n)
-			}
 		})
 	}
 }
@@ -806,7 +792,6 @@ func TestAJoinedInstanceNeverTakesTheNoRecordFallback(t *testing.T) {
 		var gets []string
 		failing := "alloc-a"
 		f := newShFix(t, shGets(&gets, &failing), mdx, mdz, a, x1, z1)
-		f.r.Config.sharing = true
 		if _, err := f.passOf("md-z", shT0); err == nil || !strings.Contains(err.Error(), "alloc-a") {
 			t.Fatalf("md-z's observe with alloc-a's read failing returned %v, want the failed read: z1 is joined to it", err)
 		}
@@ -840,7 +825,6 @@ func TestAJoinedInstanceNeverTakesTheNoRecordFallback(t *testing.T) {
 		z1.Annotations = map[string]string{apsJoined: "0d0e0f10-0000-4000-8000-0000000000aa"} // the UID of an alloc-a that is gone
 		a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", string(z1.UID)) + `]`
 		f := newShFix(t, nil, mdx, mdz, a, x1, z1)
-		f.r.Config.sharing = true
 		p := f.pass("md-z", shT0)
 		if err := p.instances(); err != nil {
 			t.Fatalf("md-z's pass: %v", err)
@@ -863,7 +847,6 @@ func TestAJoinedInstanceNeverTakesTheNoRecordFallback(t *testing.T) {
 		z1.Annotations = map[string]string{apsJoined: string(a.UID)}
 		a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", string(z1.UID)) + `]`
 		f := newShFix(t, nil, mdx, mdz, a, x1, z0, z1)
-		f.r.Config.sharing = true
 		if err := f.pass("md-z", shT0).instances(); err != nil {
 			t.Fatalf("md-z's pass: %v", err)
 		}
@@ -928,7 +911,6 @@ func TestAnUnconfirmedInstanceIsConfirmedByTheNextPass(t *testing.T) {
 		z1.Annotations = map[string]string{apsJoined: string(a.UID)}
 		a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", "") + `]`
 		f := newShFix(t, nil, mdx, mdz, a, x1, z1)
-		f.r.Config.sharing = true
 		return f
 	}
 	claimUID := func(t *testing.T, f *shFix) string {
@@ -1069,7 +1051,6 @@ func TestAShareableAllocationIsNeverKeptAfterAFailure(t *testing.T) {
 				a.Annotations[apsShareable] = "true"
 			}
 			f := newShFix(t, nil, mdy, a, y1)
-			f.r.Config.sharing = true
 			p := f.pass("md-y", shT0)
 			p.pvByName = map[string]*providerView{rigProvider: keepOnFailureView()}
 			if err := p.fail(ownInst(t, p, "y1"), p.allocNamed("alloc-a"), v1alpha1.ReasonQualificationFailed, "the health check failed"); err != nil {
@@ -1128,7 +1109,6 @@ func psUnconfirmed(t *testing.T, funcs *interceptor.Funcs, x1Ended bool) (*shFix
 	z1.Annotations = map[string]string{apsJoined: string(a.UID)}
 	a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", "") + `]`
 	f := newShFix(t, funcs, mdx, mdz, a, x1, z1)
-	f.r.Config.sharing = true
 	return f, z1
 }
 
@@ -1236,7 +1216,6 @@ func TestAClaimWhoseInstanceAppearedSinceTheListStays(t *testing.T) {
 		return err
 	}}
 	f := newShFix(t, hide, mdx, mdy, a, x1, y1)
-	f.r.Config.sharing = true
 	if err := f.pass("md-x", shT0).cleanRecords(); err != nil {
 		t.Fatalf("md-x's cleanup: %v", err)
 	}
@@ -1262,7 +1241,6 @@ func psUnconfirmedOn(t *testing.T, funcs *interceptor.Funcs, phase v1alpha1.Allo
 	}
 	a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", "") + `]`
 	f := newShFix(t, funcs, append([]client.Object{mdx, mdz, a, x1, z1}, extra...)...)
-	f.r.Config.sharing = true
 	return f, z1
 }
 
@@ -1414,7 +1392,6 @@ func TestAnUnconfirmedClaimOfADeploymentThatWantsOneAgainStays(t *testing.T) {
 		return err
 	}}
 	f := newShFix(t, stale, mdx, mdy, a, x1)
-	f.r.Config.sharing = true
 	if err := f.pass("md-x", shT0).cleanRecords(); err != nil {
 		t.Fatalf("md-x's cleanup: %v", err)
 	}
@@ -1436,7 +1413,6 @@ func TestAnotherDeploymentsInstanceOfTheSameNameDoesNotKeepAClaim(t *testing.T) 
 	a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning,
 		`[`+apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID))+`,`+apsClaimJSON("md-y", "y1", "24Gi", "0d0e0f10-0000-4000-8000-0000000000dd")+`]`)
 	f := newShFix(t, nil, mdx, mdw, a, x1, w)
-	f.r.Config.sharing = true
 	if err := f.pass("md-x", shT0).cleanRecords(); err != nil {
 		t.Fatalf("md-x's cleanup: %v", err)
 	}

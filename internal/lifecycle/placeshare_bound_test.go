@@ -58,7 +58,6 @@ func (o *bnObjs) fix(t *testing.T) *shFix {
 	t.Helper()
 	objs := []client.Object{o.mdx, o.mdz, o.a, o.x1, o.z1, o.z0}
 	f := newShFix(t, nil, append(objs, o.extra...)...)
-	f.r.Config.sharing = true
 	return f
 }
 
@@ -161,7 +160,6 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoined(t *testing.T) {
 		o := bnObjects(v1alpha1.InstanceReady)
 		o.z0.Status = psEndedFailed(shT0.Add(-time.Hour))
 		f := newShFix(t, nil, o.mdx, o.mdz, o.x1, o.z1, o.z0) // today's alloc-a is gone too
-		f.r.Config.sharing = true
 		p := f.pass("md-z", shT0)
 		if reason, name, ok := p.failureOn("alloc-a", o.a.UID); ok {
 			t.Errorf("failureOn(alloc-a, %s) names %s's %s once alloc-a is gone: z0 failed on the earlier alloc-a, %s", o.a.UID, name, reason, o.old)
@@ -494,7 +492,6 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheShutdownPlan(t *testin
 	z0 := shInst("z0", mdz, "alloc-a", v1alpha1.InstancePending)
 	z0.Annotations = map[string]string{apsJoined: string(newUID())}
 	f := newShFix(t, nil, mdz, a, z0)
-	f.r.Config.sharing = true
 	p := f.pass("md-z", shT0)
 	op := &v1alpha1.Operation{ObjectMeta: metav1.ObjectMeta{Name: "op-end", Namespace: rigNS}}
 	op.Spec.Action = v1alpha1.OperationActionEnd

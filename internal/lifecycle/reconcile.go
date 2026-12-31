@@ -51,12 +51,6 @@ type Config struct {
 	// "" is alpha, no router. A running Instance keeps what it was created
 	// with.
 	InstanceRouter v1alpha1.InstanceRouter
-
-	// sharing is the test-only switch of HBEP-259's phase 1 placement (claims, the confirm, the joined mark, groups and
-	// their sizing; placeshare.go). Unexported, so only this package's tests set it: production keeps PR A's
-	// fail-closed refusal of every share (checkServed), and with the switch unset nothing of that placement runs. The
-	// PR that turns sharing on removes the refusal and the switch together.
-	sharing bool
 }
 
 // Reconciler is the lifecycle controller's reconcile loop, keyed per
@@ -327,8 +321,8 @@ func (p *pass) run() error {
 	// In beta, a hedge whose member became ready is resolved in the same pass (HBEP-7, Reconcile loop, step 6):
 	// before step 7 counts it, so its losers are out before anything is planned.
 	instErr = errors.Join(instErr, p.resolveHedges())
-	// Behind the test-only switch, the claims no longer usable go from the share records the pass read (HBEP-259, phase
-	// 1, The share record: An entry goes; placeshare.go). Nothing without the switch.
+	// The claims no longer usable go from the share records the pass read (HBEP-259, phase 1, The share record: An entry
+	// goes; placeshare.go). Nothing without a share record.
 	instErr = errors.Join(instErr, p.cleanRecords())
 	if err := p.clearDialHome(); err != nil {
 		return errors.Join(instErr, err)
@@ -493,7 +487,7 @@ func (p *pass) prepareServed() error {
 			p.degrade(v1alpha1.ReasonProviderUnavailable, "%s", pv.problem)
 		}
 	}
-	plan, err := checkServedFor(p.md, p.r.Config.sharing)
+	plan, err := checkServed(p.md)
 	// Several workers always run behind a router, which the controller stages and starts only under
 	// --instance-router envoy: without it they are refused, not started without one (HBEP-7, Several
 	// workers; the science agent's ruling on #439, Q7). With the flag every new Instance gets the router.

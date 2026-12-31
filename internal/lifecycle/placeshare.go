@@ -22,10 +22,8 @@ import (
 // Placement of a share group's members (HBEP-259, phase 1, Placement: The group, Joining only before a job starts, The
 // share record, its claims, An entry goes, the release gate, The confirm and The joined mark; amended 2026-12-30).
 //
-// It runs only behind the test-only switch (Config.sharing) and only for a deployment that declares a share
-// (sharesPlacement): production keeps PR A's refusal of every share (checkServed), so none of this runs there. Its
-// readers that need no switch are gated on what only this placement writes: the joined mark on an Instance
-// (annotationJoined), and the shareable mark on an Allocation.
+// It runs only for a deployment that declares a share (sharesPlacement). Its readers are gated on what only this
+// placement writes: the joined mark on an Instance (annotationJoined), and the shareable mark on an Allocation.
 //
 // A placement of a member, its first, a replacement or a move, first tries its group's Allocations whose jobs haven't
 // started (placeInGroup), under the group's lock (groupLocks), and only when none has room creates its own through
@@ -65,10 +63,10 @@ const annotationJoined = v1alpha1.Group + "/joined"
 // read and the write's checks again, and a write still in conflict after that many fails the pass, which is retried.
 const casAttempts = 5
 
-// sharesPlacement reports whether the pass places as a member of a share group: the deployment declares a share and the
-// test-only switch is set. The share is asked first, so a pass of an unshared deployment reads nothing more.
+// sharesPlacement reports whether the pass places as a member of a share group: the deployment declares a share. A pass
+// of an unshared deployment reads nothing more.
 func (p *pass) sharesPlacement() bool {
-	return p.md != nil && p.md.Spec.Share != nil && p.r.Config.sharing
+	return p.md != nil && p.md.Spec.Share != nil
 }
 
 // joinedOf is an Instance's joined mark: the UID of the Allocation it joined, "" for none.
@@ -401,11 +399,11 @@ func confirmRefusal(a *v1alpha1.Allocation, entries []v1alpha1.ShareEntry, i int
 // unconfirmed reports whether a pending Instance this placement joined to an Allocation has no confirmed claim there yet
 // (HBEP-259, phase 1, The confirm: the resume rule): it carries the joined mark, and its claim in the Allocation's share
 // record is missing or lacks its UID. Such an Instance is never instructed (pending); its deployment's pass confirms it
-// first, or ends it. Only behind the switch: a creator's Instance carries no mark, and its claim is confirmed in its
+// first, or ends it. A creator's Instance carries no mark, and its claim is confirmed in its
 // Allocation's create request, so a hand-made claim with no uid under a creator's Instance (PR C's and E's records) is
 // never read as unconfirmed. A record that doesn't decode reads as unconfirmed, and its confirm fails the pass.
 func (p *pass) unconfirmed(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bool {
-	if joinedOf(in) == "" || alloc == nil || (in.Status.Phase != "" && in.Status.Phase != v1alpha1.InstancePending) || !p.r.Config.sharing {
+	if joinedOf(in) == "" || alloc == nil || (in.Status.Phase != "" && in.Status.Phase != v1alpha1.InstancePending) {
 		return false
 	}
 	if !hasShareRecord(alloc) {
@@ -767,13 +765,13 @@ func (p *pass) cleanClaims(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, g s
 	return p.removeUnusable(a, onA, gone)
 }
 
-// cleanRecords is "An entry goes" on every pass, behind the switch (HBEP-259, phase 1, The share record: "any pass
+// cleanRecords is "An entry goes" on every pass (HBEP-259, phase 1, The share record: "any pass
 // removes an entry whose deployment is gone or being deleted, or no longer wants that Instance"): from each share record
 // the pass read with the Instances on it and its deployments (p.shares, loadShares), it removes the claims that can no
 // longer be used (removeUnusable), with no read beyond loadShares'. This deployment's own claims count as such a
 // deployment's while it wants no Instance (wantsNone).
 func (p *pass) cleanRecords() error {
-	if len(p.shares) == 0 || !p.r.Config.sharing {
+	if len(p.shares) == 0 {
 		return nil
 	}
 	for _, name := range orderedKeys(p.shares) {

@@ -77,9 +77,6 @@ func (u *unsupported) Error() string { return u.msg }
 
 func refuse(format string, a ...any) error { return &unsupported{msg: fmt.Sprintf(format, a...)} }
 
-// shareNotEnabled is the refusal of a deployment with spec.share until sharing is built (HBEP-259, phase 1).
-const shareNotEnabled = "sharing is not enabled in this build"
-
 // checkServed checks a served spec before provisioning (HBEP-7, Provisioning
 // and What the controller reads). Every error it returns is *unsupported.
 //
@@ -89,31 +86,14 @@ const shareNotEnabled = "sharing is not enabled in this build"
 // a bad value on the seven first, so this refusal is what is left for the
 // rest, and for a repeated name and a "false" the image's list cannot place.
 //
-// A deployment with spec.share is refused first, before any other check can
-// name something else: sharing is not enabled in this build (HBEP-259, phase
-// 1), so a deployment that declares a share is never run unshared. Its
-// Allocations would be whole-GPU jobs and its engine uncapped. Only the
-// test-only switch (Config.sharing) reaches checkServedSpec for such a
-// deployment, through the pass (checkServedFor).
+// A deployment with spec.share is checked as any other: sharing is on (HBEP-259, phase 1; PR D3 removed PR A's
+// fail-closed refusal of every share), and the share's own checks against the profile are the sizing's
+// (sharedSizingRefusal).
 func checkServed(md *v1alpha1.ModelDeployment) (servedPlan, error) {
-	if md.Spec.Share != nil {
-		return servedPlan{}, refuse("%s", shareNotEnabled)
-	}
 	return checkServedSpec(md)
 }
 
-// checkServedFor is checkServed under the test-only switch (Config.sharing; HBEP-259, phase 1, placement built
-// behind it until the PR that turns sharing on removes the refusal and the switch together): with it set, a
-// deployment with a share is checked as any other (checkServedSpec), so placement can reach it; unset, it is
-// checkServed, the refusal first.
-func checkServedFor(md *v1alpha1.ModelDeployment, sharing bool) (servedPlan, error) {
-	if sharing {
-		return checkServedSpec(md)
-	}
-	return checkServed(md)
-}
-
-// checkServedSpec is checkServed's checks of the serving spec, with no refusal of a share.
+// checkServedSpec is checkServed's checks of the serving spec, under the name PR D1's envtest fixture calls.
 func checkServedSpec(md *v1alpha1.ModelDeployment) (servedPlan, error) {
 	s := md.Spec.Source.Served
 	if s == nil {

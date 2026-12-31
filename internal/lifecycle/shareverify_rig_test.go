@@ -6,7 +6,9 @@ package lifecycle
 // with a share"). Nothing in this build writes a claim, so each row seeds its Allocation's share record by hand, as JSON
 // written here with every field under the annotation's literal key (shKey), once its Instance exists and before its
 // agent first reports (rig.onAgent): never through the codec or the code under test. The claims of the co-tenants name
-// deployments that don't exist and Instances that are never created; nothing in this build removes such a claim.
+// deployments that exist and want an Instance, but are never placed (their one Provider doesn't exist), and Instances
+// that are never created: the every-pass cleanup keeps a claim whose deployment wants its Instance (HBEP-259, phase 1,
+// An entry goes).
 //
 // Every expected value is written out. The rig's agent registers one GPU, index 0, of 97,871 MiB (afake.NewAgent). The
 // fixture's share is 24 GiB, 24,576 MiB, so its cap is 24,576 ÷ 97,871 = 0.251106..., which is 0.2511 rounded down to
@@ -57,6 +59,7 @@ func svSeed(rg *rig, record func(inst string) string) {
 		if inst == "" {
 			rg.t.Fatalf("no Instance of md on Allocation %s when its agent starts: the claim can't name it", ra.alloc)
 		}
+		svCoTenantDeployments(rg)
 		var a v1alpha1.Allocation
 		if err := rg.c.Get(rg.ctx, client.ObjectKey{Namespace: rigNS, Name: ra.alloc}, &a); err != nil {
 			rg.t.Fatal(err)
@@ -68,6 +71,21 @@ func svSeed(rg *rig, record func(inst string) string) {
 		if err := rg.c.Update(rg.ctx, &a); err != nil {
 			rg.t.Fatal(err)
 		}
+	}
+}
+
+// svCoTenantDeployments creates md-b and md-c, the deployments the co-tenants' claims name (svCoTenants), once: each
+// wants an Instance, and its one Provider doesn't exist, so it is never placed.
+func svCoTenantDeployments(rg *rig) {
+	rg.t.Helper()
+	for _, name := range []string{"md-b", "md-c"} {
+		var md v1alpha1.ModelDeployment
+		if err := rg.c.Get(rg.ctx, client.ObjectKey{Namespace: rigNS, Name: name}, &md); err == nil {
+			continue
+		}
+		co := mdSpec(name)
+		co.Spec.Providers.Names = []string{"example-absent-provider"}
+		rg.create(co)
 	}
 }
 
