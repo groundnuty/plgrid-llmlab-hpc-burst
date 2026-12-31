@@ -154,6 +154,10 @@ type DeploymentRow struct {
 	// reason, EndTime or ServingWindow; left out when none is recorded. While it is recorded the deployment stays
 	// shut down whatever endTime says.
 	Ended *EndedFact `json:"ended,omitempty"`
+	// ServingWindow is a windowed deployment's window (spec.servingWindow, beta; HBEP-7, The one-off serving window):
+	// its length, and the controller's status.servingWindow. Left out when the deployment has no window. A windowed
+	// deployment's real end is its window's effective end, status.servingWindow.end, not spec.endTime.
+	ServingWindow *ServingWindowFact `json:"servingWindow,omitempty"`
 	// Providers are the Providers of the deployment's Allocations that are not over, sorted.
 	Providers []string `json:"providers"`
 	// EligibleInstances is how many of its Instances the front's current routing record holds eligible, or why that
@@ -163,6 +167,18 @@ type DeploymentRow struct {
 	// lifecycle controller's own rule (v1alpha1.HostShareFits; beta; HBEP-7, Provisioning; #834). Left out when the
 	// deployment sets no spec.resources.
 	HostShare *HostShareFact `json:"hostShare,omitempty"`
+}
+
+// ServingWindowFact is a windowed deployment's window: Window is spec.servingWindow as written, and from
+// status.servingWindow, each RFC 3339 in UTC and left out until the controller writes it, Start is the first ready
+// time of any of its Instances, End the effective end (the earliest of the start plus the window, spec.endTime and
+// LatestEnd; before the start, spec.endTime alone), and LatestEnd the serving Instance's drain start. Lengthening or
+// shortening an open window moves End at the controller's next pass, with no restart.
+type ServingWindowFact struct {
+	Window    string `json:"window"`
+	Start     string `json:"start,omitempty"`
+	End       string `json:"end,omitempty"`
+	LatestEnd string `json:"latestEnd,omitempty"`
 }
 
 // HostShareFact is a served deployment's host share and the allowed Providers whose partitions fit it: Fits and
