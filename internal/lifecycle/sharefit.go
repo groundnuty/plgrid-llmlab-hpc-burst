@@ -204,14 +204,14 @@ func (p *pass) writeShareRefusal(r shareRefusal) error {
 }
 
 // loadShareRefusals reads the namespace's share refusal records, for a deployment that places as a share group's
-// member (sharesPlacement), and for a pass that holds a shareable Allocation (holdsShareable), whose claims it may remove
-// (recordOverflow): nothing is read for any other deployment.
+// member (sharesPlacement): nothing is read for any other deployment (recordOverflow reads them itself where it finds an
+// overflow).
 func (p *pass) loadShareRefusals() error {
-	if !p.sharesPlacement() && !p.holdsShareable() {
+	if !p.sharesPlacement() {
 		return nil
 	}
 	rs, err := readShareRefusals(p.ctx, p.r.Reader, p.key.Namespace)
-	p.shareRefusals = rs
+	p.shareRefusals, p.shareRefusalsRead = rs, err == nil
 	return err
 }
 
@@ -335,18 +335,6 @@ func (p *pass) refusalOn(r shareRefusal, alloc *v1alpha1.Allocation, instance st
 	return r
 }
 
-// holdsShareable reports whether an Allocation of the pass, its own or one another deployment created, is shareable.
-func (p *pass) holdsShareable() bool {
-	for _, m := range []map[string]*v1alpha1.Allocation{p.allocs, p.foreign} {
-		for _, a := range m {
-			if shareable(a) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // dropsConfirmed reports whether a record's next value leaves out a confirmed claim of its current one.
 func dropsConfirmed(entries, next []v1alpha1.ShareEntry) bool {
 	for _, e := range entries {
@@ -365,8 +353,11 @@ func dropsConfirmed(entries, next []v1alpha1.ShareEntry) bool {
 // record (endIfShareDoesNotFit): the claims left could fit, and the next one, never held, would be listed after the
 // first list began, its image built beside a loaded engine. The record names the claim held when it overflowed, the
 // first (keptUID), and the misfit it found first; the record's name doesn't depend on which, so a misfit's own pass
-// finds the same record. A device with a record already keeps it (overflowedOn). Nothing is written for an Allocation
-// that isn't shareable, or whose agent hasn't registered with this controller: until it has, nothing is listed.
+// finds the same record. A device with a record already keeps it (overflowedOn): once a misfit is found, the pass reads
+// the namespace's records itself unless it read them already (loadShareRefusals), so a pass that never reads them for
+// placement (one of a deployment without a share, or gone) writes no second record of a device that has one. Nothing is
+// read or written for an Allocation that isn't shareable, whose agent hasn't registered with this controller (until it
+// has, nothing is listed), or whose registered devices hold its claims.
 func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEntry) error {
 	if !shareable(a) {
 		return nil
@@ -377,6 +368,19 @@ func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEn
 	}
 	claims := confirmedClaims(entries)
 	misfits := judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
+	if !slices.ContainsFunc(claims, func(e v1alpha1.ShareEntry) bool {
+		return misfits[claimKey{e.Deployment, e.Instance}].refusal.Kind == refusedMemory
+	}) {
+		return nil // no device overflows as judged now, or each one that did has its record
+	}
+	if !p.shareRefusalsRead {
+		rs, err := readShareRefusals(p.ctx, p.r.Reader, p.key.Namespace)
+		if err != nil {
+			return err
+		}
+		p.shareRefusals, p.shareRefusalsRead = rs, true
+		misfits = judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
+	}
 	for _, e := range claims {
 		m, ok := misfits[claimKey{e.Deployment, e.Instance}]
 		if !ok || m.refusal.Kind != refusedMemory {

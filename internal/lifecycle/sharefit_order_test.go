@@ -15,6 +15,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -106,8 +107,8 @@ func soRefusals(t *testing.T, f *shFix) []soRefusal {
 // md-z's own pass has judged z1, x1's claim leaves the record: by x1's own end (endAlone), or as a spent claim, its
 // Instance gone (removeUnusable). z1's claim alone would fit 40,960 MiB, but the device has overflowed: the refusal
 // record, naming alloc-a's UID, position 0 and x1's UID as the claim held, is written BEFORE the update that removes x1's
-// claim, so the Backend still lists nothing for z1, and md-z's pass ends z1 with ShareDoesNotFit: no member is listed
-// after the first list began.
+// claim, so the Backend still lists nothing for z1, and md-z's pass (md-z declares a share, so it reads the records for
+// its placement) ends z1 with ShareDoesNotFit: no member is listed after the first list began.
 func TestAMemberIsNeverListedLateAfterAnOverflow(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -135,6 +136,8 @@ func TestAMemberIsNeverListedLateAfterAnOverflow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := sfObjects(0, 0)
+			o.mdz.Spec.Share = &v1alpha1.GPUShare{GPUMemory: resource.MustParse("24Gi"), With: []string{"md-x"}}
+			o.mdz.Spec.Resources = memShare(i32(4), "32Gi")
 			sfInstructed(o.x1, sfAgent)
 			sfInstructed(o.z1, sfAgent)
 			x1UID := o.x1.UID
@@ -169,5 +172,41 @@ func TestAMemberIsNeverListedLateAfterAnOverflow(t *testing.T) {
 				t.Errorf("z1 ended %q (%s), want ShareDoesNotFit: the device overflowed with x1 held", got.Status.EndReason, got.Status.Phase)
 			}
 		})
+	}
+}
+
+// TestARecordedOverflowIsNeverRecordedAgain: x1, the claim held when alloc-a's device overflowed, has left; its refusal
+// record, written then (literal JSON: keptUID x1's, gpuMemory 80Gi), names alloc-a and position 0. z1's and w1's claims
+// are left, 48Gi on the 40,960 MiB registered, and md-w, which declares no share and so reads no record for placement,
+// ends w1 and removes its claim. Its pass finds the device overflowing as judged now (z1 first), reads the records,
+// finds the device's, and writes no second one, which would name z1 as held: one record stays, and the Backend lists
+// nothing for z1, never held.
+func TestARecordedOverflowIsNeverRecordedAgain(t *testing.T) {
+	o := sfObjects(0, 0)
+	mdw := shMD("md-w")
+	w1 := shInst("w1", mdw, "alloc-a", v1alpha1.InstanceEnded)
+	sfInstructed(o.z1, sfAgent)
+	x1UID := o.x1.UID
+	o.a.Annotations[shKey] = `[` + sfClaim("md-z", "z1", 0, o.z1.UID) + `,` + sfClaim("md-w", "w1", 0, w1.UID) + `]`
+	w1.Annotations = map[string]string{apsJoined: string(o.a.UID)}
+	rec := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "share-refused-0123456789abcdef", Namespace: rigNS,
+		Labels: map[string]string{"hpcburst.groundnuty.github.io/record": "share-refused", v1alpha1.LabelProvider: rigProvider}}, Revision: 1,
+		Data: runtime.RawExtension{Raw: []byte(`{"kind":"memory","provider":"` + rigProvider + `","partition":"gpu-part","gpuMemory":"80Gi","registeredMiB":40960,` +
+			`"allocation":"alloc-a","allocationUID":"` + string(o.a.UID) + `","keptUID":"` + string(x1UID) + `","instance":"z1"}`)}}
+	w := &soWrites{}
+	f := soFix(t, w, o.mdx, o.mdz, mdw, o.a, o.z1, w1, o.id, rec)
+	c := o.caller(sfAgent)
+	sfRegister(t, f, c, true, agentapi.GPU{Index: 0, Name: "NVIDIA A100-PCIE-40GB", MemoryMiB: 40960})
+	if err := f.pass("md-w", shT0).instances(); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(psClaims(t, f.alloc("alloc-a")), ","); got != "md-z/z1" {
+		t.Fatalf("the record holds %q after w1's claim left, want md-z/z1", got)
+	}
+	if rs := soRefusals(t, f); len(rs) != 1 || rs[0].KeptUID != string(x1UID) {
+		t.Errorf("refusal records %+v; want the one written when the device overflowed, x1's UID held", rs)
+	}
+	if d := sfDesired(t, f, c); len(d.Instances) != 0 {
+		t.Errorf("the desired state lists %d Instances, want none: z1 was not held when the device overflowed", len(d.Instances))
 	}
 }
