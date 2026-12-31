@@ -193,11 +193,16 @@ func (p *pass) coTenantCrash(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, 
 	if !hasShareRecord(alloc) || av.listed == nil || av.report == nil {
 		return false
 	}
-	w := worker0(av.report)
-	if w == nil || w.Phase != agentapi.PartExited || w.ExitedAt == nil {
+	// Its exit: the worker its report shows exited, timed by the agent's clock (a listed Instance runs one worker).
+	var mine time.Time
+	for _, w := range av.report.Workers {
+		if w.Phase == agentapi.PartExited && w.ExitedAt != nil && w.ExitedAt.After(mine) {
+			mine = *w.ExitedAt
+		}
+	}
+	if mine.IsZero() {
 		return false
 	}
-	mine := *w.ExitedAt
 	for _, x := range p.mem.recordDeviceExits(alloc.UID, av.listed, p.now) {
 		if x.inst == in.UID || !x.at.Before(mine) || mine.Sub(x.at) > crashWindow || !sameDevice(alloc, in.UID, x.inst) {
 			continue
