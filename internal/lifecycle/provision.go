@@ -13,6 +13,7 @@ import (
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -118,6 +119,12 @@ type placeOpts struct {
 	// the hedge's need: a deferral never runs past it. It carries the deadline of a replacement hedge whose
 	// predecessor is gone, which a nil predecessor cannot give (growHedges; Astra's review of #724, point 3).
 	deadline time.Time
+	// name, when set, is the new Instance's name: the one its claim on a group Allocation names, chosen before the
+	// claim was written (HBEP-259, phase 1, The share record: a claim; placeshare.go).
+	name string
+	// joined, when set, is the UID of the Allocation, one that exists, the new Instance is placed on under a claim,
+	// written in its create request as annotationJoined (HBEP-259, phase 1, The joined mark).
+	joined types.UID
 }
 
 // placeOnWarm creates the Instance that goes on the deployment's warm Allocation, under the Provider's own lock, the one
@@ -141,7 +148,8 @@ func (p *pass) createInstanceUnderLock(pv *providerView, cid *classID, pred *v1a
 	l := p.r.slots().slotLock(pv.name)
 	l.Lock()
 	defer l.Unlock()
-	return p.createInstance(pv, cid, pred, allocName, o)
+	_, err := p.createInstance(pv, cid, pred, allocName, o)
+	return err
 }
 
 // provisionWith places one Instance by the steps placementOrder gives: the first that places it ends the walk. A warm
@@ -156,6 +164,20 @@ func (p *pass) provisionWith(pred *v1alpha1.Instance, o placeOpts) (bool, error)
 	}
 	if o.extra {
 		o.quiet = true // see placeOpts.extra
+	}
+	// A member of a share group first tries its group's Allocations whose jobs haven't started, and creates its own
+	// only when none has room, all under its group's lock, taken here, before any slot lock (HBEP-259, phase 1,
+	// Placement; placeshare.go). Its warm steps find nothing: it never places on warm capacity (warmOf).
+	if p.sharesPlacement() {
+		g, err := p.group()
+		if err != nil {
+			return false, err
+		}
+		unlock := p.r.groupLocks.lock(g.key)
+		defer unlock()
+		if res, err := p.placeInGroup(g, pred, o); res != stepPassed || err != nil {
+			return res == stepPlaced, err
+		}
 	}
 	var holdUntil time.Time // when the submissions held by a deferral may go on; zero: none are held
 	hold := func(until time.Time) {
@@ -209,6 +231,12 @@ func (p *pass) provisionWith(pred *v1alpha1.Instance, o placeOpts) (bool, error)
 // asks whether one exists. One predicate, so the placement and the bound never disagree about what is warm. An
 // Allocation with no hard end yet sorts last.
 func (p *pass) warmOf(pv *providerView) []*v1alpha1.Allocation {
+	if p.sharesPlacement() {
+		// A deployment with a share never places on warm capacity, its own Allocations included: a warm Allocation's job
+		// has started, and a member joins only before a job starts (HBEP-259, phase 1, Failures and release: No keeping
+		// and no warm placement).
+		return nil
+	}
 	var out []*v1alpha1.Allocation
 	for _, a := range p.allocs {
 		if a.Labels[v1alpha1.LabelProvider] != pv.name || !a.DeletionTimestamp.IsZero() ||
@@ -436,11 +464,16 @@ func markValue(holds bool, successorOf string) string {
 // named Allocation, owned by the ModelDeployment, with the drain finalizer. A
 // no-overlap successor carries annotationNoOverlapSuccessor with o.successorOf,
 // which names the Provider and the limit, and annotationNoOverlapGap with
-// o.gapOf once the gap has begun.
-func (p *pass) createInstance(pv *providerView, cid *classID, pred *v1alpha1.Instance, alloc string, o placeOpts) error {
-	name, err := randomName(truncate(p.md.Name, 40))
-	if err != nil {
-		return err
+// o.gapOf once the gap has begun. An Instance placed under a claim takes the
+// claim's name (o.name) and carries the joined mark (o.joined). It returns the
+// Instance as created.
+func (p *pass) createInstance(pv *providerView, cid *classID, pred *v1alpha1.Instance, alloc string, o placeOpts) (*v1alpha1.Instance, error) {
+	name := o.name
+	if name == "" {
+		var err error
+		if name, err = randomName(truncate(p.md.Name, 40)); err != nil {
+			return nil, err
+		}
 	}
 	in := &v1alpha1.Instance{
 		ObjectMeta: metav1.ObjectMeta{
@@ -479,25 +512,34 @@ func (p *pass) createInstance(pv *providerView, cid *classID, pred *v1alpha1.Ins
 			}
 		}
 	}
+	if o.joined != "" {
+		if in.Annotations == nil {
+			in.Annotations = map[string]string{}
+		}
+		in.Annotations[annotationJoined] = string(o.joined)
+	}
 	stampOwner(&in.ObjectMeta, p.md) // last: the blocks above may assign a whole annotation map
 	if err := p.confirmDeployment(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := p.r.Client.Create(p.ctx, in, owner); err != nil {
-		return fmt.Errorf("create Instance on Allocation %s: %w", alloc, err)
+		return nil, fmt.Errorf("create Instance on Allocation %s: %w", alloc, err)
 	}
 	in.Status.Phase = v1alpha1.InstancePending
 	if err := p.r.Client.Status().Update(p.ctx, in, owner); err != nil {
-		return fmt.Errorf("set Instance %s pending: %w", in.Name, err)
+		return nil, fmt.Errorf("set Instance %s pending: %w", in.Name, err)
 	}
 	p.insts = append(p.insts, in)
-	return nil
+	return in, nil
 }
 
 // createAllocation creates the Allocation, then its credential file. A
 // non-empty queuedOf is the value of v1alpha1.AnnotationQueuedSuccessor: the
 // Allocation is created with the mark, so no recorder ever sees it without.
-func (p *pass) createAllocation(pv *providerView, name string, params v1alpha1.BatchParameters, queuedOf string) error {
+// For a member of a share group, creator is the Instance created for it, and
+// the create request carries the shareable mark and the creator's confirmed
+// claim (markShareable).
+func (p *pass) createAllocation(pv *providerView, name string, params v1alpha1.BatchParameters, queuedOf string, creator *v1alpha1.Instance) error {
 	a := &v1alpha1.Allocation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: p.md.Namespace,
@@ -516,6 +558,12 @@ func (p *pass) createAllocation(pv *providerView, name string, params v1alpha1.B
 	}
 	if queuedOf != "" {
 		a.Annotations = map[string]string{v1alpha1.AnnotationQueuedSuccessor: queuedOf}
+	}
+	if p.sharesPlacement() {
+		if err := p.markShareable(a, creator); err != nil {
+			p.releaseSlot(pv, name)
+			return err
+		}
 	}
 	stampOwner(&a.ObjectMeta, p.md) // after the mark, which assigns the annotation map
 	if err := p.confirmDeployment(); err != nil {
@@ -569,7 +617,7 @@ func (p *pass) ensureAllocation(in *v1alpha1.Instance) error {
 	if pv == nil || !pv.usable() || pv.tooShort != "" {
 		return nil // retried on a later pass, when the Provider is usable again
 	}
-	params, err := partitionSizingShare(pv, in.Spec.Launch.GPUs, v1alpha1.LaunchWorkers(in.Spec.Launch), p.md.Spec.LeaseLimit, p.md.Spec.Resources)
+	params, err := jobSizing(pv, in.Spec.Launch.GPUs, v1alpha1.LaunchWorkers(in.Spec.Launch), p.md)
 	if err != nil {
 		// The Provider's limits changed between the two creates (a zero GPU
 		// cap, say), and the pending Instance already counts as a primary, so
@@ -639,7 +687,7 @@ func (p *pass) ensureAllocation(in *v1alpha1.Instance) error {
 		p.degrade(v1alpha1.ReasonSubmitLimitReached, "Instance %s waits for a submit slot for its Allocation %s: %s", in.Name, name, p.noSlot[pv.name])
 		return nil
 	}
-	if err := p.createAllocation(pv, name, params, markValue(holds, successorOf)); err != nil && !errors.Is(err, errDeploymentGone) {
+	if err := p.createAllocation(pv, name, params, markValue(holds, successorOf), in); err != nil && !errors.Is(err, errDeploymentGone) {
 		return err
 	}
 	return nil

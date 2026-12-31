@@ -239,6 +239,28 @@ func partitionSizingFor(pv *providerView, perWorker, workers int32, leaseLimit *
 // SpecUnsupported. A value the share sets replaces the partition's before the QOS caps; one it leaves out is the
 // partition's. With no share it is partitionSizingFor exactly.
 func partitionSizingShare(pv *providerView, perWorker, workers int32, leaseLimit *v1alpha1.Duration, share *v1alpha1.HostShare) (v1alpha1.BatchParameters, error) {
+	return partitionSizingHost(pv, perWorker, workers, leaseLimit, share, true)
+}
+
+// jobSizing is the one sizing of a deployment's jobs that every caller takes (HBEP-259, phase 1, Validation by the
+// controller: "The job is still submitted with whole GPUs and that request", the profile's values capped by the QOS).
+// A deployment without a GPU share is sized as partitionSizingShare sizes it, its host share lowering the request. One
+// with a GPU share is sized at the profile's values: its spec.resources is what its Instance needs inside the job,
+// checked against the partition and refused above it, never clamped, and never used to lower the job, which its group
+// shares (sharedSizingRefusal adds the share's own refusals there).
+func jobSizing(pv *providerView, perWorker, workers int32, md *v1alpha1.ModelDeployment) (v1alpha1.BatchParameters, error) {
+	if md.Spec.Share == nil {
+		return partitionSizingShare(pv, perWorker, workers, md.Spec.LeaseLimit, md.Spec.Resources)
+	}
+	if err := sharedSizingRefusal(pv, md); err != nil {
+		return v1alpha1.BatchParameters{}, err
+	}
+	return partitionSizingHost(pv, perWorker, workers, md.Spec.LeaseLimit, md.Spec.Resources, false)
+}
+
+// partitionSizingHost is partitionSizingShare's body. lowers says whether the host share lowers the request; either way
+// a share above the partition is refused.
+func partitionSizingHost(pv *providerView, perWorker, workers int32, leaseLimit *v1alpha1.Duration, share *v1alpha1.HostShare, lowers bool) (v1alpha1.BatchParameters, error) {
 	// Each worker's rung and the router's and the whole Instance's must fit the restarts status.restarts
 	// keeps, so each part's spent rung stays visible (HBEP-7, Several workers, Health and restarts). With
 	// one worker it always fits: (1 + 2) x maxAttemptsPerRung is 24.
@@ -278,10 +300,10 @@ func partitionSizingShare(pv *providerView, perWorker, workers int32, leaseLimit
 		return v1alpha1.BatchParameters{}, &unsupported{hostShare: true, msg: fmt.Sprintf("%s on Provider %s (HBEP-4, open question 11: a host share may only lower the partition's)", why, pv.name)}
 	}
 	cpusPerGPU, memPerGPU := *part.CPUsPerGPU, *part.MemPerGPU
-	if share != nil && share.CPUsPerGPU != nil {
+	if lowers && share != nil && share.CPUsPerGPU != nil {
 		cpusPerGPU = *share.CPUsPerGPU
 	}
-	if share != nil && share.MemPerGPU != nil {
+	if lowers && share != nil && share.MemPerGPU != nil {
 		memPerGPU = *share.MemPerGPU
 	}
 	tl, tlBound, err := allocationTimeLimit(pv, leaseLimit)

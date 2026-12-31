@@ -51,6 +51,12 @@ type Config struct {
 	// "" is alpha, no router. A running Instance keeps what it was created
 	// with.
 	InstanceRouter v1alpha1.InstanceRouter
+
+	// sharing is the test-only switch of HBEP-259's phase 1 placement (claims, the confirm, the joined mark, groups and
+	// their sizing; placeshare.go). Unexported, so only this package's tests set it: production keeps PR A's
+	// fail-closed refusal of every share (checkServed), and with the switch unset nothing of that placement runs. The
+	// PR that turns sharing on removes the refusal and the switch together.
+	sharing bool
 }
 
 // Reconciler is the lifecycle controller's reconcile loop, keyed per
@@ -86,6 +92,10 @@ type Reconciler struct {
 	// waitsBeforeOwnSubmit, when set, answers placement's open question instead of the default (false): see
 	// pass.waitsBeforeOwnSubmit. Tests set it; the ruling that fixes the default sets it in the method instead.
 	waitsBeforeOwnSubmit func() bool
+
+	// groupLocks serialises a share group's placements across workers (placeshare.go, groupLock): one mutex per
+	// group key, never removed.
+	groupLocks groupLocks
 }
 
 func (r *Reconciler) memory() *memory {
@@ -465,7 +475,7 @@ func (p *pass) prepareServed() error {
 			p.degrade(v1alpha1.ReasonProviderUnavailable, "%s", pv.problem)
 		}
 	}
-	plan, err := checkServed(p.md)
+	plan, err := checkServedFor(p.md, p.r.Config.sharing)
 	// Several workers always run behind a router, which the controller stages and starts only under
 	// --instance-router envoy: without it they are refused, not started without one (HBEP-7, Several
 	// workers; the science agent's ruling on #439, Q7). With the flag every new Instance gets the router.

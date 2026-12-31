@@ -20,9 +20,9 @@ import (
 // Instances of every deployment on it, and its release waits until none lives. An Allocation without a record is decided
 // exactly as before: nothing here writes more or decides otherwise while no Allocation carries one, and the only read it
 // adds then is one Get by name of an Allocation an Instance of this deployment is on that is not this deployment's, whose
-// failure, like a NotFound, leaves that Instance read as before (its Allocation lost). Nothing in this build writes a
-// claim (sharing is refused at admission and by the controller until placement turns it on), so only a record written
-// by hand, or a test's, reaches these paths.
+// failure, like a NotFound, leaves that Instance read as before (its Allocation lost). Only placement behind the
+// test-only switch writes a claim in this build (placeshare.go; sharing is refused by the controller until the switch
+// and the refusal go together), so in production only a record written by hand reaches these paths.
 
 // shareView is the pass's view of one Allocation that carries a share record.
 type shareView struct {
@@ -52,12 +52,24 @@ func hasShareRecord(a *v1alpha1.Allocation) bool {
 // the pass carries a record, whose co-tenant's Allocation the failed read may have been. With no record anywhere in the
 // pass the failed read, like a NotFound, finds no Allocation, and the Instance is read as it was before the record
 // existed (its Allocation lost): nothing here makes an unshared pass fail.
+//
+// An Allocation a joined Instance of the pass names (annotationJoined; HBEP-259, phase 1, The joined mark) is never
+// read so: a failed read of it fails the pass, record or not, so nothing is ended and no drain finalizer is dropped on a
+// guess; and one found with no share record, or with a UID other than the mark's, is read as gone, never as an
+// unshared Allocation. Only an Instance placed under a claim carries the mark, so an unshared pass is as before.
 func (p *pass) loadShares() error {
 	var failedGet error // the first failed read by name (the names are sorted); decided once the records are known
 	var names []string
 	asked := map[string]bool{}
+	marks := map[string]map[types.UID]bool{} // by Allocation name, the UIDs the joined Instances naming it carry
 	for _, in := range p.insts {
 		n := in.Spec.AllocationRef.Name
+		if u := joinedOf(in); n != "" && u != "" {
+			if marks[n] == nil {
+				marks[n] = map[types.UID]bool{}
+			}
+			marks[n][u] = true
+		}
 		if n == "" || asked[n] || p.allocs[n] != nil {
 			continue
 		}
@@ -71,11 +83,16 @@ func (p *pass) loadShares() error {
 		switch {
 		case apierrors.IsNotFound(err):
 			continue // gone: its Instance's pass reads it as today
+		case err != nil && len(marks[n]) > 0:
+			return fmt.Errorf("get Allocation %s, which a joined Instance names: %w", n, err)
 		case err != nil:
 			if failedGet == nil {
 				failedGet = fmt.Errorf("get Allocation %s: %w", n, err)
 			}
 			continue // whether it carried a record is unknown: decided below, by whether any Allocation of the pass does
+		}
+		if len(marks[n]) > 0 && (!hasShareRecord(&a) || len(marks[n]) != 1 || !marks[n][a.UID]) {
+			continue // not the Allocation the joined Instance joined: gone for it, never an unshared one
 		}
 		if !hasShareRecord(&a) {
 			continue // not a shared Allocation: this deployment's Instance on it is read as today, with no Allocation

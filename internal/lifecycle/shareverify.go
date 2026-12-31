@@ -15,8 +15,10 @@ import (
 //
 // An Instance is shared when its Allocation's share record holds its claim: every Instance of a deployment with a share
 // is created under one (The share record: a claim is written before its Instance is created). The claim is the one
-// source of what it runs with: its share (gpuMemory), its device (gpuIndex, the agent's registered index, as its desired
-// state names it) and its device's co-tenancy (the claims on that device, itself included). From them:
+// source of what it runs with: its share (gpuMemory), its device (gpuIndex, a position among the GPUs the agent
+// registers, which the controller maps to the registered index: HBEP-259, phase 1, The agent: Devices, amended
+// 2026-12-30; the mapping is PR D2's, and until it lands the position is read as the index, the same in phase 1's
+// one-GPU jobs on Sano) and its device's co-tenancy (the claims on that device, itself included). From them:
 //   - its verification record carries its share and the cap the agent injected for it, which the controller computes
 //     as the agent does (agentapi.GPUMemoryUtilization), from the share and the memory the agent registered for the
 //     device; the engine's reported gpu-memory-utilization is compared with that cap as a number, and a mismatch fails

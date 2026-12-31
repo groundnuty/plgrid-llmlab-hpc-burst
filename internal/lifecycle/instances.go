@@ -34,6 +34,11 @@ func (p *pass) instance(in *v1alpha1.Instance) error {
 		return p.tombstone(in, alloc)
 	}
 	if alloc == nil {
+		// A joined Instance whose Allocation is gone never gets an Allocation under its name (HBEP-259, phase 1, The joined
+		// mark; placeshare.go).
+		if joinedOf(in) != "" {
+			return p.endJoinedWithoutAllocation(in)
+		}
 		if (in.Status.Phase == "" || in.Status.Phase == v1alpha1.InstancePending) && in.DeletionTimestamp.IsZero() && !p.shutdown && p.md != nil {
 			// From an Operation's commit until its spec write lands the controller creates no Allocation, and none for an Instance
 			// an Operation committed to: the Instance waits, and the Operation's act ends it (HBEP-7, Reconcile loop, steps 6 to 8).
@@ -57,6 +62,11 @@ func (p *pass) instance(in *v1alpha1.Instance) error {
 		return p.shutdownInstance(in, alloc)
 	}
 	if acted, err := p.resumeHoldEnd(in, alloc); acted || err != nil {
+		return err
+	}
+	// The resume rule: a joined Instance whose claim lacks its UID is confirmed before it can be instructed, or ends
+	// Drained (HBEP-259, phase 1, The confirm; placeshare.go). Nothing without the switch and the joined mark.
+	if done, err := p.resumeConfirm(in, alloc); done || err != nil {
 		return err
 	}
 	switch in.Status.Phase {
@@ -448,6 +458,11 @@ func drainBegan(in *v1alpha1.Instance) (time.Time, bool) {
 // agent has registered; it fails the Instance when no agent registers within
 // health.registrationTimeout of the job's start (HBEP-7, The allocation agent).
 func (p *pass) pending(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
+	// Only a confirmed Instance is ever instructed, so only a confirmed one is listed in a desired state (HBEP-259,
+	// phase 1, The confirm): resumeConfirm runs before this, and this is its backstop.
+	if p.unconfirmed(in, alloc) {
+		return nil
+	}
 	start := alloc.Status.AtProvider.StartTime
 	if alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || start == nil {
 		return nil

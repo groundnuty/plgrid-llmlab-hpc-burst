@@ -113,7 +113,7 @@ func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 	if pv == nil || !pv.usable() || pv.tooShort != "" || a == nil || a.Spec.ForProvider.Batch == nil || p.specErr != "" || p.md == nil {
 		return overlapCheck{beside: true}, nil
 	}
-	params, err := partitionSizingShare(pv, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit, p.md.Spec.Resources)
+	params, err := jobSizing(pv, p.plan.gpus, p.plan.workers, p.md)
 	if err != nil {
 		return overlapCheck{beside: true}, nil
 	}
@@ -161,7 +161,7 @@ func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 		if cid := p.ids[q.class]; cid == nil || cid.id == "" || cid.blocked != "" || (cid.held != "" && !cid.retryWait && !withRepl[q.name]) {
 			continue
 		}
-		qparams, err := partitionSizingShare(q, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit, p.md.Spec.Resources)
+		qparams, err := jobSizing(q, p.plan.gpus, p.plan.workers, p.md)
 		if err != nil {
 			continue
 		}
