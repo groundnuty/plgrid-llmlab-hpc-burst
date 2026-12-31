@@ -1,0 +1,376 @@
+package lifecycle
+
+// The joined mark honoured by every reader that ties an Instance to its Allocation (HBEP-259, phase 1, The joined mark:
+// "An Allocation found with no share record, or with another UID, is read as gone for that Instance, never as
+// unshared"; #259 comment 8248992477, D2's acceptance item). Each row has an Instance, z0, that joined an earlier
+// Allocation named alloc-a (its mark names that one's UID), and an Allocation of the same name it didn't join: alloc-a
+// as it exists now, created by md-x with a share record, on which md-z's z1 is confirmed. A reader that binds by name
+// takes z0 for an Instance on today's alloc-a, or today's alloc-a for z0's; every row asserts that it doesn't, on the
+// one reader it names, so a mutant that makes that reader bind by name fails that row. Records are literal JSON
+// (apsClaimJSON); nothing expected comes from the code under test.
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
+)
+
+// bnObjs is the fixture: md-x created alloc-a (Running, shareable, its record x1's and z1's confirmed claims); md-z's z1
+// joined it; md-z's z0 joined an earlier alloc-a, whose UID is old, and which is gone. z0 was created first.
+type bnObjs struct {
+	mdx, mdz   *v1alpha1.ModelDeployment
+	a          *v1alpha1.Allocation
+	x1, z1, z0 *v1alpha1.Instance
+	old        types.UID
+	extra      []client.Object
+}
+
+func bnObjects(z0Phase v1alpha1.InstancePhase) *bnObjs {
+	o := &bnObjs{mdx: shMD("md-x"), mdz: shMD("md-z"), old: newUID()}
+	o.x1 = shInst("x1", o.mdx, "alloc-a", v1alpha1.InstanceReady)
+	o.z1 = shInst("z1", o.mdz, "alloc-a", v1alpha1.InstancePending)
+	o.z0 = shInst("z0", o.mdz, "alloc-a", z0Phase)
+	o.z0.CreationTimestamp = metav1.NewTime(shT0.Add(-3 * time.Hour))
+	o.a = shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning, "")
+	o.a.Annotations[apsShareable] = "true"
+	o.a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(o.x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", string(o.z1.UID)) + `]`
+	o.z1.Annotations = map[string]string{apsJoined: string(o.a.UID)}
+	o.z0.Annotations = map[string]string{apsJoined: string(o.old)}
+	return o
+}
+
+// ready makes an Instance ready since at.
+func bnReady(in *v1alpha1.Instance, at time.Time) {
+	t := metav1.NewTime(at)
+	in.Status.Phase, in.Status.ReadyTime = v1alpha1.InstanceReady, &t
+}
+
+func (o *bnObjs) fix(t *testing.T) *shFix {
+	t.Helper()
+	objs := []client.Object{o.mdx, o.mdz, o.a, o.x1, o.z1, o.z0}
+	f := newShFix(t, nil, append(objs, o.extra...)...)
+	f.r.Config.sharing = true
+	return f
+}
+
+func bnNames(ins []*v1alpha1.Instance) []string {
+	var out []string
+	for _, in := range ins {
+		out = append(out, in.Name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// bnScaleOp is an Executing Scale to one Instance whose committed targets are ts.
+func bnScaleOp(ts ...v1alpha1.CommittedTarget) *v1alpha1.Operation {
+	op := &v1alpha1.Operation{ObjectMeta: metav1.ObjectMeta{Name: "op-1", Namespace: rigNS}}
+	op.Spec.Action, op.Spec.Scale = v1alpha1.OperationActionScale, &v1alpha1.ScaleParameters{Instances: 1}
+	op.Status.Phase, op.Status.Committed = v1alpha1.OperationPhaseExecuting, ts
+	return op
+}
+
+// TestAJoinedInstanceIsOnlyOnTheAllocationItJoined: one row per reader of md-z's pass, the Backend and the views.
+func TestAJoinedInstanceIsOnlyOnTheAllocationItJoined(t *testing.T) {
+	ctx := context.Background()
+	t.Run("the pass's Allocation of an Instance (allocOf, hedge.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstancePending)
+		p := o.fix(t).pass("md-z", shT0)
+		if a := p.allocOf(ownInst(t, p, "z0")); a != nil {
+			t.Errorf("z0's Allocation is %s (UID %s); z0 joined UID %s, which is gone", a.Name, a.UID, o.old)
+		}
+		if a := p.allocOf(ownInst(t, p, "z1")); a == nil || a.UID != o.a.UID {
+			t.Errorf("z1's Allocation is %v, want alloc-a %s, the one it joined", a, o.a.UID)
+		}
+	})
+	t.Run("the live Instances on an Allocation (liveOn, reconcile.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		p := o.fix(t).pass("md-z", shT0)
+		if got := bnNames(p.liveOn("alloc-a")); !slices.Equal(got, []string{"z1"}) {
+			t.Errorf("md-z's live Instances on alloc-a are %v, want [z1]: z0 lives on the alloc-a it joined, which is gone", got)
+		}
+	})
+	t.Run("every Instance on an Allocation (instsOn, shares.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceEnded)
+		p := o.fix(t).pass("md-z", shT0)
+		if got := bnNames(p.instsOn("alloc-a")); !slices.Equal(got, []string{"x1", "z1"}) {
+			t.Errorf("the Instances on alloc-a are %v, want [x1 z1]", got)
+		}
+	})
+	t.Run("never back (neverBack, shares.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		o.z0.Status = psEndedFailed(shT0.Add(-time.Hour))
+		o.z0.Annotations[shEndedAlone] = "alloc-a" // it ended alone on the alloc-a it joined
+		p := o.fix(t).pass("md-z", shT0)
+		if p.neverBack(p.allocNamed("alloc-a")) {
+			t.Errorf("md-z may never place on today's alloc-a: z0 ended alone on the earlier one of that name")
+		}
+	})
+	t.Run("a kept mark superseded by a retry (keptMarkSuperseded, keep.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		bnReady(o.z0, shT0.Add(-30*time.Minute))
+		p := o.fix(t).pass("md-z", shT0)
+		if p.keptMarkSuperseded(p.allocNamed("alloc-a"), keptMark{}) {
+			t.Errorf("a kept mark on alloc-a reads superseded by z0's ready, but z0 is on the alloc-a it joined")
+		}
+	})
+	t.Run("an Operation's target on an Allocation (opTargets, retention.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		p := o.fix(t).pass("md-z", shT0)
+		p.ops = []*v1alpha1.Operation{bnScaleOp(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindInstance, UID: o.z0.UID, Name: "z0"})}
+		if p.opTargets(p.allocNamed("alloc-a")) {
+			t.Errorf("an Operation targeting z0 reads as targeting today's alloc-a")
+		}
+	})
+	t.Run("the first Instance on an Allocation (firstOnAllocation, verify.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceEnded)
+		p := o.fix(t).pass("md-z", shT0)
+		if !p.firstOnAllocation(ownInst(t, p, "z1")) {
+			t.Errorf("z1 is not the first on alloc-a: z0, created earlier, is on the alloc-a it joined, another Allocation")
+		}
+	})
+	t.Run("start-to-ready measured against an Allocation's start (measuredStartToReady, status.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		bnReady(o.z0, shT0.Add(-30*time.Minute))
+		p := o.fix(t).pass("md-z", shT0)
+		p.pvByName = map[string]*providerView{rigProvider: keepOnFailureView()}
+		for _, m := range p.measuredStartToReady() {
+			if m.Instance == "z0" {
+				t.Errorf("z0's start-to-ready %s is measured from today's alloc-a's start", m.Duration)
+			}
+		}
+	})
+	t.Run("the failure that released an Allocation (failureOn, opexec.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		o.z0.Status = psEndedFailed(shT0.Add(-time.Hour))
+		p := o.fix(t).pass("md-z", shT0)
+		if reason, name, ok := p.failureOn("alloc-a"); ok {
+			t.Errorf("failureOn(alloc-a) names %s's %s: z0 failed on the alloc-a it joined", name, reason)
+		}
+	})
+	t.Run("an Operation's act on an Instance (actOnTarget, opexec.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstancePending)
+		f := o.fix(t)
+		p := f.pass("md-z", shT0)
+		op := bnScaleOp(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindInstance, UID: o.z0.UID, Name: "z0", Effect: v1alpha1.PlanEffectCancelPending})
+		if err := p.actOnTarget(op, op.Status.Committed[0]); err != nil {
+			t.Fatal(err)
+		}
+		// Today's alloc-a's job has started; z0's job never did, so the CancelPending act ends it.
+		if got := f.inst("z0"); got.Status.Phase != v1alpha1.InstanceEnded || got.Status.EndReason != v1alpha1.ReasonDrained {
+			t.Errorf("z0 is %q (%q) after the act; want it ended Drained: the started job is today's alloc-a's, not z0's", got.Status.Phase, got.Status.EndReason)
+		}
+	})
+	t.Run("an Instance target's final failure (finalFailure, opreport.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstancePending)
+		p := o.fix(t).pass("md-z", shT0)
+		op := bnScaleOp(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindInstance, UID: o.z0.UID, Name: "z0", Effect: v1alpha1.PlanEffectCancelPending})
+		reason, _, _, err := p.finalFailure(op, op.Status.Committed[0], nil, true)
+		if err != nil || reason != "" {
+			t.Errorf("z0's outcome fails %q (%v); want none: the job that started is today's alloc-a's", reason, err)
+		}
+	})
+	t.Run("an Allocation target's final failure for a last ready Instance on it (finalFailure, opreport.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		bnReady(o.z0, shT0.Add(-30*time.Minute))
+		p := o.fix(t).pass("md-z", shT0)
+		op := bnScaleOp(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindAllocation, UID: o.a.UID, Name: "alloc-a", Effect: v1alpha1.PlanEffectReleaseStarted},
+			v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindInstance, UID: o.z0.UID, Name: "z0", Effect: v1alpha1.PlanEffectCancelPending})
+		reason, _, _, err := p.finalFailure(op, op.Status.Committed[0], nil, true)
+		if err != nil || reason != "" {
+			t.Errorf("alloc-a's outcome fails %q (%v); want none: z0, the last ready target, is not on it", reason, err)
+		}
+	})
+	t.Run("the serving window's latest end (windowLatestEnd, servingwindow.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		bnReady(o.z0, shT0.Add(-30*time.Minute))
+		le := metav1.NewTime(shT0.Add(20 * time.Hour))
+		o.z0.Status.LeaseEnd = &le
+		p := o.fix(t).pass("md-z", shT0)
+		if end, ok := p.windowLatestEnd(); !ok || !end.Equal(le.Time) {
+			t.Errorf("the latest end is %v (%v), want z0's lease end %v, not today's alloc-a's hard end %v", end, ok, le.Time, o.a.Status.AtProvider.HardEnd.Time)
+		}
+	})
+	t.Run("a shared Instance's gate key (keyShare, shareverify.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		// Today's alloc-a holds a claim of md-z named z0 (unconfirmed): not z0's, which joined the earlier alloc-a.
+		o.a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(o.x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", string(o.z1.UID)) +
+			`,` + apsClaimJSON("md-z", "z0", "24Gi", "") + `]`
+		p := o.fix(t).pass("md-z", shT0)
+		var key v1alpha1.ReferenceKey
+		if _, err := p.keyShare(ownInst(t, p, "z0"), &key); err != nil {
+			t.Fatal(err)
+		}
+		if key.Share != nil || key.CoTenancy != nil {
+			t.Errorf("z0's gate key carries share %v and co-tenancy %v from today's alloc-a's record", key.Share, key.CoTenancy)
+		}
+	})
+	t.Run("a replacement that serves (replacementStillServes, fairshare_pass.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		bnReady(o.z0, shT0.Add(-30*time.Minute))
+		o.z0.Annotations[v1alpha1.AnnotationPredecessor] = "z1"
+		p := o.fix(t).pass("md-z", shT0)
+		if p.replacementStillServes(ownInst(t, p, "z1"), nil) {
+			t.Errorf("z1's replacement z0 serves by today's alloc-a's Running job; z0 is on the alloc-a it joined")
+		}
+	})
+	t.Run("a hedge winner's Allocation read again (allocationStillServes, hedge.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		p := o.fix(t).pass("md-z", shT0)
+		if ok, err := p.allocationStillServes(ownInst(t, p, "z0")); err != nil || ok {
+			t.Errorf("z0's Allocation still serves (%v, %v): the one that runs is today's alloc-a", ok, err)
+		}
+	})
+	t.Run("a primary's replacement time (replacements, handover.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		bnReady(o.z0, shT0.Add(-30*time.Minute))
+		le := metav1.NewTime(shT0.Add(40 * time.Hour))
+		o.z0.Status.LeaseEnd = &le
+		o.z1.Status.Phase = v1alpha1.InstanceEnded // still read: its mark makes today's alloc-a the pass's
+		p := o.fix(t).pass("md-z", shT0)
+		p.pvByName = map[string]*providerView{rigProvider: keepOnFailureView()}
+		if err := p.replacements(); err != nil {
+			t.Fatal(err)
+		}
+		if !p.next.IsZero() {
+			t.Errorf("a pass is planned at %v for z0's replacement, from today's alloc-a's start; z0's own Allocation is gone", p.next)
+		}
+	})
+	t.Run("the Instances on a group Allocation (instancesOn, placeshare.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		p := o.fix(t).pass("md-z", shT0)
+		on, err := p.instancesOn([]*v1alpha1.Allocation{p.allocNamed("alloc-a")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := bnNames(on["alloc-a"]); !slices.Equal(got, []string{"x1", "z1"}) {
+			t.Errorf("the Instances on alloc-a are %v, want [x1 z1]", got)
+		}
+	})
+	t.Run("another deployment's Instances on a shared Allocation (loadShares, shares.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		o.z1.Status.Phase = v1alpha1.InstanceEnded
+		p := o.fix(t).pass("md-x", shT0)
+		if sv := p.shares["alloc-a"]; sv == nil || slices.Contains(bnNames(sv.others), "z0") {
+			t.Fatalf("md-x's view of alloc-a's other Instances: %v; z0 is on the alloc-a it joined", sv)
+		}
+		held, err := p.shareHeld(p.allocNamed("alloc-a"), o.x1.UID)
+		if err != nil || held {
+			t.Errorf("alloc-a's release is held (%v, %v): z1 has ended, and z0 lives on the alloc-a it joined", held, err)
+		}
+	})
+	t.Run("an Allocation's events to its deployments (allocationToDeployments, manager.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		mdq := shMD("md-q")
+		q0 := shInst("q0", mdq, "alloc-a", v1alpha1.InstanceReady)
+		q0.Annotations = map[string]string{apsJoined: string(o.old)}
+		o.extra = []client.Object{mdq, q0}
+		f := o.fix(t)
+		var got []string
+		for _, r := range allocationToDeployments(f.c)(ctx, f.alloc("alloc-a")) {
+			got = append(got, r.Name)
+		}
+		if !slices.Equal(got, []string{"md-x", "md-z"}) {
+			t.Errorf("alloc-a's events map to %v, want [md-x md-z]: md-q's q0 is on the alloc-a it joined", got)
+		}
+	})
+	t.Run("the Instance a report's key belongs to (instanceByUID, backend.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		f := o.fix(t)
+		c := agentapi.Caller{Namespace: rigNS, Allocation: "alloc-a", AllocationUID: string(o.a.UID)}
+		if in, err := f.r.Backend.instanceByUID(ctx, c, string(o.z0.UID)); err != nil || in != nil {
+			t.Errorf("today's alloc-a's agent may store a key for %v (%v); z0 runs on the alloc-a it joined", in, err)
+		}
+	})
+	t.Run("the Instance an agent runs (runningOn, desired.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		agent := "ab" + "cdef0123456789abcdef0123456789"
+		x0 := shInst("x0", o.mdx, "alloc-a", v1alpha1.InstanceStarting)
+		x0.Annotations = map[string]string{apsJoined: string(o.old)}
+		st := metav1.NewTime(shT0.Add(-time.Hour))
+		x0.Status.Agent, x0.Status.StartInstructionTime = &v1alpha1.AgentRegistration{AgentInstanceID: agent}, &st
+		o.extra = []client.Object{x0}
+		f := o.fix(t)
+		if in, err := f.r.Backend.runningOn(ctx, f.alloc("alloc-a"), agent); err != nil || in != nil {
+			t.Errorf("today's alloc-a's agent is told to run %v (%v); x0 was instructed on the alloc-a it joined", in, err)
+		}
+	})
+	t.Run("an Instance's Allocation in the metrics (live, metrics.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		f := o.fix(t)
+		c := &instanceCollector{cache: f.c, backend: f.r.Backend, clock: f.r.Clock, started: func() time.Time { return shT0 }}
+		entries, err := c.live(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.name == "z0" && e.allocUID != "" {
+				t.Errorf("z0's series read the reports of Allocation %s, today's alloc-a; z0 joined %s", e.allocUID, o.old)
+			}
+		}
+	})
+	t.Run("a deployment's selection (selectionOfView, select.go)", func(t *testing.T) {
+		o := bnObjects(v1alpha1.InstanceReady)
+		v := deploymentView{key: rigNS + "/md-z", insts: []*v1alpha1.Instance{o.z0}, allocs: map[string]*v1alpha1.Allocation{"alloc-a": o.a}}
+		if a := selectionOfView(o.mdz, v).allocOf(o.z0); a != nil {
+			t.Errorf("the selection reads z0's Allocation as %s (%s)", a.Name, a.UID)
+		}
+	})
+}
+
+// TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheFairShareStep: the fair-share cap's step (fairShareStep), over
+// the cap by one, with a joined Instance z0 whose mark names an earlier Allocation of the name it gives, and the
+// Allocation of that name now another, with a share record (fairshare.go's three readers).
+func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheFairShareStep(t *testing.T) {
+	shared := func(a *v1alpha1.Allocation) { a.Annotations[shKey] = `[]` }
+	// keptWarm keeps step 1 off an Allocation, so a row reaches step 2 whatever step 1 reads of it.
+	keptWarm := func(a *v1alpha1.Allocation) { a.Annotations[v1alpha1.AnnotationKeptWarm] = "Operation ns/op-1" }
+	joined := func(in *v1alpha1.Instance, uid string) { in.Annotations[apsJoined] = uid }
+	t.Run("an empty Allocation of a deployment that releases for fair share (step 1)", func(t *testing.T) {
+		f := newFsFix()
+		f.md("a", true, v1alpha1.RetentionKeep)
+		shared(f.alloc("a-empty", "a", 1, fsNow.Add(-2*time.Hour)))
+		f.md("z", false, v1alpha1.RetentionKeep)
+		joined(f.inst("z0", "z", "a-empty", v1alpha1.InstanceReady, "", fsNow.Add(72*time.Hour)), "uid-earlier")
+		f.fill(8) // 1 + 8 = 9
+		if s := f.step(); s.kind != fsRelease || s.alloc == nil || s.alloc.Name != "a-empty" {
+			t.Errorf("step %v on %v, want the release of a-empty: z0 lives on the a-empty it joined, which is gone", s.kind, s.alloc)
+		}
+	})
+	t.Run("a ready replacement (step 2)", func(t *testing.T) {
+		f := newFsFix()
+		f.md("b", true, v1alpha1.RetentionKeep)
+		f.alloc("a-p", "b", 1, time.Time{})
+		f.inst("p", "b", "a-p", v1alpha1.InstanceReady, "", fsNow.Add(10*time.Hour+2*time.Hour+10*time.Minute))
+		r := f.alloc("a-p-r", "b", 1, time.Time{})
+		shared(r)
+		keptWarm(r)
+		joined(f.inst("p-r", "b", "a-p-r", v1alpha1.InstanceReady, "p", fsNow.Add(72*time.Hour)), "uid-earlier")
+		f.fill(7) // 2 + 7 = 9
+		if s := f.step(); s.kind == fsHandover {
+			t.Errorf("step 2 hands p over early to p-r, which serves on the a-p-r it joined, gone; want no step")
+		}
+	})
+	t.Run("the primary's own Allocation (step 2)", func(t *testing.T) {
+		f := newFsFix()
+		f.md("b", true, v1alpha1.RetentionKeep)
+		ap := f.alloc("a-p", "b", 1, time.Time{})
+		shared(ap)
+		keptWarm(ap)
+		joined(f.inst("p", "b", "a-p", v1alpha1.InstanceReady, "", fsNow.Add(10*time.Hour+2*time.Hour+10*time.Minute)), "uid-earlier")
+		f.alloc("a-p-r", "b", 1, time.Time{})
+		f.inst("p-r", "b", "a-p-r", v1alpha1.InstanceReady, "p", fsNow.Add(72*time.Hour))
+		f.fill(7)
+		if s := f.step(); s.kind == fsHandover {
+			t.Errorf("step 2 hands p over early from a-p, which p didn't join; want no step on it")
+		}
+	})
+}

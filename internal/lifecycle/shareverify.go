@@ -157,7 +157,7 @@ func judgeCap(data verificationData, v *agentapi.VerifyResult, share, injected s
 // declares a share: then why says so, and the gate records only, since a shared Instance is never judged against a
 // whole-GPU entry.
 func (p *pass) keyShare(in *v1alpha1.Instance, key *v1alpha1.ReferenceKey) (why string, err error) {
-	s, shared, err := shareOf(in, p.allocNamed(in.Spec.AllocationRef.Name))
+	s, shared, err := shareOf(in, p.allocFor(in))
 	switch {
 	case err != nil:
 		return "", err

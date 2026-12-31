@@ -47,7 +47,11 @@ func (b *planBuilder) shutdown(s shutdownPlan) {
 		}
 		needs, rule := instanceNeeds(effect, a, b.view(a, base), s.endsNow)
 		b.addInstance(in, a, effect, needs, rule)
-		instanceTaken[in.Spec.AllocationRef.Name] = true
+		// The Allocation it is on (allocOf binds it): a joined Instance of an earlier Allocation of the same name takes
+		// nothing from this one (HBEP-259, phase 1, The joined mark).
+		if a != nil {
+			instanceTaken[a.Name] = true
+		}
 	}
 	for _, name := range orderedKeys(p.allocs) {
 		a := p.allocs[name]

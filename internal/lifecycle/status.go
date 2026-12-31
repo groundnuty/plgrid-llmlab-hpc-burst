@@ -205,7 +205,7 @@ func (p *pass) updateMDStatus(next *v1alpha1.ModelDeployment) error {
 func (p *pass) measuredStartToReady() []v1alpha1.ClassStartToReady {
 	newest := map[v1alpha1.AcceleratorClass]v1alpha1.ClassStartToReady{}
 	for _, in := range p.insts {
-		a := p.allocNamed(in.Spec.AllocationRef.Name)
+		a := p.allocFor(in)
 		pv := p.pvOf(in.Labels)
 		if p.stale[in.UID] || in.Status.ReadyTime == nil || a == nil || a.Status.AtProvider.StartTime == nil || pv == nil || !pv.hasClass || !p.firstOnAllocation(in) {
 			continue

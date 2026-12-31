@@ -548,11 +548,12 @@ func (p *pass) pvOf(labels map[string]string) *providerView {
 	return p.pvByName[labels[v1alpha1.LabelProvider]]
 }
 
-// liveOn returns the Instances that are not ended on an Allocation.
+// liveOn returns the Instances that are not ended on an Allocation: on it as onNamed binds them, so a joined Instance
+// of an earlier Allocation of the same name isn't one of them (HBEP-259, phase 1, The joined mark).
 func (p *pass) liveOn(alloc string) []*v1alpha1.Instance {
 	var out []*v1alpha1.Instance
 	for _, in := range p.insts {
-		if in.Spec.AllocationRef.Name == alloc && !ended(in) {
+		if p.onNamed(in, alloc) && !ended(in) {
 			out = append(out, in)
 		}
 	}

@@ -209,9 +209,10 @@ func drainEndReason(in *v1alpha1.Instance) string {
 	return v1alpha1.ReasonDrained
 }
 
-// allocOf is the pass's Allocation of an Instance, or nil.
+// allocOf is the pass's Allocation of an Instance, or nil: the one it is on (allocFor; HBEP-259, phase 1, The joined
+// mark).
 func (p *pass) allocOf(in *v1alpha1.Instance) *v1alpha1.Allocation {
-	return p.allocNamed(in.Spec.AllocationRef.Name)
+	return p.allocFor(in)
 }
 
 // primaryCandidates are the Instances that count towards capacity, each member of a hedge apart (primaryCandidatesOf).
@@ -285,7 +286,8 @@ func (p *pass) allocationStillServes(in *v1alpha1.Instance) (bool, error) {
 	case err != nil:
 		return false, fmt.Errorf("read the Allocation of hedge winner %s: %w", in.Name, err)
 	}
-	return a.DeletionTimestamp.IsZero() && a.Status.AtProvider.Phase == v1alpha1.AllocationRunning, nil
+	// An Allocation of its name it isn't on (boundTo) is gone for it.
+	return boundTo(in, &a) && a.DeletionTimestamp.IsZero() && a.Status.AtProvider.Phase == v1alpha1.AllocationRunning, nil
 }
 
 // loseHedge takes one loser out of its resolved hedge (HBEP-7, Hedging (beta)): a pending one is cancelled, its

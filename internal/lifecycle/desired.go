@@ -112,7 +112,7 @@ func (b *Backend) runningOn(ctx context.Context, a *v1alpha1.Allocation, agentIn
 	}
 	for i := range list.Items {
 		in := &list.Items[i]
-		if in.Spec.AllocationRef.Name != a.Name || ended(in) || in.Status.Agent == nil || in.Status.StartInstructionTime == nil {
+		if !boundTo(in, a) || ended(in) || in.Status.Agent == nil || in.Status.StartInstructionTime == nil {
 			continue
 		}
 		if in.Status.Agent.AgentInstanceID == agentInstanceID {

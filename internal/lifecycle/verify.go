@@ -466,10 +466,13 @@ func (p *pass) becomeReady(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) er
 }
 
 // firstOnAllocation reports whether the Instance is the first created on its
-// Allocation: start-to-ready is measured only for it (HBEP-7, Handover).
+// Allocation: start-to-ready is measured only for it (HBEP-7, Handover). Two
+// Instances are on one Allocation when they name it and carry the same joined
+// mark (none, or the one Allocation's UID): a joined Instance of an earlier
+// Allocation of the same name was on another (HBEP-259, phase 1, The joined mark).
 func (p *pass) firstOnAllocation(in *v1alpha1.Instance) bool {
 	for _, o := range p.insts {
-		if o.UID != in.UID && o.Spec.AllocationRef.Name == in.Spec.AllocationRef.Name && o.CreationTimestamp.Before(&in.CreationTimestamp) {
+		if o.UID != in.UID && o.Spec.AllocationRef.Name == in.Spec.AllocationRef.Name && joinedOf(o) == joinedOf(in) && o.CreationTimestamp.Before(&in.CreationTimestamp) {
 			return false
 		}
 	}

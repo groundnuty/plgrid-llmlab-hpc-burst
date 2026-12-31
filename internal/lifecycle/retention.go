@@ -203,7 +203,7 @@ func (p *pass) opTargets(a *v1alpha1.Allocation) bool {
 				}
 			case v1alpha1.TargetKindInstance:
 				for _, in := range p.insts {
-					if in.UID == t.UID && in.Spec.AllocationRef.Name == a.Name {
+					if in.UID == t.UID && boundTo(in, a) {
 						return true
 					}
 				}

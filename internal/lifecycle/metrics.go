@@ -303,8 +303,12 @@ func (c *instanceCollector) live(ctx context.Context) ([]instanceEntry, error) {
 		if name := in.Spec.AllocationRef.Name; name != "" {
 			var a v1alpha1.Allocation
 			switch err := c.cache.Get(ctx, client.ObjectKey{Namespace: in.Namespace, Name: name}, &a); {
-			case err == nil:
+			case err == nil && boundTo(in, &a):
+				// The Allocation it is on: one of its name it isn't on (a joined Instance's earlier Allocation of the same
+				// name was another; HBEP-259, phase 1, The joined mark) is gone for it, and no report of its agent is its.
 				e.allocUID = a.UID
+			case err == nil:
+				// Not the one it is on: no Allocation, as for one that is gone.
 			case !apierrors.IsNotFound(err):
 				return nil, fmt.Errorf("get Allocation %s/%s: %w", in.Namespace, name, err)
 			}

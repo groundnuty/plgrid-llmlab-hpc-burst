@@ -399,7 +399,9 @@ func (b *Backend) instanceByUID(ctx context.Context, c agentapi.Caller, uid stri
 	}
 	for i := range list.Items {
 		in := &list.Items[i]
-		if string(in.UID) == uid && in.Spec.AllocationRef.Name == c.Allocation {
+		// On the caller's Allocation: by name, and, for a joined Instance, by the UID its mark names (HBEP-259, phase 1,
+		// The joined mark), so a joined Instance of an earlier Allocation of the same name is not.
+		if string(in.UID) == uid && in.Spec.AllocationRef.Name == c.Allocation && (joinedOf(in) == "" || string(joinedOf(in)) == c.AllocationUID) {
 			return in, nil
 		}
 	}
