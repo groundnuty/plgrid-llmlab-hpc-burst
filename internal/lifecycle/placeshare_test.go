@@ -254,37 +254,54 @@ func TestTheControllersShareRefusals(t *testing.T) {
 		partition func(*v1alpha1.PartitionProfile)
 		edit      func(*v1alpha1.ModelDeployment)
 		why       string // "" when it is placed
+		opts      []rigOption
+		group     bool // md-x's group Allocation exists first, md-y naming it is the deployment judged
 	}{
-		{"a partition with no gpuMemory", func(p *v1alpha1.PartitionProfile) { p.GPUMemory = nil }, nil, "gives no gpuMemory"},
-		{"a gpuMemory of 0", func(p *v1alpha1.PartitionProfile) { p.GPUMemory = ptrTo(resource.MustParse("0")) }, nil, "gives no gpuMemory"},
-		{"a share above 95% of gpuMemory", nil, func(md *v1alpha1.ModelDeployment) { md.Spec.Share.GPUMemory = resource.MustParse("77Gi") }, "minus a headroom of 5%"},
-		{"a share at exactly 95% of gpuMemory", nil, func(md *v1alpha1.ModelDeployment) { md.Spec.Share.GPUMemory = resource.MustParse("76Gi") }, ""},
-		{"spec.resources above the profile", nil, func(md *v1alpha1.ModelDeployment) { md.Spec.Resources = memShare(i32(32), "32Gi") }, "is above partition"},
+		{"a partition with no gpuMemory", func(p *v1alpha1.PartitionProfile) { p.GPUMemory = nil }, nil, "gives no gpuMemory", nil, false},
+		{"a gpuMemory of 0", func(p *v1alpha1.PartitionProfile) { p.GPUMemory = ptrTo(resource.MustParse("0")) }, nil, "gives no gpuMemory", nil, false},
+		{"a share above 95% of gpuMemory", nil, func(md *v1alpha1.ModelDeployment) { md.Spec.Share.GPUMemory = resource.MustParse("77Gi") }, "minus a headroom of 5%", nil, false},
+		{"a share at exactly 95% of gpuMemory", nil, func(md *v1alpha1.ModelDeployment) { md.Spec.Share.GPUMemory = resource.MustParse("76Gi") }, "", nil, false},
+		{"spec.resources above the profile", nil, func(md *v1alpha1.ModelDeployment) { md.Spec.Resources = memShare(i32(32), "32Gi") }, "is above partition", nil, false},
+		{name: "spec.resources above the job its QOS caps", why: "is above the job Provider", opts: []rigOption{
+			withProfile(func(s *v1alpha1.PlatformProfileSpec) {
+				s.QOS = []v1alpha1.QOSProfile{{Name: "example-capped", MaxCPUsPerJob: i32(2)}}
+			}),
+			withProviderQOS("example-capped")}},
+		{name: "no spec.resources, a group Allocation there", edit: func(md *v1alpha1.ModelDeployment) { md.Spec.Resources = nil }, why: "needs spec.resources", group: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var opts []rigOption
 			if tc.partition != nil {
 				opts = append(opts, withPartition(func(p *v1alpha1.PartitionProfile) { tc.partition(p) }))
 			}
-			rg := psRig(t, opts...)
-			md := psShared("md-x", "24Gi", "md-z")
+			rg := psRig(t, append(opts, tc.opts...)...)
+			judged, submitted := "md-x", 0
+			if tc.group {
+				rg.create(psShared("md-x", "24Gi", "md-y"))
+				psPlace(rg, "md-x")
+				judged = "md-y"
+			}
+			md := psShared(judged, "24Gi", "md-z", "md-x")
 			if tc.edit != nil {
 				tc.edit(md)
 			}
 			rg.create(md)
 			provisionSettle(rg)
-			c := provisionDegraded(rg, "md-x")
+			if tc.group {
+				submitted = 1 // md-x's own job
+			}
+			c := provisionDegraded(rg, judged)
 			if tc.why == "" {
-				if c.Reason == v1alpha1.ReasonSpecUnsupported || len(rg.allocations("md-x")) != 1 {
-					t.Fatalf("Degraded %s %q and %d Allocations, want it placed", c.Reason, c.Message, len(rg.allocations("md-x")))
+				if c.Reason == v1alpha1.ReasonSpecUnsupported || len(rg.allocations(judged)) != 1 {
+					t.Fatalf("Degraded %s %q and %d Allocations, want it placed", c.Reason, c.Message, len(rg.allocations(judged)))
 				}
 				return
 			}
 			if c.Status != metav1.ConditionTrue || c.Reason != v1alpha1.ReasonSpecUnsupported || !strings.Contains(c.Message, tc.why) {
 				t.Errorf("Degraded = %s/%s %q, want True/SpecUnsupported naming %q", c.Status, c.Reason, c.Message, tc.why)
 			}
-			if n := len(rg.instances("md-x")) + len(rg.allocations("md-x")) + rg.submissions(); n != 0 {
-				t.Errorf("%d Instances, Allocations and submissions, want none", n)
+			if n := len(rg.instances(judged)) + len(rg.allocations(judged)) + rg.submissions() - submitted; n != 0 {
+				t.Errorf("%d Instances, Allocations and submissions of %s, want none", n, judged)
 			}
 		})
 	}
@@ -530,6 +547,19 @@ func TestUnusableClaimsAreRemoved(t *testing.T) {
 			t.Errorf("%s's record holds %v after md-x's pass, want md-x's claim alone: a gone deployment's claim goes by any pass", alloc, got)
 		}
 	})
+	t.Run("the claim of a deployment that asks for no Instance, by any pass", func(t *testing.T) {
+		rg, alloc := setup(t)
+		md := psShared("md-y", "24Gi", "md-x")
+		md.Spec.Instances = 0
+		rg.create(md)
+		psAddClaim(rg, alloc, `{"deployment":"md-y","instance":"md-y-0009","gpuIndex":0,"gpuMemory":"24Gi","cpusPerGpu":4,"memPerGpu":"32Gi"}`)
+		if _, err := rg.r.Reconcile(rg.ctx, psRequest("md-x")); err != nil {
+			t.Fatalf("md-x's pass: %v", err)
+		}
+		if got := psClaims(t, psAlloc(rg, alloc)); len(got) != 1 || !strings.HasPrefix(got[0], "md-x/") {
+			t.Errorf("%s's record holds %v after md-x's pass, want md-x's claim alone: md-y asks for no Instance", alloc, got)
+		}
+	})
 	t.Run("a failed Instance's claim, never by another deployment's pass", func(t *testing.T) {
 		rg, alloc := setup(t)
 		md := psShared("md-y", "24Gi", "md-x")
@@ -556,7 +586,7 @@ func TestUnusableClaimsAreRemoved(t *testing.T) {
 // gate; Validation by the controller): md-z doesn't join md-x's Allocation, and places on its own, when that Allocation
 // carries a release cause, is marked kept warm, is being deleted, is one md-z may never place on again, is on a Provider
 // md-z doesn't allow, has no room for md-z's share within 95% of the GPU's memory or for its host share within the job's
-// request, or its job has started. At exactly 95% it joins.
+// request, or its job has started. At exactly 95% it joins, and so it does where its own Instance ended cleanly.
 func TestJoiningRefusesWhatTheRuleExcludes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -579,6 +609,10 @@ func TestJoiningRefusesWhatTheRuleExcludes(t *testing.T) {
 		}},
 		{name: "never back", edit: func(rg *rig, alloc string) {
 			psHandInstance(rg, "md-z-0000", "md-z", alloc, map[string]string{shEndedAlone: alloc}, psEndedFailed(rigStart))
+		}},
+		{name: "its own Instance ended cleanly there: it joins again", joins: true, edit: func(rg *rig, alloc string) {
+			et := metav1.NewTime(rigStart)
+			psHandInstance(rg, "md-z-0000", "md-z", alloc, nil, v1alpha1.InstanceStatus{Phase: v1alpha1.InstanceEnded, EndReason: v1alpha1.ReasonDrained, EndTime: &et})
 		}},
 		{name: "another Provider", edit: func(rg *rig, alloc string) {
 			psEdit(rg, alloc, func(a *v1alpha1.Allocation) { a.Labels[v1alpha1.LabelProvider] = "provider-other" })
@@ -792,6 +826,29 @@ func TestAJoinedInstanceNeverTakesTheNoRecordFallback(t *testing.T) {
 			t.Errorf("the other alloc-a was touched: cause %q, deleting %v, record %s", got.Annotations[apsReleaseCause], !got.DeletionTimestamp.IsZero(), got.Annotations[shKey])
 		}
 	})
+	t.Run("an older joined Instance of the same Allocation name doesn't take a live one's Allocation away", func(t *testing.T) {
+		mdx, mdz := shMD("md-x"), shMD("md-z")
+		a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationPending, "")
+		a.Annotations[apsShareable] = "true"
+		x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstancePending)
+		z0 := shInst("z0", mdz, "alloc-a", v1alpha1.InstanceEnded) // ended cleanly on an earlier alloc-a, gone since
+		z0.Annotations = map[string]string{apsJoined: "0d0e0f10-0000-4000-8000-0000000000cc"}
+		z1 := shInst("z1", mdz, "alloc-a", v1alpha1.InstancePending)
+		z1.Annotations = map[string]string{apsJoined: string(a.UID)}
+		a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", string(z1.UID)) + `]`
+		f := newShFix(t, nil, mdx, mdz, a, x1, z0, z1)
+		f.r.Config.sharing = true
+		if err := f.pass("md-z", shT0).instances(); err != nil {
+			t.Fatalf("md-z's pass: %v", err)
+		}
+		if got := f.inst("z1"); got.Status.Phase != v1alpha1.InstancePending {
+			t.Errorf("z1 is %q (reason %q), want it pending on the alloc-a it joined", got.Status.Phase, got.Status.EndReason)
+		}
+		var gone v1alpha1.Instance
+		if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: rigNS, Name: "z0"}, &gone); err == nil {
+			t.Errorf("z0 is still stored: the alloc-a it joined is gone, so its tombstone goes")
+		}
+	})
 	t.Run("a pending joined Instance whose Allocation is gone ends Drained, no Allocation made under its name", func(t *testing.T) {
 		rg := psRig(t)
 		rg.create(psShared("md-z", "24Gi", "md-x"))
@@ -890,11 +947,29 @@ func TestAnUnconfirmedInstanceIsConfirmedByTheNextPass(t *testing.T) {
 		if z1.Annotations[shEndedAlone] != "" || len(z1.Finalizers) != 0 {
 			t.Errorf("z1: ended-alone %q, finalizers %v; a refused confirm owes nothing", z1.Annotations[shEndedAlone], z1.Finalizers)
 		}
-		if got := claimUID(t, f); got != "" {
-			t.Errorf("z1's claim carries the uid %q, want none", got)
+		if got := strings.Join(psClaims(t, f.alloc("alloc-a")), ","); got != "md-x/x1" {
+			t.Errorf("alloc-a's record holds %s, want md-x's claim alone: z1's unconfirmed claim goes with its end", got)
 		}
 		if a := f.alloc("alloc-a"); a.Annotations[apsReleaseCause] != "" || !a.DeletionTimestamp.IsZero() {
 			t.Errorf("alloc-a: cause %q, deleting %v; a refused confirm releases nothing", a.Annotations[apsReleaseCause], !a.DeletionTimestamp.IsZero())
+		}
+	})
+	t.Run("on a failed Allocation the confirm is refused first: z1 ends Drained, not failed", func(t *testing.T) {
+		f := fixture(t)
+		a := f.alloc("alloc-a")
+		a.Status.AtProvider.Phase, a.Status.AtProvider.Reason = v1alpha1.AllocationFailed, "NODE_FAIL"
+		if err := f.c.Status().Update(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.pass("md-z", shT0).instances(); err != nil {
+			t.Fatalf("md-z's pass: %v", err)
+		}
+		z1 := f.inst("z1")
+		if z1.Status.EndReason != v1alpha1.ReasonDrained || z1.Annotations[shEndedAlone] != "" {
+			t.Errorf("z1 ended %q, ended-alone %q; want Drained and unmarked: an unconfirmed Instance's end is its refused confirm, owing nothing", z1.Status.EndReason, z1.Annotations[shEndedAlone])
+		}
+		if got := f.alloc("alloc-a"); got.Annotations[apsReleaseCause] != "" {
+			t.Errorf("alloc-a carries the release cause %q from z1's end; a refused confirm releases nothing", got.Annotations[apsReleaseCause])
 		}
 	})
 	t.Run("pending never instructs an Instance whose claim lacks its UID", func(t *testing.T) {
@@ -986,5 +1061,28 @@ func TestAShareableAllocationIsNeverKeptAfterAFailure(t *testing.T) {
 					!got.DeletionTimestamp.IsZero(), got.Annotations[apsReleaseCause], got.Annotations[kfLitKept])
 			}
 		})
+	}
+}
+
+// TestTheHeadroomIsComputedWithoutOverflow: shares fit a device when they sum to at most 95% of its memory, rounded down
+// to a byte (80Gi: 81,604,378,624 bytes); a sum too large for the product with 100 in 64 bits, a negative sum and a
+// device of no memory never fit.
+func TestTheHeadroomIsComputedWithoutOverflow(t *testing.T) {
+	const gi = int64(1) << 30
+	for _, tc := range []struct {
+		name     string
+		sum, mem int64
+		fits     bool
+	}{
+		{"exactly 95% of 80Gi", 81604378624, 80 * gi, true},
+		{"one byte over", 81604378625, 80 * gi, false},
+		{"76Gi of 80Gi", 76 * gi, 80 * gi, true},
+		{"a sum whose product with 100 overflows", int64(1) << 62, 80 * gi, false},
+		{"a negative sum", -1, 80 * gi, false},
+		{"a device of no memory", 1, 0, false},
+	} {
+		if got := withinHeadroom(tc.sum, tc.mem); got != tc.fits {
+			t.Errorf("%s: withinHeadroom(%d, %d) = %v, want %v", tc.name, tc.sum, tc.mem, got, tc.fits)
+		}
 	}
 }

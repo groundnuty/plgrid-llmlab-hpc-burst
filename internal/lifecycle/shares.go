@@ -62,6 +62,7 @@ func (p *pass) loadShares() error {
 	var names []string
 	asked := map[string]bool{}
 	marks := map[string]map[types.UID]bool{} // by Allocation name, the UIDs the joined Instances naming it carry
+	unmarked := map[string]bool{}            // the Allocation names an Instance without the mark names
 	for _, in := range p.insts {
 		n := in.Spec.AllocationRef.Name
 		if u := joinedOf(in); n != "" && u != "" {
@@ -69,6 +70,8 @@ func (p *pass) loadShares() error {
 				marks[n] = map[types.UID]bool{}
 			}
 			marks[n][u] = true
+		} else {
+			unmarked[n] = true
 		}
 		if n == "" || asked[n] || p.allocs[n] != nil {
 			continue
@@ -91,11 +94,11 @@ func (p *pass) loadShares() error {
 			}
 			continue // whether it carried a record is unknown: decided below, by whether any Allocation of the pass does
 		}
-		if len(marks[n]) > 0 && (!hasShareRecord(&a) || len(marks[n]) != 1 || !marks[n][a.UID]) {
-			continue // not the Allocation the joined Instance joined: gone for it, never an unshared one
-		}
 		if !hasShareRecord(&a) {
 			continue // not a shared Allocation: this deployment's Instance on it is read as today, with no Allocation
+		}
+		if !unmarked[n] && !marks[n][a.UID] {
+			continue // no joined Instance naming it joined this one: gone for each of them (allocFor), never unshared
 		}
 		if p.foreign == nil {
 			p.foreign = map[string]*v1alpha1.Allocation{}

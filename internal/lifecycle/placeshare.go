@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/deploymentspec"
 )
 
 // Placement of a share group's members (HBEP-259, phase 1, Placement: The group, Joining only before a job starts, The
@@ -75,6 +76,17 @@ func joinedOf(in *v1alpha1.Instance) types.UID {
 	return types.UID(in.Annotations[annotationJoined])
 }
 
+// allocFor is the pass's Allocation an Instance is on (allocNamed), read for that Instance (HBEP-259, phase 1, The joined
+// mark): for a joined Instance, an Allocation of its name with no share record, or with a UID other than its mark's, is
+// not the one it joined, so it is gone for it, never an unshared one. Without the mark it is allocNamed.
+func (p *pass) allocFor(in *v1alpha1.Instance) *v1alpha1.Allocation {
+	a := p.allocNamed(in.Spec.AllocationRef.Name)
+	if u := joinedOf(in); u != "" && a != nil && (a.UID != u || !hasShareRecord(a)) {
+		return nil
+	}
+	return a
+}
+
 // sharedSizingRefusal is the controller's refusal of a share on a Provider, against its partition (HBEP-259, phase 1,
 // Validation by the controller), a *unsupported for the sizing to record: sharing needs the partition's gpuMemory, a
 // share above that gpuMemory minus a headroom of 5% of it is refused alone, and a share needs spec.resources with both
@@ -96,9 +108,12 @@ func sharedSizingRefusal(pv *providerView, md *v1alpha1.ModelDeployment) error {
 }
 
 // withinHeadroom reports whether shares summing to sum bytes fit a device of gpuMemory bytes with a headroom of 5% of it
-// left: sum at most 95% of gpuMemory, in integers.
+// left: sum at most 95% of gpuMemory, in integers, as floor(gpuMemory x 95 / 100) computed without overflow.
 func withinHeadroom(sum, gpuMemory int64) bool {
-	return sum*100 <= gpuMemory*95
+	if sum < 0 || gpuMemory <= 0 {
+		return false
+	}
+	return sum <= gpuMemory/100*95+gpuMemory%100*95/100
 }
 
 // shareGroup is a deployment's share group as a placement reads it (HBEP-259, phase 1, Placement: The group).
@@ -280,11 +295,17 @@ func (p *pass) casRecord(a *v1alpha1.Allocation, what string, edit func(cur *v1a
 // deleted, carries a release cause or its job has started, or the claim is gone or confirmed for another Instance of
 // that name. On success the pass's view of the Allocation (*a) is the stored object.
 func (p *pass) confirm(in *v1alpha1.Instance, a *v1alpha1.Allocation) (refused string, err error) {
+	refused, _, err = p.confirmOn(in, a)
+	return refused, err
+}
+
+// confirmOn is confirm, also returning the Allocation as last read (nil once it is gone), which *a then holds.
+func (p *pass) confirmOn(in *v1alpha1.Instance, a *v1alpha1.Allocation) (refused string, stored *v1alpha1.Allocation, err error) {
 	if a == nil {
-		return "its Allocation is gone", nil
+		return "its Allocation is gone", nil, nil
 	}
 	deployment := p.key.Name
-	stored, _, err := p.casRecord(a, "confirm Instance "+in.Name, func(cur *v1alpha1.Allocation, entries []v1alpha1.ShareEntry) ([]v1alpha1.ShareEntry, bool, error) {
+	stored, _, err = p.casRecord(a, "confirm Instance "+in.Name, func(cur *v1alpha1.Allocation, entries []v1alpha1.ShareEntry) ([]v1alpha1.ShareEntry, bool, error) {
 		i := claimIndex(entries, deployment, in.Name)
 		if i >= 0 && entries[i].UID == in.UID {
 			refused = ""
@@ -299,14 +320,12 @@ func (p *pass) confirm(in *v1alpha1.Instance, a *v1alpha1.Allocation) (refused s
 	})
 	switch {
 	case err != nil:
-		return "", err
+		return "", nil, err
 	case stored == nil:
-		return fmt.Sprintf("its Allocation %s is gone", a.Name), nil
+		return fmt.Sprintf("its Allocation %s is gone", a.Name), nil, nil
 	}
-	if refused == "" {
-		*a = *stored
-	}
-	return refused, nil
+	*a = *stored
+	return refused, a, nil
 }
 
 // confirmRefusal is why a confirm is refused on the Allocation as read (HBEP-259, phase 1, The share record: The confirm:
@@ -351,19 +370,22 @@ func (p *pass) unconfirmed(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bo
 }
 
 // resumeConfirm is the resume rule (HBEP-259, phase 1, The confirm): a pending Instance of this deployment joined to a
-// group Allocation whose claim lacks its UID is confirmed before it can be instructed. A conflict is retried on a fresh
+// group Allocation whose claim lacks its UID is confirmed before it can be instructed, and before anything else of the
+// pass acts on it (instance), so a refusal is never taken for the Instance's failure. A conflict is retried on a fresh
 // read (casRecord), and one that persists fails the pass; a refusal ends the Instance Drained, owing nothing: no release
-// (nothing failed), so no ended-alone mark, no failure streak and no hold, and its claim goes with the Allocation or is
-// removed by its deployment's next pass (its tombstone, endAlone). It reports whether the Instance ended.
+// (nothing failed), so no ended-alone mark, no failure streak and no hold. The end is made with the Allocation as the
+// pass read it, with the other deployments' Instances on it (loadShares), so its claim goes with the end (endAlone), or
+// with the Allocation when it is being deleted. It reports whether the Instance ended.
 func (p *pass) resumeConfirm(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) (bool, error) {
 	if !p.unconfirmed(in, alloc) {
 		return false, nil
 	}
-	refused, err := p.confirm(in, alloc)
+	name := alloc.Name
+	refused, stored, err := p.confirmOn(in, alloc)
 	if err != nil || refused == "" {
 		return false, err
 	}
-	return true, p.end(in, nil, v1alpha1.ReasonDrained, fmt.Sprintf("its placement on Allocation %s was not confirmed: %s", alloc.Name, refused), false)
+	return true, p.end(in, stored, v1alpha1.ReasonDrained, fmt.Sprintf("its placement on Allocation %s was not confirmed: %s", name, refused), false)
 }
 
 // endJoinedWithoutAllocation ends a joined Instance whose Allocation is gone (HBEP-259, phase 1, The joined mark): no
@@ -472,10 +494,13 @@ func (p *pass) placeInGroup(g shareGroup, pred *v1alpha1.Instance, o placeOpts) 
 	if err != nil {
 		return stepStopped, err
 	}
-	mine := p.claimFor(name, "")
 	for _, a := range kept {
 		pv, t := p.joinTarget(a, o)
-		if t == nil || p.noRoom(a, pv, t, on[a.Name], g, mine) != "" {
+		if t == nil {
+			continue
+		}
+		mine := p.claimFor(name, "") // only once the sizing passed, which checks spec.resources (sharedSizingRefusal)
+		if p.noRoom(a, pv, t, on[a.Name], g, mine) != "" {
 			continue
 		}
 		claimed, wrote, err := p.claimOn(a, pv, t, on[a.Name], g, mine)
@@ -527,7 +552,7 @@ func joinRefusal(a *v1alpha1.Allocation) string {
 // noRoom is why the Allocation has no room for this deployment's claim mine, "" when it has (HBEP-259, phase 1, Placement:
 // The group and Joining only before a job starts; Validation by the controller): joinRefusal; this deployment may never
 // place on it again (neverBack); its job's request doesn't fit this deployment's sizing; this deployment is on it
-// already (its creator, a claim or an Instance); a deployment on it (its creator, a claim or an Instance) isn't in the
+// already (its creator, a claim or a live Instance); a deployment on it (its creator, a claim or an Instance) isn't in the
 // group, which is read as a clique; the shares on mine's device, with mine, sum to more than the partition's gpuMemory
 // minus a headroom of 5% of it; or the claims' host shares, with mine, sum to more than the job's request.
 func (p *pass) noRoom(a *v1alpha1.Allocation, pv *providerView, t *placeTarget, onA []*v1alpha1.Instance, g shareGroup, mine v1alpha1.ShareEntry) string {
@@ -549,7 +574,9 @@ func (p *pass) noRoom(a *v1alpha1.Allocation, pv *providerView, t *placeTarget, 
 		on[ref.Name] = true
 	}
 	for _, in := range onA {
-		if d, ok := controllerDeployment(in); ok {
+		// Another deployment's Instance, live or ended, makes it a deployment on the Allocation (Who sees whom); this
+		// deployment's own ended Instance doesn't keep it off: only never-back does, for one that failed there.
+		if d, ok := controllerDeployment(in); ok && (d != p.key.Name || !ended(in)) {
 			on[d] = true
 		}
 	}
@@ -662,16 +689,16 @@ func (p *pass) cleanClaims(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, g s
 		if err != nil {
 			return nil, err
 		}
-		gone[e.Deployment] = md == nil || !md.DeletionTimestamp.IsZero()
+		gone[e.Deployment] = wantsNone(md, p.now)
 	}
 	return p.removeUnusable(a, onA, gone)
 }
 
 // cleanRecords is "An entry goes" on every pass, behind the switch (HBEP-259, phase 1, The share record: "any pass
-// removes an entry whose deployment is gone or being deleted"): from each share record the pass read with the Instances
-// on it and its deployments (p.shares, loadShares), it removes the claims that can no longer be used (removeUnusable),
-// with no read beyond loadShares'. This deployment's own claims count as a gone deployment's while it is gone or being
-// deleted.
+// removes an entry whose deployment is gone or being deleted, or no longer wants that Instance"): from each share record
+// the pass read with the Instances on it and its deployments (p.shares, loadShares), it removes the claims that can no
+// longer be used (removeUnusable), with no read beyond loadShares'. This deployment's own claims count as such a
+// deployment's while it wants no Instance (wantsNone).
 func (p *pass) cleanRecords() error {
 	if len(p.shares) == 0 || !p.r.Config.sharing {
 		return nil
@@ -681,9 +708,9 @@ func (p *pass) cleanRecords() error {
 		if a == nil {
 			continue
 		}
-		gone := map[string]bool{p.key.Name: p.md == nil || !p.md.DeletionTimestamp.IsZero()}
+		gone := map[string]bool{p.key.Name: wantsNone(p.md, p.now)}
 		for d, md := range p.shares[name].mds {
-			gone[d] = md == nil || !md.DeletionTimestamp.IsZero()
+			gone[d] = wantsNone(md, p.now)
 		}
 		stored, err := p.removeUnusable(a, p.instsOn(name), gone)
 		if err != nil {
@@ -696,10 +723,18 @@ func (p *pass) cleanRecords() error {
 	return nil
 }
 
+// wantsNone reports whether a deployment wants no Instance (HBEP-259, phase 1, An entry goes: "whose deployment is gone or
+// being deleted, or no longer wants that Instance"): it is gone, being deleted, managed, ended or past its end time, or
+// asks for no Instance (deploymentspec.ShutsDown).
+func wantsNone(md *v1alpha1.ModelDeployment, now time.Time) bool {
+	down, _ := deploymentspec.ShutsDown(md, now)
+	return down
+}
+
 // removeUnusable removes from the Allocation's share record, by compare-and-swap, the claims that can no longer be used
 // (claimUnusable): this deployment's unconfirmed claim with no Instance once the Allocation's job has started or it
-// carries a release cause, its confirmed claim whose Instance is gone (spent), and a claim of a deployment that is gone or
-// being deleted (gone) whose Instance is gone or ended cleanly: a failed Instance's claim goes only by its own
+// carries a release cause, its confirmed claim whose Instance is gone (spent), and a claim of a deployment that wants no
+// Instance (gone; wantsNone) whose Instance is gone or ended cleanly: a failed Instance's claim goes only by its own
 // deployment's pass (endAlone), and a live one's when it ends. Nothing is written on an Allocation being deleted: its
 // claims go with it. It returns the Allocation as stored, nil once it is gone.
 func (p *pass) removeUnusable(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, gone map[string]bool) (*v1alpha1.Allocation, error) {

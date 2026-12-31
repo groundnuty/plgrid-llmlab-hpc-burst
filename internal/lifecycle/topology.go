@@ -255,7 +255,21 @@ func jobSizing(pv *providerView, perWorker, workers int32, md *v1alpha1.ModelDep
 	if err := sharedSizingRefusal(pv, md); err != nil {
 		return v1alpha1.BatchParameters{}, err
 	}
-	return partitionSizingHost(pv, perWorker, workers, md.Spec.LeaseLimit, md.Spec.Resources, false)
+	params, err := partitionSizingHost(pv, perWorker, workers, md.Spec.LeaseLimit, md.Spec.Resources, false)
+	if err != nil {
+		return params, err
+	}
+	// Its own host share must fit the job it would create, the profile's values capped by the QOS (HBEP-259, phase 1,
+	// Validation by the controller: the members' spec.resources sum to at most what the job requests), so an Instance is
+	// never given less than it declared.
+	r, gpus := md.Spec.Resources, int64(perWorker)*int64(workers)
+	mem := r.MemPerGPU.DeepCopy()
+	mem.Mul(gpus)
+	if int64(*r.CPUsPerGPU)*gpus > int64(params.CPUsPerTask) || mem.Cmp(params.Memory) > 0 {
+		return v1alpha1.BatchParameters{}, refuse("spec.resources (%d CPUs and %s per GPU) is above the job Provider %s would submit, %d CPUs and %s, the profile's values capped by the QOS (HBEP-259, phase 1, Validation by the controller)",
+			*r.CPUsPerGPU, r.MemPerGPU.String(), pv.name, params.CPUsPerTask, params.Memory.String())
+	}
+	return params, nil
 }
 
 // partitionSizingHost is partitionSizingShare's body. lowers says whether the host share lowers the request; either way

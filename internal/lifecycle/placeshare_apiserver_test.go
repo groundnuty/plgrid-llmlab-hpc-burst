@@ -475,16 +475,26 @@ func TestSharingCompareAndSwapOnARealAPIServer(t *testing.T) {
 				read := e.get(ns) // both passes read alloc-a here, before either claims
 				yp := e.mustPass(admin, ns, "md-y")
 				var updates, conflicts atomic.Int32
-				zc := interceptor.NewClient(admin, interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-					err := c.Update(ctx, obj, opts...)
+				count := func(obj client.Object, err error) {
 					if _, ok := obj.(*v1alpha1.Allocation); ok {
 						updates.Add(1)
 						if apierrors.IsConflict(err) {
 							conflicts.Add(1)
 						}
 					}
-					return err
-				}})
+				}
+				zc := interceptor.NewClient(admin, interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						err := c.Update(ctx, obj, opts...)
+						count(obj, err)
+						return err
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						err := c.Patch(ctx, obj, patch, opts...)
+						count(obj, err)
+						return err
+					},
+				})
 				zp, err := e.pass(zc, ns, "md-z")
 				if err != nil {
 					t.Fatal(err)
@@ -496,9 +506,6 @@ func TestSharingCompareAndSwapOnARealAPIServer(t *testing.T) {
 				if err != nil {
 					t.Fatalf("md-z's claim: %v", err)
 				}
-				if conflicts.Load() != 1 {
-					t.Fatalf("md-z's claim met %d conflicts in %d writes, want exactly 1: the race did not happen", conflicts.Load(), updates.Load())
-				}
 				var names []string
 				for _, c := range e.record(ns) {
 					names = append(names, c.Instance+"="+c.GPUMemory)
@@ -509,6 +516,9 @@ func TestSharingCompareAndSwapOnARealAPIServer(t *testing.T) {
 				}
 				if wrote != row.room || strings.Join(names, ",") != want {
 					t.Errorf("md-z's claim wrote %v; alloc-a's record holds %v, want %s", wrote, names, want)
+				}
+				if conflicts.Load() != 1 {
+					t.Errorf("md-z's claim met %d conflicts in %d writes, want exactly 1: the race did not happen", conflicts.Load(), updates.Load())
 				}
 			})
 		}

@@ -29,7 +29,7 @@ func (p *pass) instances() error {
 }
 
 func (p *pass) instance(in *v1alpha1.Instance) error {
-	alloc := p.allocNamed(in.Spec.AllocationRef.Name)
+	alloc := p.allocFor(in)
 	if ended(in) {
 		return p.tombstone(in, alloc)
 	}
@@ -52,6 +52,12 @@ func (p *pass) instance(in *v1alpha1.Instance) error {
 		}
 		return p.end(in, nil, v1alpha1.ReasonAllocationLost, "its Allocation no longer exists", true)
 	}
+	// The resume rule, before anything else acts on it: a joined Instance whose claim lacks its UID is confirmed before
+	// it can be instructed, or ends Drained, owing nothing, whatever its Allocation's state (HBEP-259, phase 1, The
+	// confirm; placeshare.go). Nothing without the switch and the joined mark.
+	if done, err := p.resumeConfirm(in, alloc); done || err != nil {
+		return err
+	}
 	if err := p.copyLeaseEnd(in, alloc); err != nil {
 		return err
 	}
@@ -62,11 +68,6 @@ func (p *pass) instance(in *v1alpha1.Instance) error {
 		return p.shutdownInstance(in, alloc)
 	}
 	if acted, err := p.resumeHoldEnd(in, alloc); acted || err != nil {
-		return err
-	}
-	// The resume rule: a joined Instance whose claim lacks its UID is confirmed before it can be instructed, or ends
-	// Drained (HBEP-259, phase 1, The confirm; placeshare.go). Nothing without the switch and the joined mark.
-	if done, err := p.resumeConfirm(in, alloc); done || err != nil {
 		return err
 	}
 	switch in.Status.Phase {
