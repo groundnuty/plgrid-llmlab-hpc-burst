@@ -545,3 +545,17 @@ func TestAnOverflowedDeviceStaysJudgedAsItWas(t *testing.T) {
 		t.Errorf("x1, the first claim, ended %q", got.Status.EndReason)
 	}
 }
+
+// TestTheBackendListsOnlyTheClaimsTheJobHolds (HBEP-259, phase 1, When the job doesn't fit what was claimed): before any
+// pass has ended z1, the Backend already lists x1 alone when the registered device, 40,960 MiB, can't hold both claims'
+// 48Gi: every claim but the first is not held.
+func TestTheBackendListsOnlyTheClaimsTheJobHolds(t *testing.T) {
+	o := sfObjects(0, 0)
+	sfInstructed(o.x1, sfAgent)
+	sfInstructed(o.z1, sfAgent)
+	f := o.fix(t)
+	sfRegister(t, f, o.caller(sfAgent), true, agentapi.GPU{Index: 0, Name: "NVIDIA A100-PCIE-40GB", MemoryMiB: 40960})
+	if got := sfListed(sfDesired(t, f, o.caller(sfAgent)), o.names()); strings.Join(got, ",") != "x1@0/24Gi" {
+		t.Errorf("the list is %v, want x1@0/24Gi alone: z1's claim doesn't fit the registered device", got)
+	}
+}
