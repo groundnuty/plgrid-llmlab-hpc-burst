@@ -359,22 +359,31 @@ func dropsConfirmed(entries, next []v1alpha1.ShareEntry) bool {
 // second record of it, which could name another claim as held. Nothing is read or written for an Allocation that isn't
 // shareable, or whose registered devices hold its claims.
 //
-// It reports whether the claims may leave (removable). While a shareable Allocation's job has started and its agent has
-// no registration with this controller (registrations are in memory: after a controller restart, until the agent
-// registers again), whether a device overflowed can't be judged, so a confirmed claim leaves the record only when no
-// other confirmed claim stays in next, the record without the claims leaving: otherwise the claim held when the device
-// overflowed could leave unrecorded, and the agent, registering again, would be sent the next claim, never held, whose
-// image it would build while the leaving Instance's engine is still loaded (HBEP-259, phase 1, A restage that needs a
-// build: "loaded" includes an engine being stopped). The agent's registration enqueues every deployment on the
-// Allocation (Backend.Register), whose passes then judge, record and remove. Before the job starts nothing is listed,
-// so nothing waits.
-func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries, next []v1alpha1.ShareEntry) (removable bool, err error) {
+// It reports whether the claims may leave (removable). While a shareable Allocation's job runs and its agent has no
+// registration with this controller (registrations are in memory: after a controller restart, until the agent registers
+// again), whether a device overflowed can't be judged, so a confirmed claim leaves the record only when no confirmed
+// claim that stays in next, the record without the claims leaving, names a live Instance on the Allocation (onA, the
+// Instances on it): otherwise the claim held when the device overflowed could leave unrecorded, and the agent,
+// registering again, would be sent the next claim, never held, whose image it would build while the leaving Instance's
+// engine is still loaded (HBEP-259, phase 1, A restage that needs a build: "loaded" includes an engine being stopped).
+// The agent's registration enqueues every deployment on the Allocation (Backend.Register), whose passes then judge,
+// record and remove. Nothing waits before the job runs or once it has ended (nothing is listed then), nor when every
+// claim that stays names an ended Instance or none (the Backend lists only live Instances).
+func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries, next []v1alpha1.ShareEntry, onA []*v1alpha1.Instance) (removable bool, err error) {
 	if !shareable(a) {
 		return true, nil
 	}
 	regs := p.r.Backend.registrations(a.UID)
 	if len(regs) == 0 {
-		return notYetRunning(a) || len(confirmedClaims(next)) == 0, nil
+		if a.Status.AtProvider.Phase != v1alpha1.AllocationRunning {
+			return true, nil
+		}
+		for _, e := range confirmedClaims(next) {
+			if slices.ContainsFunc(onA, func(in *v1alpha1.Instance) bool { return claimsInstance(in, e, a) && !ended(in) }) {
+				return false, nil
+			}
+		}
+		return true, nil
 	}
 	claims := confirmedClaims(entries)
 	misfits := judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))

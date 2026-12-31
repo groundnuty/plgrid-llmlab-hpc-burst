@@ -855,7 +855,7 @@ func (p *pass) removeUnusable(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, 
 		// first, judged on the record this write replaces; with the job's agent not registered with this controller, the
 		// confirmed claims stay until it is, and only the unconfirmed ones go.
 		if dropsConfirmed(entries, kept) {
-			removable, err := p.recordOverflow(cur, entries, kept)
+			removable, err := p.recordOverflow(cur, entries, kept, onA)
 			if err != nil {
 				return nil, false, err
 			}

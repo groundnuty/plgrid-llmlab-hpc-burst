@@ -85,3 +85,39 @@ func TestAClaimWaitsForTheAgentAfterAControllerRestart(t *testing.T) {
 		})
 	}
 }
+
+// TestAClaimLeavesAtOnceWhenNothingCanBeListedLate: with no registration (a controller just restarted), x1's claim
+// waits only while alloc-a's job runs and a confirmed claim that stays names a live Instance, since only then could the
+// agent be sent that claim later. Once the job has ended, or with z1, the claim that stays, ended too, x1's end removes
+// its claim at once: nothing is held waiting for an agent that may never register again.
+func TestAClaimLeavesAtOnceWhenNothingCanBeListedLate(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		phase v1alpha1.AllocationPhase
+		z1    v1alpha1.InstancePhase
+	}{
+		{"the job has ended", v1alpha1.AllocationEnded, v1alpha1.InstanceStarting},
+		{"the claim that stays names an ended Instance", v1alpha1.AllocationRunning, v1alpha1.InstanceEnded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := sfObjects(0, 0)
+			o.mdz.Spec.Share = &v1alpha1.GPUShare{GPUMemory: resource.MustParse("24Gi"), With: []string{"md-x"}}
+			o.mdz.Spec.Resources = memShare(i32(4), "32Gi")
+			sfInstructed(o.x1, sfAgent)
+			sfInstructed(o.z1, sfAgent)
+			et := metav1.NewTime(shT0.Add(-30 * time.Second))
+			o.x1.Status.Phase, o.x1.Status.EndReason, o.x1.Status.EndTime = v1alpha1.InstanceEnded, v1alpha1.ReasonDrained, &et
+			if tc.z1 == v1alpha1.InstanceEnded {
+				o.z1.Status.Phase, o.z1.Status.EndReason, o.z1.Status.EndTime = v1alpha1.InstanceEnded, v1alpha1.ReasonDrained, &et
+			}
+			o.a.Status.AtProvider.Phase = tc.phase
+			f := soFix(t, &soWrites{}, o.mdx, o.mdz, o.a, o.x1, o.z1, o.id)
+			if err := f.pass("md-x", shT0).instances(); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(psClaims(t, f.alloc("alloc-a")), ","); got != "md-z/z1" {
+				t.Errorf("the record holds %q, want md-z/z1: x1's claim leaves at once, nothing could be listed late", got)
+			}
+		})
+	}
+}
