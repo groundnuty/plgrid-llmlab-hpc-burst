@@ -175,6 +175,8 @@ func (p *pass) provisionWith(pred *v1alpha1.Instance, o placeOpts) (bool, error)
 		}
 		unlock := p.r.groupLocks.lock(g.key)
 		defer unlock()
+		p.placingGroup = &g // a joint replacement claims room for its members within this group (jointClaims)
+		defer func() { p.placingGroup = nil }()
 		if res, err := p.placeInGroup(g, pred, o); res != stepPassed || err != nil {
 			return res == stepPlaced, err
 		}

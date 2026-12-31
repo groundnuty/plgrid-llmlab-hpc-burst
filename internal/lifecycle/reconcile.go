@@ -182,8 +182,11 @@ type pass struct {
 	// name, with the refusal.
 	sizingRefused map[string]string
 	// shareRefusals are the namespace's share refusal records, read only for a deployment that places as a share group's
-	// member (loadShareRefusals; sharefit.go).
+	// member or a pass holding a shareable Allocation (loadShareRefusals; sharefit.go).
 	shareRefusals []shareRefusal
+	// placingGroup is the share group whose lock this pass's placement holds (provisionWith), nil outside it: a joint
+	// replacement's create request claims room for its members only within it (jointClaims).
+	placingGroup *shareGroup
 	// hostShareRefused names the Providers of sizingRefused that refused only the deployment's host share
 	// (hostshare.go): an unsupported spec only when no allowed Provider's partition fits it (noProvider).
 	hostShareRefused map[string]bool

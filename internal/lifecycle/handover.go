@@ -299,6 +299,14 @@ func (p *pass) replacements() error {
 		repl := p.replacementOf(in)
 		if repl == nil {
 			t := replacementTime(ds, a.Status.AtProvider.StartTime.Time, p.planningWaits(pv), s2r, pv.settings.handoverMargin)
+			// On a shared Allocation, the joint replacement is due at the earliest of its members' times (HBEP-259,
+			// phase 1, Handover; jointreplacement.go). Nothing more is read for any other Allocation.
+			if hasShareRecord(a) {
+				var err error
+				if t, err = p.jointTime(a, pv, t); err != nil {
+					return err
+				}
+			}
 			if p.now.Before(t) {
 				p.at(t)
 			} else {

@@ -252,12 +252,18 @@ func (p *pass) claimFor(name string, uid types.UID) v1alpha1.ShareEntry {
 // markShareable adds, to an Allocation about to be created for a member, the shareable mark and the share record with
 // the creator's claim, already confirmed with its Instance's UID (HBEP-259, phase 1, The share record: a claim; The agent:
 // Shareable): both in the create request, so no reader ever sees the Allocation without them, and no release can be
-// decided before them.
+// decided before them. A joint replacement's carries, after it, an unconfirmed claim for each other member that will
+// need a replacement (jointClaims; HBEP-259, phase 1, Handover).
 func (p *pass) markShareable(a *v1alpha1.Allocation, creator *v1alpha1.Instance) error {
 	if creator.UID == "" {
 		return fmt.Errorf("Instance %s has no UID yet, so its claim on Allocation %s can't be confirmed", creator.Name, a.Name)
 	}
-	v, err := v1alpha1.EncodeShares([]v1alpha1.ShareEntry{p.claimFor(creator.Name, creator.UID)})
+	claims := []v1alpha1.ShareEntry{p.claimFor(creator.Name, creator.UID)}
+	members, err := p.jointClaims(creator, a, claims[0])
+	if err != nil {
+		return err
+	}
+	v, err := v1alpha1.EncodeShares(append(claims, members...))
 	if err != nil {
 		return err
 	}
