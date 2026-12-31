@@ -690,3 +690,37 @@ func TestAListedInstancesWarmUpIsJudgedAtItsShare(t *testing.T) {
 		t.Errorf("z1's recorded throughput is %+v; want it at 512 sessions, its share, not its workload's 1024", z1.Status.Throughput)
 	}
 }
+
+// TestAListedInstancesGateIsKeyedAtItsShare (HBEP-259, phase 1, The agent: Several Instances, as ruled: the warm-up "is
+// judged at it"): z1's warm-up ran its share, 512 concurrent requests, and the profile holds one entry for its ID, its
+// share 24Gi, its device's co-tenancy 2 and 512 sessions, which its 3.7 ms per output token passes. The gate keys z1 at
+// 512 sessions and passes it; keyed at its workload's 1024 it would find the round's shape differ and only record.
+func TestAListedInstancesGateIsKeyedAtItsShare(t *testing.T) {
+	var vr *appsv1.ControllerRevision
+	c := newCtFix(t, func(o *sfObjs) {
+		vr = sfWarmingUp(o)
+		o.z1.Spec.DeploymentID = ctID
+		o.z1.Spec.Launch.MaxNumSeqs = 16
+	})
+	if err := c.c.Create(context.Background(), vr); err != nil {
+		t.Fatal(err)
+	}
+	round := func(n int32) agentapi.WarmUpRound {
+		r := agentapi.WarmUpRound{Round: n}
+		for range 512 {
+			r.Requests = append(r.Requests, agentapi.RequestTiming{Shape: agentapi.ShapeConcurrent,
+				TimeToFirstToken: agentapi.Duration(100 * time.Millisecond), Total: agentapi.Duration(2 * time.Second), OutputTokens: 512})
+		}
+		return r
+	}
+	c.report(agentapi.InstanceReport{UID: string(c.o.x1.UID)}, agentapi.InstanceReport{UID: string(c.o.z1.UID),
+		Checks: &agentapi.CheckResults{VerificationGeneration: 1, WarmUp: &agentapi.WarmUpResult{Rounds: []agentapi.WarmUpRound{round(1), round(2)}, Done: true}}})
+	share, coTenancy := v1alpha1.ShareQuantity("24Gi"), int32(2)
+	pv := ctPV(2)
+	pv.profile = gateProfile(gateFixtureEntry(v1alpha1.ReferenceKey{DeploymentID: ctID[:12], CapacityFlags: gateFlags("max-num-seqs", "16"),
+		Sessions: 512, ContextTokens: 4096, OutputTokens: 512, Share: &share, CoTenancy: &coTenancy}))
+	c.passOf("md-z", pv)
+	if g := c.inst("z1").Status.Gate; g == nil || g.Verdict != v1alpha1.GatePassed {
+		t.Errorf("z1's gate is %+v; want Passed against the entry of 512 sessions, the share its warm-up ran", g)
+	}
+}

@@ -438,3 +438,32 @@ func TestALadderWithNoCoTenantCrashHoldsAsBefore(t *testing.T) {
 		t.Errorf("a ladder with no CoTenantCrash restart is exempt from the hold; want it judged as before (spent, held)")
 	}
 }
+
+// TestTheExemptionReplaysTheLadderAsItClimbed (HBEP-259, phase 1, Crashes are correlated, as ruled on D2's delta): the
+// ladder judged without the co-tenant's crash keeps every restart that was not one on the rung it was forced to. With one
+// attempt a rung: a throughput gate's retry after the worker rung was spent stays a worker restart, so the whole-Instance
+// rung is not spent and the end holds nothing; and a whole-Instance restart that the spent router rung forced stays on
+// the whole Instance's rung, so a forced whole-Instance failure spends it and the end holds.
+func TestTheExemptionReplaysTheLadderAsItClimbed(t *testing.T) {
+	w0 := v1alpha1.WorkerName(0)
+	t.Run("a throughput gate's retry after the worker rung is spent stays a worker restart", func(t *testing.T) {
+		recent := []v1alpha1.InstanceRestart{
+			{Part: w0, Generation: 1, Signal: "CoTenantCrash"},
+			{Part: v1alpha1.PartInstance, Generation: 1, Signal: v1alpha1.ReasonPartExited},
+			{Part: w0, Generation: 2, Signal: "ThroughputMissed"},
+		}
+		if !coTenantExempt(recent, "", w0, 1) {
+			t.Errorf("the ladder reads as spent without the co-tenant's crash; its whole-Instance restart would have been a worker restart, and the gate's retry is one")
+		}
+	})
+	t.Run("a whole-Instance restart the spent router rung forced stays forced", func(t *testing.T) {
+		recent := []v1alpha1.InstanceRestart{
+			{Part: v1alpha1.PartRouter, Generation: 1, Signal: v1alpha1.ReasonProbeFailing},
+			{Part: v1alpha1.PartInstance, Generation: 1, Signal: v1alpha1.ReasonProbeFailing},
+			{Part: w0, Generation: 1, Signal: "CoTenantCrash"},
+		}
+		if coTenantExempt(recent, v1alpha1.PartInstance, w0, 1) {
+			t.Errorf("a forced whole-Instance failure is exempt; the router-forced whole-Instance restart spent that rung without the co-tenant's crash")
+		}
+	})
+}

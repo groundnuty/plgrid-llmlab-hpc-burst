@@ -21,6 +21,7 @@ import (
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
+	pfake "github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/provider/fake"
 )
 
 // bnObjs is the fixture: md-x created alloc-a (Running, shareable, its record x1's and z1's confirmed claims); md-z's z1
@@ -508,4 +509,39 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheShutdownPlan(t *testin
 	if got == nil || got.Effect != v1alpha1.PlanEffectKeep || !got.NeedsApproval {
 		t.Errorf("alloc-a's target is %+v; want Keep needing approval: the plan takes no Instance on it, z0 being on the Allocation it joined", got)
 	}
+}
+
+// TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheOverlapCheck: the no-overlap check (decideOverlap,
+// nooverlap.go) on a Provider whose one submit slot the primary's job holds, so its replacement can't go beside it. An
+// Instance whose joined mark names an earlier Allocation of the primary's Allocation's name is not on it: as a primary
+// it has no Allocation here and is judged beside, never blocked by the slot of an Allocation it isn't on; and as the
+// primary's replacement it holds no slot of that name, so the primary is still blocked.
+func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheOverlapCheck(t *testing.T) {
+	setup := func(t *testing.T) (*rig, *v1alpha1.Instance) {
+		rg := noOverlapRig(t, oneSlotOpts(withBatchConfig(func(c *pfake.Config) { c.MaxSubmitPerUser, c.MaxGPUsPerUser = 1, 1 }))...)
+		p0 := noOverlapStart(rg)
+		p := rg.passOf(hoMD)
+		if ov, err := p.decideOverlap(ownInst(t, p, p0.Name)); err != nil || ov.beside {
+			t.Fatalf("the control: the primary's replacement fits beside it (%+v, %v); want it blocked by the one slot", ov, err)
+		}
+		return rg, p0
+	}
+	ready := v1alpha1.InstanceStatus{Phase: v1alpha1.InstanceReady}
+	t.Run("a joined primary named for the Allocation (the Instance's Allocation)", func(t *testing.T) {
+		rg, p0 := setup(t)
+		psHandInstance(rg, "z0", hoMD, p0.Spec.AllocationRef.Name, map[string]string{apsJoined: "uid-earlier"}, ready)
+		p := rg.passOf(hoMD)
+		if ov, err := p.decideOverlap(ownInst(t, p, "z0")); err != nil || !ov.beside || ov.blocked {
+			t.Errorf("z0's check is %+v (%v); want beside: z0 is not on %s, whose job holds the slot", ov, err, p0.Spec.AllocationRef.Name)
+		}
+	})
+	t.Run("a joined replacement named for the primary's Allocation (the replacement's slot)", func(t *testing.T) {
+		rg, p0 := setup(t)
+		psHandInstance(rg, "z0", hoMD, p0.Spec.AllocationRef.Name,
+			map[string]string{apsJoined: "uid-earlier", v1alpha1.AnnotationPredecessor: p0.Name}, v1alpha1.InstanceStatus{Phase: v1alpha1.InstancePending})
+		p := rg.passOf(hoMD)
+		if ov, err := p.decideOverlap(ownInst(t, p, p0.Name)); err != nil || ov.beside {
+			t.Errorf("the primary's check is %+v (%v); want it still blocked: its replacement z0 holds no slot of %s", ov, err, p0.Spec.AllocationRef.Name)
+		}
+	})
 }

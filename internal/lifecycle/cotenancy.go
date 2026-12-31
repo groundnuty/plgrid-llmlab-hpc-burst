@@ -213,22 +213,30 @@ func (p *pass) coTenantCrash(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, 
 }
 
 // ladderSpent reports whether the restarts, those signalled skip excepted, spend the ladder for a restart forced to
-// force (climbWith's rule), as the ladder would have climbed without the skipped ones: a whole-Instance restart that was
-// forced there (a failed staging or rehash) stays on that rung, and every other restart of the worker or the whole
-// Instance is replayed in order, on the worker's rung while it has attempts left, else on the whole Instance's. So a
-// restart pushed up to the whole Instance only because skipped restarts had spent the worker's rung counts as the worker
-// restart it would have been (HBEP-259, phase 1, Crashes are correlated: "a RestartLoop end holds only when its ladder
-// would be spent without the restarts those exempt exits caused").
+// force (climbWith's rule), as the ladder would have climbed without the skipped ones. A whole-Instance restart that was
+// forced there stays on that rung: a failed staging or rehash, and one the router rung forced once its attempts were
+// spent (as many router restarts before it as a rung allows, routerRung). A worker restart stays on the worker's rung (a
+// throughput gate's retry is one, forced there). Every other whole-Instance restart is replayed in order, on the
+// worker's rung while it has attempts left, else on the whole Instance's: a restart pushed up to the whole Instance
+// only because skipped restarts had spent the worker's rung counts as the worker restart it would have been (HBEP-259,
+// phase 1, Crashes are correlated: "a RestartLoop end holds only when its ladder would be spent without the restarts
+// those exempt exits caused"). Only coTenantExempt asks it, for a ladder with a co-tenant's crash in it.
 func ladderSpent(recent []v1alpha1.InstanceRestart, force, worker, skip string, attempts int32) bool {
-	var workerTries, instTries int32
+	var workerTries, instTries, routerTries int32
 	for _, r := range recent {
-		if r.Part == v1alpha1.PartRouter || (skip != "" && r.Signal == skip) {
+		switch {
+		case r.Part == v1alpha1.PartRouter:
+			routerTries++
+			continue
+		case skip != "" && r.Signal == skip:
 			continue
 		}
 		switch {
-		case r.Part == v1alpha1.PartInstance && (r.Signal == signalStaging || r.Signal == signalRehash):
-			instTries++
-		case r.Part != v1alpha1.PartInstance && r.Part != worker:
+		case r.Part == v1alpha1.PartInstance && (r.Signal == signalStaging || r.Signal == signalRehash || routerTries >= attempts):
+			instTries++ // forced to the whole-Instance rung, as it was
+		case r.Part == worker:
+			workerTries++
+		case r.Part != v1alpha1.PartInstance:
 			// another worker's restart: not this ladder's
 		case workerTries < attempts:
 			workerTries++
