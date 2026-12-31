@@ -7,6 +7,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/pkg/agentapi"
@@ -27,6 +28,11 @@ func (p *pass) ready(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av agent
 		return p.readyWorkers(in, alloc, av, st)
 	}
 	signal, msg := p.healthSignal(in, alloc, av, st)
+	if signal == v1alpha1.ReasonPartExited && p.coTenantCrash(in, alloc, av) {
+		// An exit within crashWindow after a co-tenant's on its device: restarted by its ladder, recorded as such
+		// (HBEP-259, phase 1, Crashes are correlated; cotenancy.go).
+		signal, msg = signalCoTenantCrash, msg+", within "+crashWindow.String()+" after a co-tenant's exit on its device"
+	}
 	if signal == "" {
 		now := metav1.NewTime(p.now)
 		return p.setStatus(in, func(s *v1alpha1.InstanceStatus) {
@@ -237,6 +243,14 @@ func (p *pass) climbWith(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, sign
 		part = v1alpha1.PartInstance
 	}
 	if part == "" {
+		// Spent: a RestartLoop end. It holds no deployment ID when the ladder would not be spent without the restarts
+		// its co-tenants' crashes caused (HBEP-259, phase 1, Crashes are correlated; cotenancy.go).
+		if !ladderSpent(recent, force, worker, signalCoTenantCrash, st.attemptsPerRung) {
+			if p.holdExempt == nil {
+				p.holdExempt = map[types.UID]bool{}
+			}
+			p.holdExempt[in.UID] = true
+		}
 		return p.fail(in, alloc, v1alpha1.ReasonRestartLoop,
 			fmt.Sprintf("%s: the worker and whole-Instance rungs are spent within %s; its Allocation is released, and a new one replaces it unless the crash-loop hold holds its deployment ID", msg, st.restartWindow))
 	}

@@ -111,6 +111,9 @@ var guideNames = map[string]string{
 	"Drained":              v1alpha1.ReasonDrained,
 	"HedgeLost":            v1alpha1.ReasonHedgeLost,
 
+	// HBEP-259's refused build's move (HBEP-8, Reasons).
+	"BuildBesideLoadedCoTenant": v1alpha1.ReasonBuildBesideLoadedCoTenant,
+
 	// Allocation phases, conditions and reasons (HBEP-4, Core operations, Phases).
 	"Submitting":         string(v1alpha1.AllocationSubmitting),
 	"SubmissionUnknown":  string(v1alpha1.AllocationSubmissionUnknown),

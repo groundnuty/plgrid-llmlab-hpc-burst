@@ -171,6 +171,11 @@ func (p *pass) recordHold(in *v1alpha1.Instance, reason, msg string) error {
 	if !trigger || p.readyOfID(in.Spec.DeploymentID, in.UID) {
 		return nil
 	}
+	// A RestartLoop whose ladder would not be spent without the restarts its co-tenants' crashes caused holds nothing
+	// (HBEP-259, phase 1, Crashes are correlated; climbWith marks it).
+	if reason == v1alpha1.ReasonRestartLoop && p.holdExempt[in.UID] {
+		return nil
+	}
 	class, ok := p.holdClassOf(in)
 	if !ok {
 		return nil

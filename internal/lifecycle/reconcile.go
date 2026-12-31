@@ -137,6 +137,10 @@ type pass struct {
 	// holdEnds are the failed Instances of the unlifted crash-loop hold records, each with its trigger: one not ended
 	// yet had its end cut short, which resumeHoldEnd carries out.
 	holdEnds map[types.UID]string
+	// holdExempt are the Instances whose RestartLoop end this pass makes would not be one without the restarts their
+	// co-tenants' crashes caused (signalCoTenantCrash): that end holds no deployment ID (HBEP-259, phase 1, Crashes are
+	// correlated; cotenancy.go).
+	holdExempt map[types.UID]bool
 	// windowEndedNow: this pass recorded a serving window's end (recordEnd), so step 10 writes the window's block
 	// from this pass's values once more before it freezes it (servingwindow.go, windowStatus).
 	windowEndedNow bool
