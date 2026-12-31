@@ -480,7 +480,8 @@ func TestAConfirmedClaimWhoseInstanceIsGoneIsSpent(t *testing.T) {
 
 // TestUnusableClaimsAreRemoved (HBEP-259, phase 1, The share record: An entry goes): a claim that can no longer be used
 // goes promptly: md-z's unconfirmed claim on a job that has started, by md-z's own pass; a gone deployment's claim, by any
-// pass; but never a failed Instance's claim by another deployment's pass, while that Instance exists.
+// pass, a member's placement or the creator's pass that places nothing; but never a failed Instance's claim by another
+// deployment's pass, while that Instance exists.
 func TestUnusableClaimsAreRemoved(t *testing.T) {
 	setup := func(t *testing.T) (*rig, string) {
 		rg := psRig(t)
@@ -517,6 +518,16 @@ func TestUnusableClaimsAreRemoved(t *testing.T) {
 		}
 		if z1.Spec.AllocationRef.Name != alloc {
 			t.Errorf("md-z's Instance is on %s, want %s, freed of the gone deployment's claim", z1.Spec.AllocationRef.Name, alloc)
+		}
+	})
+	t.Run("a gone deployment's claim, by the creator's pass that places nothing", func(t *testing.T) {
+		rg, alloc := setup(t)
+		psAddClaim(rg, alloc, `{"deployment":"md-gone","instance":"md-gone-0002","gpuIndex":0,"gpuMemory":"24Gi","cpusPerGpu":4,"memPerGpu":"32Gi"}`)
+		if _, err := rg.r.Reconcile(rg.ctx, psRequest("md-x")); err != nil {
+			t.Fatalf("md-x's pass: %v", err)
+		}
+		if got := psClaims(t, psAlloc(rg, alloc)); len(got) != 1 || !strings.HasPrefix(got[0], "md-x/") {
+			t.Errorf("%s's record holds %v after md-x's pass, want md-x's claim alone: a gone deployment's claim goes by any pass", alloc, got)
 		}
 	})
 	t.Run("a failed Instance's claim, never by another deployment's pass", func(t *testing.T) {

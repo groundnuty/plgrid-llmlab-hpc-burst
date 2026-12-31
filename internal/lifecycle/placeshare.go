@@ -64,10 +64,10 @@ const annotationJoined = v1alpha1.Group + "/joined"
 // read and the write's checks again, and a write still in conflict after that many fails the pass, which is retried.
 const casAttempts = 5
 
-// sharesPlacement reports whether the pass places as a member of a share group: the test-only switch is set and the
-// deployment declares a share.
+// sharesPlacement reports whether the pass places as a member of a share group: the deployment declares a share and the
+// test-only switch is set. The share is asked first, so a pass of an unshared deployment reads nothing more.
 func (p *pass) sharesPlacement() bool {
-	return p.r.Config.sharing && p.md != nil && p.md.Spec.Share != nil
+	return p.md != nil && p.md.Spec.Share != nil && p.r.Config.sharing
 }
 
 // joinedOf is an Instance's joined mark: the UID of the Allocation it joined, "" for none.
@@ -336,7 +336,7 @@ func confirmRefusal(a *v1alpha1.Allocation, entries []v1alpha1.ShareEntry, i int
 // Allocation's create request, so a hand-made claim with no uid under a creator's Instance (PR C's and E's records) is
 // never read as unconfirmed. A record that doesn't decode reads as unconfirmed, and its confirm fails the pass.
 func (p *pass) unconfirmed(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bool {
-	if !p.r.Config.sharing || joinedOf(in) == "" || alloc == nil || (in.Status.Phase != "" && in.Status.Phase != v1alpha1.InstancePending) {
+	if joinedOf(in) == "" || alloc == nil || (in.Status.Phase != "" && in.Status.Phase != v1alpha1.InstancePending) || !p.r.Config.sharing {
 		return false
 	}
 	if !hasShareRecord(alloc) {
@@ -643,11 +643,8 @@ func (p *pass) createJoined(pv *providerView, t *placeTarget, pred *v1alpha1.Ins
 }
 
 // cleanClaims removes from a group Allocation's share record the claims that can no longer be used (HBEP-259, phase 1,
-// The share record: An entry goes), by compare-and-swap: this deployment's unconfirmed claim with no Instance once the
-// Allocation's job has started or it carries a release cause, its confirmed claim whose Instance is gone (spent), and a
-// claim of a deployment that is gone or being deleted whose Instance is gone or ended cleanly (a failed Instance's claim
-// goes only by its own deployment's pass: endAlone). Nothing is written on an Allocation being deleted: its claims go
-// with it. It returns the Allocation as stored, nil once it is gone.
+// The share record: An entry goes), when a member places (placeInGroup), reading by name each deployment with a claim
+// there that isn't of the group (removeUnusable). It returns the Allocation as stored, nil once it is gone.
 func (p *pass) cleanClaims(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, g shareGroup) (*v1alpha1.Allocation, error) {
 	if !hasShareRecord(a) || !a.DeletionTimestamp.IsZero() {
 		return a, nil
@@ -667,6 +664,48 @@ func (p *pass) cleanClaims(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, g s
 		}
 		gone[e.Deployment] = md == nil || !md.DeletionTimestamp.IsZero()
 	}
+	return p.removeUnusable(a, onA, gone)
+}
+
+// cleanRecords is "An entry goes" on every pass, behind the switch (HBEP-259, phase 1, The share record: "any pass
+// removes an entry whose deployment is gone or being deleted"): from each share record the pass read with the Instances
+// on it and its deployments (p.shares, loadShares), it removes the claims that can no longer be used (removeUnusable),
+// with no read beyond loadShares'. This deployment's own claims count as a gone deployment's while it is gone or being
+// deleted.
+func (p *pass) cleanRecords() error {
+	if len(p.shares) == 0 || !p.r.Config.sharing {
+		return nil
+	}
+	for _, name := range orderedKeys(p.shares) {
+		a := p.allocNamed(name)
+		if a == nil {
+			continue
+		}
+		gone := map[string]bool{p.key.Name: p.md == nil || !p.md.DeletionTimestamp.IsZero()}
+		for d, md := range p.shares[name].mds {
+			gone[d] = md == nil || !md.DeletionTimestamp.IsZero()
+		}
+		stored, err := p.removeUnusable(a, p.instsOn(name), gone)
+		if err != nil {
+			return err
+		}
+		if stored != nil {
+			*a = *stored
+		}
+	}
+	return nil
+}
+
+// removeUnusable removes from the Allocation's share record, by compare-and-swap, the claims that can no longer be used
+// (claimUnusable): this deployment's unconfirmed claim with no Instance once the Allocation's job has started or it
+// carries a release cause, its confirmed claim whose Instance is gone (spent), and a claim of a deployment that is gone or
+// being deleted (gone) whose Instance is gone or ended cleanly: a failed Instance's claim goes only by its own
+// deployment's pass (endAlone), and a live one's when it ends. Nothing is written on an Allocation being deleted: its
+// claims go with it. It returns the Allocation as stored, nil once it is gone.
+func (p *pass) removeUnusable(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, gone map[string]bool) (*v1alpha1.Allocation, error) {
+	if !hasShareRecord(a) || !a.DeletionTimestamp.IsZero() {
+		return a, nil
+	}
 	stored, _, err := p.casRecord(a, "remove the claims that can no longer be used", func(cur *v1alpha1.Allocation, entries []v1alpha1.ShareEntry) ([]v1alpha1.ShareEntry, bool, error) {
 		if !cur.DeletionTimestamp.IsZero() {
 			return nil, false, nil
@@ -682,9 +721,9 @@ func (p *pass) cleanClaims(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, g s
 	return stored, err
 }
 
-// claimUnusable reports whether cleanClaims removes the claim e from the Allocation's record.
+// claimUnusable reports whether removeUnusable removes the claim e from the Allocation's record.
 func (p *pass) claimUnusable(a *v1alpha1.Allocation, e v1alpha1.ShareEntry, onA []*v1alpha1.Instance, gone map[string]bool) bool {
-	if e.Deployment == p.key.Name {
+	if e.Deployment == p.key.Name && !gone[p.key.Name] {
 		own := p.instanceNamed(e.Instance)
 		if e.UID != "" {
 			return own == nil || own.UID != e.UID

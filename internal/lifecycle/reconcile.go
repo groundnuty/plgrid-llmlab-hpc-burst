@@ -316,6 +316,9 @@ func (p *pass) run() error {
 	// In beta, a hedge whose member became ready is resolved in the same pass (HBEP-7, Reconcile loop, step 6):
 	// before step 7 counts it, so its losers are out before anything is planned.
 	instErr = errors.Join(instErr, p.resolveHedges())
+	// Behind the test-only switch, the claims no longer usable go from the share records the pass read (HBEP-259, phase
+	// 1, The share record: An entry goes; placeshare.go). Nothing without the switch.
+	instErr = errors.Join(instErr, p.cleanRecords())
 	if err := p.clearDialHome(); err != nil {
 		return errors.Join(instErr, err)
 	}
