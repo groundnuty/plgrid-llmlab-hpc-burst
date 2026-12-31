@@ -117,6 +117,19 @@ func (s slotSnapshot) deploymentView(namespace, label string) deploymentView {
 			v.allocs[a.Name] = a
 		}
 	}
+	// A joined Instance's Allocation is another deployment's, labelled for its creator (HBEP-259, phase 1, Who sees whom):
+	// it is in the view too, the one the Instance is bound to (boundTo), so the selection reads its job as its own pass
+	// does (allocFor). Only an Instance placed under a claim carries the mark.
+	for _, in := range v.insts {
+		if joinedOf(in) == "" {
+			continue
+		}
+		for _, a := range s.allocs {
+			if a.Namespace == namespace && boundTo(in, a) {
+				v.allocs[a.Name] = a
+			}
+		}
+	}
 	return v
 }
 

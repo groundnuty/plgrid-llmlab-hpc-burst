@@ -600,6 +600,20 @@ func (p *pass) ensureAllocation(in *v1alpha1.Instance) error {
 	if !p.canProvision() {
 		return nil
 	}
+	// A share group member's replacement whose Allocation's create was cut short is made under the group's lock, as its
+	// placement was (provisionWith; lock order: the group's, then the Provider's slot lock), so a joint replacement's
+	// create request still claims room for every member that will need a replacement (jointClaims; HBEP-259, phase 1,
+	// Handover; Operational readiness 2).
+	if p.sharesPlacement() && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
+		g, err := p.group()
+		if err != nil {
+			return err
+		}
+		unlock := p.r.groupLocks.lock(g.key)
+		defer unlock()
+		p.placingGroup = &g
+		defer func() { p.placingGroup = nil }()
+	}
 	pv := p.pvOf(in.Labels)
 	name := in.Spec.AllocationRef.Name
 	handover := in.Annotations[v1alpha1.AnnotationPredecessor] != ""

@@ -97,7 +97,7 @@ func formatMinutes(d time.Duration) v1alpha1.Duration {
 // aged out) is trimmed again. Not counted: a queued successor's pend, which was behind our own cap, not the scheduler's
 // queue (HBEP-7, No-overlap mode; issue #195); a requeued job's, whose start is a later execution's; and a wait with no
 // submission time, or a start before it, which would read as centuries (validWait). Such a recorded wait is skipped
-// too.
+// too. A shared Allocation another deployment created, that an Instance of this deployment is on, counts as its own.
 func (p *pass) planningWaits(pv *providerView) []v1alpha1.QueueWait {
 	var recorded []v1alpha1.QueueWait
 	if pv != nil && pv.prov != nil {
@@ -112,7 +112,10 @@ func (p *pass) planningWaits(pv *providerView) []v1alpha1.QueueWait {
 		}
 	}
 	added := false
-	for _, a := range p.allocs {
+	// A shared Allocation another deployment created that an Instance of this one is on (p.foreign; HBEP-259, phase 1)
+	// is read as its own is, so every member of a shared Allocation plans its joint replacement from the same waits
+	// (jointTime). It is empty for an unshared deployment.
+	for _, a := range slices.Concat(orderedValues(p.allocs), orderedValues(p.foreign)) {
 		obs := a.Status.AtProvider
 		if pv == nil || a.Labels[v1alpha1.LabelProvider] != pv.name || obs.SubmitTime == nil || obs.StartTime == nil || obs.JobID == "" {
 			continue
@@ -140,6 +143,15 @@ func (p *pass) planningWaits(pv *providerView) []v1alpha1.QueueWait {
 		waits = waits[len(waits)-v1alpha1.MaxQueueWaits:]
 	}
 	return waits
+}
+
+// orderedValues are a map's values in its keys' order.
+func orderedValues(m map[string]*v1alpha1.Allocation) []*v1alpha1.Allocation {
+	out := make([]*v1alpha1.Allocation, 0, len(m))
+	for _, k := range orderedKeys(m) {
+		out = append(out, m[k])
+	}
+	return out
 }
 
 // validWait reports whether a wait reads as one: a submission time set, and a start not before it.

@@ -3,11 +3,10 @@ package lifecycle
 // The reason of a refusal mixed across Providers, for a deployment with a share (HBEP-259, phase 1, Validation by the
 // controller: "a refusal is SpecUnsupported"; HBEP-7, Provisioning, a host share above the profile: "whether a fitting
 // Provider is usable now (ProviderUnavailable, PartitionTooShort, a stopped or held class) keeps its own condition").
-// Provider a refuses the host share (spec.resources' 4 CPUs per GPU above its partition's 2); Provider b's partition
-// fits the host share. When b refused the spec too (for a share: no gpuMemory), every usable Provider refused the spec,
-// so a deployment with a share is SpecUnsupported; when b can't take the Instance for its own reason (not Ready), b's
-// condition stands. A deployment without a share keeps #834's accounting exactly: b fitting the host share leaves a's
-// refusal to b, refused or not.
+// A deployment with a share is SpecUnsupported when every usable Provider refused its spec, whatever the reasons mix,
+// and no allowed Provider fits it at all (its host share within the partition, its share within the gpuMemory); a
+// Provider that fits it but is not Ready keeps its own condition. A deployment without a share keeps #834's accounting
+// exactly: a Provider fitting the host share leaves the refusal to it, refused or not.
 
 import (
 	"strings"
@@ -22,48 +21,76 @@ import (
 func TestAMixedRefusalOfAShareIsSpecUnsupported(t *testing.T) {
 	const aWhy = "resources.cpusPerGpu 4 is above partition gpu-part's cpusPerGpu 2 on Provider a"
 	const bWhy = "partition gpu-part of Provider b gives no gpuMemory, and sharing needs it (HBEP-259, phase 1, Validation by the controller)"
-	setup := func(shared bool, bRefused bool) *pass {
-		a, b := shareProvider("a", 2), shareProvider("b", 8)
-		p, _ := hostSharePass(memShare(i32(4), ""), []*providerView{a, b})
+	gm := resource.MustParse("80Gi")
+	// setup: Provider a gives 2 CPUs per GPU (aCPUs) and Provider b 8; each gives gpuMemory 80Gi when its flag says so;
+	// b is not Ready when bDown. refusals are the sizing's records, as targetOf leaves them.
+	setup := func(shared bool, aCPUs int32, aGM, bGM, bDown bool, refusals map[string]string, hostRefused ...string) *pass {
+		a, b := shareProvider("a", aCPUs), shareProvider("b", 8)
+		if aGM {
+			a.partition.GPUMemory = &gm
+		}
+		if bGM {
+			b.partition.GPUMemory = &gm
+		}
+		if bDown {
+			b.problem = "Provider b is not Ready"
+		}
+		p, _ := hostSharePass(memShare(i32(4), "32Gi"), []*providerView{a, b})
 		p.r.Config.FrontConfigured = true
+		p.plan.gpus, p.plan.workers = 1, 1
 		if shared {
 			p.md.Spec.Share = &v1alpha1.GPUShare{GPUMemory: resource.MustParse("24Gi"), With: []string{"md-other"}}
 		}
-		p.sizingRefused = map[string]string{"a": aWhy}
-		p.hostShareRefused = map[string]bool{"a": true}
-		if bRefused {
-			p.sizingRefused["b"] = bWhy
-		} else {
-			b.problem = "Provider b is not Ready"
+		p.sizingRefused = refusals
+		p.hostShareRefused = map[string]bool{}
+		for _, n := range hostRefused {
+			p.hostShareRefused[n] = true
 		}
 		return p
 	}
-	t.Run("a share refused by every usable Provider: SpecUnsupported, naming the first", func(t *testing.T) {
-		p := setup(true, true)
+	reasons := func(p *pass) string {
+		var out []string
+		for _, d := range p.degraded {
+			out = append(out, d.reason)
+		}
+		return strings.Join(out, ",")
+	}
+	t.Run("a share refused by every usable Provider, for its host share and its gpuMemory: SpecUnsupported, naming the first", func(t *testing.T) {
+		p := setup(true, 2, true, false, false, map[string]string{"a": aWhy, "b": bWhy}, "a")
 		p.noProvider()
 		if su := specUnsupported(p); len(su) != 1 || su[0] != aWhy || p.specErr != aWhy {
 			t.Errorf("SpecUnsupported %v, specErr %q; want SpecUnsupported naming a's refusal, %q", su, p.specErr, aWhy)
 		}
 	})
 	t.Run("a share whose fitting Provider is not Ready: that Provider's condition stands", func(t *testing.T) {
-		p := setup(true, false)
+		p := setup(true, 2, true, true, true, map[string]string{"a": aWhy}, "a")
 		p.noProvider()
 		if su := specUnsupported(p); len(su) != 0 || p.specErr != "" {
-			t.Errorf("SpecUnsupported %v while b fits and is only not Ready: b's own condition must stand", su)
+			t.Errorf("SpecUnsupported %v while b fits the spec and is only not Ready: b's own condition must stand", su)
+		}
+	})
+	t.Run("a share refused for its gpuMemory alone while a Provider that fits it is not Ready: that Provider's condition stands", func(t *testing.T) {
+		p := setup(true, 16, false, true, true, map[string]string{"a": "partition gpu-part of Provider a gives no gpuMemory, and sharing needs it (HBEP-259, phase 1, Validation by the controller)"})
+		p.noProvider()
+		if su := specUnsupported(p); len(su) != 0 || p.specErr != "" {
+			t.Errorf("SpecUnsupported %v while b fits the spec and is only not Ready: b's own condition must stand", su)
+		}
+	})
+	t.Run("a share whose only Provider fitting its host share is not Ready and gives no gpuMemory: SpecUnsupported", func(t *testing.T) {
+		p := setup(true, 2, true, false, true, map[string]string{"a": aWhy}, "a")
+		p.noProvider()
+		if su := specUnsupported(p); len(su) != 1 || su[0] != aWhy {
+			t.Errorf("SpecUnsupported %v; want a's refusal: no allowed Provider fits the spec, b no more than a", su)
 		}
 	})
 	t.Run("without a share, as before: b fitting the host share leaves the refusal to b", func(t *testing.T) {
-		p := setup(false, true)
+		p := setup(false, 2, false, false, false, map[string]string{"a": aWhy, "b": "another sizing refusal on Provider b"}, "a")
 		p.noProvider()
 		if su := specUnsupported(p); len(su) != 0 || p.specErr != "" {
 			t.Errorf("SpecUnsupported %v for a deployment without a share; want #834's accounting unchanged", su)
 		}
-		var reasons []string
-		for _, d := range p.degraded {
-			reasons = append(reasons, d.reason)
-		}
-		if strings.Join(reasons, ",") != v1alpha1.ReasonProviderUnavailable {
-			t.Errorf("Degraded reasons %v, want ProviderUnavailable alone, as before", reasons)
+		if got := reasons(p); got != v1alpha1.ReasonProviderUnavailable {
+			t.Errorf("Degraded reasons %v, want ProviderUnavailable alone, as before", got)
 		}
 	})
 }
