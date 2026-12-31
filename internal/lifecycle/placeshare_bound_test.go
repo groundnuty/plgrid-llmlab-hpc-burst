@@ -518,7 +518,9 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheShutdownPlan(t *testin
 // primary's replacement it holds no slot of that name, so the primary is still blocked.
 func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheOverlapCheck(t *testing.T) {
 	setup := func(t *testing.T) (*rig, *v1alpha1.Instance) {
-		rg := noOverlapRig(t, oneSlotOpts(withBatchConfig(func(c *pfake.Config) { c.MaxSubmitPerUser, c.MaxGPUsPerUser = 1, 1 }))...)
+		// One submit slot and no GPU cap: only the slot can keep the replacement from going beside.
+		opts := qosOpts([]v1alpha1.QOSProfile{{Name: "example-now", MaxSubmitPerUser: i32(1)}}, "", "example-now")
+		rg := noOverlapRig(t, append(opts, withBatchConfig(func(c *pfake.Config) { c.MaxSubmitPerUser = 1 }))...)
 		p0 := noOverlapStart(rg)
 		p := rg.passOf(hoMD)
 		if ov, err := p.decideOverlap(ownInst(t, p, p0.Name)); err != nil || ov.beside {
