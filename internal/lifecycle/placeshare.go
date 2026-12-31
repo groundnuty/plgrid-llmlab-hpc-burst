@@ -90,6 +90,14 @@ func boundTo(in *v1alpha1.Instance, a *v1alpha1.Allocation) bool {
 	return u == "" || (a.UID == u && hasShareRecord(a))
 }
 
+// joinedElsewhere reports whether the Instance carries the joined mark and a, an Allocation of its name, is not the one
+// the mark names (another UID, or no share record): for a reader that keeps its own lookup's meaning for every other
+// Instance (the reserved slots, whose map holds entries for Allocations not listed yet).
+func joinedElsewhere(in *v1alpha1.Instance, a *v1alpha1.Allocation) bool {
+	u := joinedOf(in)
+	return u != "" && a != nil && (a.UID != u || !hasShareRecord(a))
+}
+
 // boundAlloc is a, the Allocation of the Instance's name a view found, when the Instance is on it (boundTo); nil when
 // it isn't: for a view that reads Allocations by name with no pass (the cluster-wide views, the metrics collector).
 func boundAlloc(in *v1alpha1.Instance, a *v1alpha1.Allocation) *v1alpha1.Allocation {

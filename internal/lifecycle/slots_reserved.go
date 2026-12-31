@@ -192,10 +192,13 @@ func reservedAndReadsFrom(ctx context.Context, r client.Reader, snap slotSnapsho
 			}
 			continue
 		}
-		// The Allocation it is on (boundAlloc): one of its name it isn't on, a joined Instance's earlier Allocation's
-		// namesake, is not its (HBEP-259, phase 1, The joined mark).
-		a := boundAlloc(in, allocs[allocKey])
-		if made := a != nil; countable(in) && !made && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
+		// The Allocation it is on: for a joined Instance, one of its name it didn't join (another UID, or no share record)
+		// is not its, and counts as not made (HBEP-259, phase 1, The joined mark); without the mark, as before.
+		a, made := allocs[allocKey]
+		if joinedElsewhere(in, a) {
+			a, made = nil, false
+		}
+		if countable(in) && !made && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
 			out = append(out, reservedSlot{key: allocKey, deployment: deploymentKey(in), kind: slotForOwnAllocation, created: in.CreationTimestamp.Time, uid: string(in.UID), gpus: launchGPUs(in)})
 			continue
 		}
