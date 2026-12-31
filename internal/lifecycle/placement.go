@@ -123,7 +123,7 @@ func (p *pass) targetOf(pv *providerView, o placeOpts, record bool) *placeTarget
 		p.at(until)
 		return nil
 	}
-	params, err := partitionSizingShare(pv, p.plan.gpus, p.plan.workers, p.md.Spec.LeaseLimit, p.md.Spec.Resources)
+	params, err := jobSizing(pv, p.plan.gpus, p.plan.workers, p.md)
 	if err != nil {
 		if o.quiet || !record {
 			return nil
@@ -283,14 +283,15 @@ func (p *pass) submitOn(pv *providerView, t *placeTarget, pred *v1alpha1.Instanc
 	if !ok {
 		return stepPassed, nil
 	}
-	if err := p.createInstance(pv, t.cid, pred, name, o); err != nil {
+	in, err := p.createInstance(pv, t.cid, pred, name, o)
+	if err != nil {
 		p.releaseSlot(pv, name)
 		if errors.Is(err, errDeploymentGone) {
 			return stepStopped, nil
 		}
 		return stepStopped, err
 	}
-	if err := p.createAllocation(pv, name, t.params, markValue(holds, o.successorOf)); err != nil {
+	if err := p.createAllocation(pv, name, t.params, markValue(holds, o.successorOf), in); err != nil {
 		if errors.Is(err, errDeploymentGone) {
 			return stepStopped, nil // the Instance made just before it is the deleted deployment's to end
 		}

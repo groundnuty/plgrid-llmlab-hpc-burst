@@ -264,9 +264,12 @@ func (p *pass) decideKeep(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, rea
 	_, maxRetries, ok := keepSettings(pv)
 	// A deployment that is gone or shutting down places nothing more, so nothing is kept for it.
 	if p.md == nil || p.shutdown || p.keepWindowExcluded(in) || !ok || !keepableReason(reason, rehash) || alloc == nil || !alloc.DeletionTimestamp.IsZero() ||
-		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) || p.foreign[alloc.Name] != nil {
+		alloc.Status.AtProvider.Phase != v1alpha1.AllocationRunning || allocationFailed(alloc) || p.foreign[alloc.Name] != nil ||
+		alloc.Annotations[v1alpha1.AnnotationShareable] != "" {
 		// Nor on a shared Allocation another deployment created: warm placement, which takes the retry, places only on
-		// this deployment's own (HBEP-259).
+		// this deployment's own (HBEP-259). Nor on any Allocation marked shareable, even once one Instance on it lives:
+		// a deployment with a share never places on warm capacity, so no retry could go on it, and its failure
+		// releases it at once (HBEP-259, phase 1, Failures and release: No keeping and no warm placement).
 		return keepDecision{}
 	}
 	for _, o := range p.occupants(alloc.Name) {
