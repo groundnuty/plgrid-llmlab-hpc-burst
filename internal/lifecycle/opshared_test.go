@@ -138,9 +138,49 @@ func TestAnOutcomeNamesTheFailureOfAMarkedInstanceWhoseClaimStayed(t *testing.T)
 	if p.allocNamed("alloc-a") != nil {
 		t.Fatal("alloc-a is still read by md-x's pass")
 	}
-	msg := p.releasedByMessage(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindAllocation, Name: "alloc-a", UID: a.UID}, nil)
+	msg, err := p.releasedByMessage(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindAllocation, Name: "alloc-a", UID: a.UID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	const want = "released by QualificationFailed: Instance x1 failed, and its failure released the Allocation before the Operation did, so the release cause is the failure's"
 	if msg != want {
 		t.Errorf("the outcome's message is %q, want %q", msg, want)
+	}
+}
+
+// TestAnOutcomeNamesAMembersFailureThatReleasedTheTarget: as above, but the marked Instance is md-z's z1, a member on
+// md-x's shared alloc-a, and the Operation is md-x's, the creator's, which declares a share. md-z's pass makes the
+// release z1 owes, writing released-by-failure on z1; once alloc-a is gone, md-x's outcome of its releasing target
+// alloc-a names z1's failure, read from z1's mark.
+func TestAnOutcomeNamesAMembersFailureThatReleasedTheTarget(t *testing.T) {
+	mdx, mdz := psShared("md-x", "24Gi", "md-z"), psShared("md-z", "24Gi", "md-x")
+	mdx.Namespace, mdx.UID, mdz.Namespace, mdz.UID = rigNS, newUID(), rigNS, newUID()
+	x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded)
+	z1 := shInst("z1", mdz, "alloc-a", v1alpha1.InstanceEnded)
+	z1.Status.EndReason = v1alpha1.ReasonQualificationFailed
+	z1.Finalizers = []string{v1alpha1.FinalizerDrain}
+	a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning,
+		`[{"deployment":"md-z","instance":"z1","gpuIndex":0,"gpuMemory":"24Gi","cpusPerGpu":4,"memPerGpu":"32Gi","uid":"`+string(z1.UID)+`"}]`)
+	z1.Annotations = map[string]string{shEndedAlone: "alloc-a", apsJoined: string(a.UID)}
+	f := newSfFix(t, mdx, mdz, a, x1, z1)
+	if err := f.pass("md-z", shT0).instances(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.inst("z1").Annotations["hpcburst.groundnuty.github.io/released-by-failure"]; got != string(a.UID) {
+		t.Fatalf("z1's released-by-failure is %q, want alloc-a's UID %s", got, a.UID)
+	}
+	st := f.alloc("alloc-a")
+	st.Finalizers = nil
+	if err := f.c.Update(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	p := f.pass("md-x", shT0.Add(time.Minute))
+	msg, err := p.releasedByMessage(v1alpha1.CommittedTarget{Kind: v1alpha1.TargetKindAllocation, Name: "alloc-a", UID: a.UID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "released by QualificationFailed: Instance z1 failed, and its failure released the Allocation before the Operation did, so the release cause is the failure's"
+	if msg != want {
+		t.Errorf("md-x's outcome message is %q, want %q", msg, want)
 	}
 }
