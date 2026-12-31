@@ -134,15 +134,16 @@ const (
 	// lifecycle controller, by compare-and-swap on the Allocation, so decisions
 	// on one Allocation are serialised across every deployment that shares it.
 	// It is absent on every Allocation from before phase 1 and on every
-	// unshared deployment's. Nothing writes it in this build, where sharing is
-	// not enabled.
+	// unshared deployment's. In this build only placement behind the lifecycle
+	// controller's test-only switch writes it: sharing is not enabled.
 	AnnotationShares = Group + "/shares"
 
 	// AnnotationShareable marks an Allocation created for a deployment with a
 	// share (HBEP-259, phase 1, The agent: Shareable, and mixed versions). The
 	// lifecycle controller writes it once, in the create request, and only
-	// then; an unshared deployment's Allocations never carry it. Nothing writes
-	// it in this build, where sharing is not enabled.
+	// then; an unshared deployment's Allocations never carry it. In this build
+	// only placement behind the lifecycle controller's test-only switch writes
+	// it: sharing is not enabled.
 	AnnotationShareable = Group + "/shareable"
 )
 
