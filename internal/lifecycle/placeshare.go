@@ -299,7 +299,9 @@ func (p *pass) confirm(in *v1alpha1.Instance, a *v1alpha1.Allocation) (refused s
 	return refused, err
 }
 
-// confirmOn is confirm, also returning the Allocation as last read (nil once it is gone), which *a then holds.
+// confirmOn is confirm, also returning the Allocation as last read (nil once it is gone). Only a confirm that holds
+// makes it the pass's view (*a): a refusal read after a conflict leaves *a as the pass observed it, coherent with the
+// pass's view of the other Instances on it (loadShares), which is older than that read.
 func (p *pass) confirmOn(in *v1alpha1.Instance, a *v1alpha1.Allocation) (refused string, stored *v1alpha1.Allocation, err error) {
 	if a == nil {
 		return "its Allocation is gone", nil, nil
@@ -324,8 +326,11 @@ func (p *pass) confirmOn(in *v1alpha1.Instance, a *v1alpha1.Allocation) (refused
 	case stored == nil:
 		return fmt.Sprintf("its Allocation %s is gone", a.Name), nil, nil
 	}
-	*a = *stored
-	return refused, a, nil
+	if refused == "" {
+		*a = *stored
+		return "", a, nil
+	}
+	return refused, stored, nil
 }
 
 // confirmRefusal is why a confirm is refused on the Allocation as read (HBEP-259, phase 1, The share record: The confirm:
@@ -378,23 +383,31 @@ func (p *pass) unconfirmed(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) bo
 // with the Allocation when it is being deleted. It reports whether the Instance ended.
 //
 // An Instance being deleted, of a deployment shutting down, or of an earlier deployment of the same name (stale) is never
-// confirmed: it is not one this deployment places, and the shutdown ends it (shutdownInstance). And when the confirm had
-// to read the Allocation again (a conflict), the pass's view of the other deployments' Instances on it may be older than
-// that read, so the end is made without the Allocation, writing no idle anchor and no claim removal on that view; its
-// claim then goes by its tombstone on the next pass.
+// confirmed, since it is not one this deployment places, and it ends here, Drained and owing nothing, before any rule
+// that follows could take it for a failure (allocationFailed) or release another deployment's Allocation for it. And
+// when the confirm was refused on a read after a conflict, the pass's view of the other deployments' Instances on the
+// Allocation is older than that read, so no idle anchor is written from it: the claim goes first, from the read
+// Allocation, while the Instance still holds its drain finalizer, then the end is made without the Allocation.
 func (p *pass) resumeConfirm(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) (bool, error) {
-	if !p.unconfirmed(in, alloc) || !in.DeletionTimestamp.IsZero() || p.shutdown || p.stale[in.UID] {
+	if !p.unconfirmed(in, alloc) {
 		return false, nil
+	}
+	if !in.DeletionTimestamp.IsZero() || p.shutdown || p.stale[in.UID] {
+		return true, p.end(in, alloc, v1alpha1.ReasonDrained, fmt.Sprintf("it goes before its placement on Allocation %s was confirmed", alloc.Name), false)
 	}
 	name, read := alloc.Name, alloc.ResourceVersion
 	refused, stored, err := p.confirmOn(in, alloc)
 	if err != nil || refused == "" {
 		return false, err
 	}
-	if stored != nil && stored.ResourceVersion != read {
-		stored = nil
+	msg := fmt.Sprintf("its placement on Allocation %s was not confirmed: %s", name, refused)
+	if stored == nil || stored.ResourceVersion == read {
+		return true, p.end(in, stored, v1alpha1.ReasonDrained, msg, false)
 	}
-	return true, p.end(in, stored, v1alpha1.ReasonDrained, fmt.Sprintf("its placement on Allocation %s was not confirmed: %s", name, refused), false)
+	if err := p.endAlone(in, stored.DeepCopy()); err != nil {
+		return true, err
+	}
+	return true, p.end(in, nil, v1alpha1.ReasonDrained, msg, false)
 }
 
 // endJoinedWithoutAllocation ends a joined Instance whose Allocation is gone (HBEP-259, phase 1, The joined mark): no
@@ -773,10 +786,21 @@ func (p *pass) removeUnusable(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, 
 			// own deployment's pass).
 			var in v1alpha1.Instance
 			switch err := p.r.Reader.Get(p.ctx, client.ObjectKey{Namespace: cur.Namespace, Name: e.Instance}, &in); {
+			case apierrors.IsNotFound(err) && e.UID == "":
+				// An unconfirmed claim with no Instance is its deployment's next placement's: whether that deployment wants
+				// no Instance is read again, since the pass read it before it read this record (a deployment scaled up or
+				// created again since may have just written it).
+				md, err := p.readDeployment(e.Deployment)
+				if err != nil {
+					return nil, false, err
+				}
+				if !wantsNone(md, p.now) {
+					kept = append(kept, e)
+				}
 			case apierrors.IsNotFound(err):
 			case err != nil:
 				return nil, false, fmt.Errorf("read Instance %s before removing its claim from Allocation %s: %w", e.Instance, cur.Name, err)
-			case in.Spec.AllocationRef.Name == cur.Name && (!ended(&in) || releaseRequired(&in)):
+			case claimsInstance(&in, e, cur) && (!ended(&in) || releaseRequired(&in)):
 				kept = append(kept, e)
 			}
 		}
@@ -798,9 +822,18 @@ func (p *pass) claimUnusable(a *v1alpha1.Allocation, e v1alpha1.ShareEntry, onA 
 		return false
 	}
 	for _, in := range onA {
-		if in.Name == e.Instance && (!ended(in) || releaseRequired(in)) {
+		if in.Name == e.Instance && claimsInstance(in, e, a) && (!ended(in) || releaseRequired(in)) {
 			return false
 		}
 	}
 	return true
+}
+
+// claimsInstance reports whether the Instance is the one the claim e on the Allocation a names: of the claim's
+// deployment, on that Allocation (for a joined Instance, the one its mark names), and, for a confirmed claim, of the
+// claim's UID.
+func claimsInstance(in *v1alpha1.Instance, e v1alpha1.ShareEntry, a *v1alpha1.Allocation) bool {
+	d, ok := controllerDeployment(in)
+	return ok && d == e.Deployment && in.Spec.AllocationRef.Name == a.Name &&
+		(joinedOf(in) == "" || joinedOf(in) == a.UID) && (e.UID == "" || in.UID == e.UID)
 }

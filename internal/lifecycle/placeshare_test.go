@@ -1238,3 +1238,183 @@ func TestAClaimWhoseInstanceAppearedSinceTheListStays(t *testing.T) {
 		t.Errorf("alloc-a's record holds %s, want y1's claim kept while y1 lives", got)
 	}
 }
+
+// psUnconfirmedOn is psUnconfirmed with alloc-a in the given phase, x1 live, edit applied to z1, and extra objects.
+func psUnconfirmedOn(t *testing.T, funcs *interceptor.Funcs, phase v1alpha1.AllocationPhase, x1Ended bool, edit func(z1 *v1alpha1.Instance), extra ...client.Object) (*shFix, *v1alpha1.Instance) {
+	t.Helper()
+	mdx, mdz := shMD("md-x"), shMD("md-z")
+	a := shAlloc("alloc-a", "md-x", phase, "")
+	a.Annotations[apsShareable] = "true"
+	x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstancePending)
+	if x1Ended {
+		x1 = shInst("x1", mdx, "alloc-a", v1alpha1.InstanceEnded)
+	}
+	z1 := shInst("z1", mdz, "alloc-a", v1alpha1.InstancePending)
+	z1.Annotations = map[string]string{apsJoined: string(a.UID)}
+	if edit != nil {
+		edit(z1)
+	}
+	a.Annotations[shKey] = `[` + apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID)) + `,` + apsClaimJSON("md-z", "z1", "24Gi", "") + `]`
+	f := newShFix(t, funcs, append([]client.Object{mdx, mdz, a, x1, z1}, extra...)...)
+	f.r.Config.sharing = true
+	return f, z1
+}
+
+// TestAnUnconfirmedInstanceThatGoesEndsDrainedOwingNothing (HBEP-259, phase 1, The confirm: "An Instance whose confirm
+// is refused ends `Drained`, owing nothing"): md-z's unconfirmed z1 on md-x's alloc-a, whose job failed, while md-x's x1
+// lives. Being deleted, of an earlier md-z (stale), or of md-z shutting down, it is never confirmed, and it ends Drained
+// before the failed job's rule could end it as a failure: no ended-alone mark, no release, and its claim goes.
+func TestAnUnconfirmedInstanceThatGoesEndsDrainedOwingNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		edit     func(z1 *v1alpha1.Instance)
+		shutdown bool
+	}{
+		{name: "being deleted", edit: func(z1 *v1alpha1.Instance) { d := metav1.NewTime(shT0.Add(-time.Minute)); z1.DeletionTimestamp = &d }},
+		{name: "of an earlier deployment of its name", edit: func(z1 *v1alpha1.Instance) { z1.OwnerReferences[0].UID = newUID() }},
+		{name: "its deployment shutting down", shutdown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// z1's writes are recorded as they are made: one being deleted is gone once its finalizer goes.
+			var endReason string
+			var marked atomic.Bool
+			funcs := &interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if in, ok := obj.(*v1alpha1.Instance); ok && in.Name == "z1" && in.Status.EndReason != "" {
+						endReason = in.Status.EndReason
+					}
+					return c.SubResource(sub).Update(ctx, obj, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if in, ok := obj.(*v1alpha1.Instance); ok && in.Name == "z1" && in.Annotations[shEndedAlone] != "" {
+						marked.Store(true)
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			}
+			f, _ := psUnconfirmedOn(t, funcs, v1alpha1.AllocationFailed, false, tc.edit)
+			p := f.pass("md-z", shT0)
+			p.shutdown = tc.shutdown
+			if err := p.instances(); err != nil {
+				t.Fatalf("md-z's pass: %v", err)
+			}
+			if endReason != v1alpha1.ReasonDrained || marked.Load() {
+				t.Errorf("z1 ended %q, marked ended-alone %v; want Drained and unmarked, owing nothing", endReason, marked.Load())
+			}
+			a := f.alloc("alloc-a")
+			if a.Annotations[apsReleaseCause] != "" || !a.DeletionTimestamp.IsZero() {
+				t.Errorf("alloc-a: cause %q, deleting %v; z1's end releases nothing", a.Annotations[apsReleaseCause], !a.DeletionTimestamp.IsZero())
+			}
+			if got := strings.Join(psClaims(t, a), ","); got != "md-x/x1" {
+				t.Errorf("alloc-a's record holds %s, want md-x's claim alone: z1's claim goes with its end", got)
+			}
+		})
+	}
+}
+
+// TestAConflictedRefusalRemovesTheClaimFirstAndAnchorsNothing (HBEP-259, phase 1, The confirm; Who sees whom): z1's
+// confirm meets a conflict (md-y's y1 has come onto alloc-a and its job started since md-z's pass read it), and the read
+// after it refuses the confirm. z1's claim goes from that read, and z1 ends; no idle anchor is written from the pass's
+// older view, neither by z1's end nor by md-z's later tombstone z2 on alloc-a, which the pass visits after z1 with the
+// Allocation as it observed it.
+func TestAConflictedRefusalRemovesTheClaimFirstAndAnchorsNothing(t *testing.T) {
+	var injected atomic.Bool
+	var z1UID string
+	funcs := &interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		a, ok := obj.(*v1alpha1.Allocation)
+		if ok && z1UID != "" && strings.Contains(a.Annotations[shKey], z1UID) && injected.CompareAndSwap(false, true) {
+			var cur v1alpha1.Allocation
+			if err := c.Get(ctx, client.ObjectKeyFromObject(a), &cur); err != nil {
+				return err
+			}
+			st := metav1.NewTime(shT0)
+			cur.Status.AtProvider.Phase, cur.Status.AtProvider.StartTime = v1alpha1.AllocationRunning, &st
+			if err := c.Status().Update(ctx, &cur); err != nil {
+				return err
+			}
+			if err := c.Create(ctx, shInst("y1", shMD("md-y"), "alloc-a", v1alpha1.InstanceReady)); err != nil {
+				return err
+			}
+			return apierrors.NewConflict(v1alpha1.GroupVersion.WithResource("allocations").GroupResource(), a.Name, errInjected)
+		}
+		return c.Update(ctx, obj, opts...)
+	}}
+	mdz := shMD("md-z")
+	z2 := shInst("z2", mdz, "alloc-a", v1alpha1.InstanceEnded) // sorts after z1: the pass visits it later
+	f, z1 := psUnconfirmedOn(t, funcs, v1alpha1.AllocationPending, true, nil)
+	// z2 must be md-z's own: rebuild it under the fixture's md-z.
+	z2.OwnerReferences[0].UID = f.inst("z1").OwnerReferences[0].UID
+	if err := f.c.Create(context.Background(), z2); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.inst("z2"); got.Status.Phase != v1alpha1.InstanceEnded {
+		t.Fatalf("z2 is %q in the store, want ended: the later tombstone is not exercised", got.Status.Phase)
+	}
+	z1UID = string(z1.UID)
+	err := f.pass("md-z", shT0).instances()
+	if err != nil && !apierrors.IsConflict(err) {
+		t.Fatalf("md-z's pass: %v, want none or a conflict", err)
+	}
+	if !injected.Load() {
+		t.Fatal("z1's confirm was never written: the interleaving did not happen")
+	}
+	got := f.inst("z1")
+	if got.Status.EndReason != v1alpha1.ReasonDrained || len(got.Finalizers) != 0 {
+		t.Errorf("z1 ended %q with finalizers %v, want Drained with its finalizer gone", got.Status.EndReason, got.Finalizers)
+	}
+	a := f.alloc("alloc-a")
+	if claims := strings.Join(psClaims(t, a), ","); claims != "md-x/x1" {
+		t.Errorf("alloc-a's record holds %s, want z1's claim gone with its end", claims)
+	}
+	if v, ok := a.Annotations["hpcburst.groundnuty.github.io/idle-since"]; ok {
+		t.Errorf("alloc-a carries idle-since %s, written from a view older than y1's arrival", v)
+	}
+}
+
+// TestAnUnconfirmedClaimOfADeploymentThatWantsOneAgainStays (HBEP-259, phase 1, An entry goes): md-x's pass read md-y as
+// asking for no Instance, but md-y asks for one again by the time the pass removes the claims no longer used, and its
+// unconfirmed claim on alloc-a, with no Instance yet, is its next placement's: it stays.
+func TestAnUnconfirmedClaimOfADeploymentThatWantsOneAgainStays(t *testing.T) {
+	mdx, mdy := shMD("md-x"), shMD("md-y")
+	x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstanceReady)
+	a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationPending,
+		`[`+apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID))+`,`+apsClaimJSON("md-y", "md-y-0001", "24Gi", "")+`]`)
+	var reads atomic.Int32
+	stale := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		err := c.Get(ctx, key, obj, opts...)
+		if md, ok := obj.(*v1alpha1.ModelDeployment); ok && err == nil && key.Name == "md-y" && reads.Add(1) == 1 {
+			md.Spec.Instances = 0 // the pass's first read of md-y, made before md-y asked for an Instance again
+		}
+		return err
+	}}
+	f := newShFix(t, stale, mdx, mdy, a, x1)
+	f.r.Config.sharing = true
+	if err := f.pass("md-x", shT0).cleanRecords(); err != nil {
+		t.Fatalf("md-x's cleanup: %v", err)
+	}
+	if reads.Load() < 1 {
+		t.Fatal("md-x's pass never read md-y: the case did not happen")
+	}
+	if got := strings.Join(psClaims(t, f.alloc("alloc-a")), ","); got != "md-x/x1,md-y/md-y-0001" {
+		t.Errorf("alloc-a's record holds %s, want md-y's unconfirmed claim kept: md-y asks for an Instance", got)
+	}
+}
+
+// TestAnotherDeploymentsInstanceOfTheSameNameDoesNotKeepAClaim (HBEP-259, phase 1, An entry goes): md-y is gone, so its
+// confirmed claim for y1 goes; an Instance named y1 of another deployment, md-w, live on alloc-a, is not the claim's
+// Instance and doesn't keep it.
+func TestAnotherDeploymentsInstanceOfTheSameNameDoesNotKeepAClaim(t *testing.T) {
+	mdx, mdw := shMD("md-x"), shMD("md-w")
+	x1 := shInst("x1", mdx, "alloc-a", v1alpha1.InstanceReady)
+	w := shInst("y1", mdw, "alloc-a", v1alpha1.InstanceReady)
+	a := shAlloc("alloc-a", "md-x", v1alpha1.AllocationRunning,
+		`[`+apsClaimJSON("md-x", "x1", "24Gi", string(x1.UID))+`,`+apsClaimJSON("md-y", "y1", "24Gi", "0d0e0f10-0000-4000-8000-0000000000dd")+`]`)
+	f := newShFix(t, nil, mdx, mdw, a, x1, w)
+	f.r.Config.sharing = true
+	if err := f.pass("md-x", shT0).cleanRecords(); err != nil {
+		t.Fatalf("md-x's cleanup: %v", err)
+	}
+	if got := strings.Join(psClaims(t, f.alloc("alloc-a")), ","); got != "md-x/x1" {
+		t.Errorf("alloc-a's record holds %s, want md-y's claim gone: md-w's y1 is not its Instance", got)
+	}
+}
