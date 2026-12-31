@@ -150,6 +150,13 @@ type verificationData struct {
 	// computes it (shareverify.go). Both are absent for an unshared Instance, whose record reads as before.
 	Share string `json:"share,omitempty"`
 	Cap   string `json:"cap,omitempty"`
+	// WarmUpSessions is, for an Instance of a shareable Allocation, the most concurrent sessions its warm-up asks and is
+	// judged at: its share of the report's warm-up budget, ceil(1024/n) at most (warmUpShare), as the record's confirmed
+	// claims stood when this verification was recorded (HBEP-259, phase 1, The agent: Several Instances, as ruled on PR
+	// D2: "is judged at it"). The Backend sends it and the pass judges and keys the gate at it, so a co-tenant's claim
+	// leaving between the two changes neither (the science agent's ruling on PR D2, #259 comment 8262305682). Absent for
+	// any other Instance, whose record reads as before.
+	WarmUpSessions int32 `json:"warmUpSessions,omitempty"`
 }
 
 type rehashOutcome struct {

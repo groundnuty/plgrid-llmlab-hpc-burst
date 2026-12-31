@@ -204,13 +204,31 @@ func (b *Backend) startSet(ctx context.Context, a *v1alpha1.Allocation, c agenta
 		}
 		idx := int32(g.Index)
 		di.GPUIndex, di.Launch.ShareBytes = &idx, e.GPUMemory.Value()
-		// Its warm-up asks at most its share of the report's budget (warmUpShare), which the agent checks.
+		// Its warm-up asks at most its share of the report's budget, which the agent checks: the share its verification
+		// record keeps, the one its pass judges it at (warmUpSessions).
 		if ch := di.Checks; ch != nil && ch.WarmUp != nil {
-			ch.WarmUp.TargetSessions = warmUpShare(ch.WarmUp.TargetSessions, a)
+			d, err := b.verificationOf(ctx, in)
+			if err != nil {
+				return nil, err
+			}
+			ch.WarmUp.TargetSessions = warmUpSessions(d, ch.WarmUp.TargetSessions, a)
 		}
 		out = append(out, *di)
 	}
 	return out, nil
+}
+
+// verificationOf reads the data of the Instance's verification record, the one its checks were asked under.
+func (b *Backend) verificationOf(ctx context.Context, in *v1alpha1.Instance) (verificationData, error) {
+	var rec appsv1.ControllerRevision
+	if err := b.Reader.Get(ctx, client.ObjectKey{Namespace: in.Namespace, Name: in.Status.VerificationRecord}, &rec); err != nil {
+		return verificationData{}, agentapi.Errorf(agentapi.CodeUnavailable, "read verification record %s: %v", in.Status.VerificationRecord, err)
+	}
+	var d verificationData
+	if err := json.Unmarshal(rec.Data.Raw, &d); err != nil {
+		return verificationData{}, fmt.Errorf("verification record %s: %w", rec.Name, err)
+	}
+	return d, nil
 }
 
 // desiredInstance renders the Instance's desired state: its launch, its

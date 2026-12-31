@@ -844,7 +844,17 @@ func (p *pass) removeUnusable(a *v1alpha1.Allocation, onA []*v1alpha1.Instance, 
 				kept = append(kept, e)
 			}
 		}
-		return kept, len(kept) != len(entries), nil
+		if len(kept) == len(entries) {
+			return nil, false, nil
+		}
+		// A device that overflowed keeps its judgement once these claims have left (recordOverflow): its refusal record
+		// first, judged on the record this write replaces.
+		if dropsConfirmed(entries, kept) {
+			if err := p.recordOverflow(cur, entries); err != nil {
+				return nil, false, err
+			}
+		}
+		return kept, true, nil
 	})
 	return stored, err
 }

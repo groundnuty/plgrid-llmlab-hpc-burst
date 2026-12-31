@@ -38,6 +38,8 @@ import (
 // with ShareDoesNotFit (endIfShareDoesNotFit), a failed end that counts toward the loop pause and triggers no hold,
 // after writing the refusal record (shareRefusal), which refuses further sharing on that partition (memory) or Provider
 // (agent build) with SpecUnsupported until the profile's gpuMemory or the Provider's agent build differs (refusedOn).
+// A device's record is also written by any pass before it removes a confirmed claim from the record (recordOverflow),
+// so the judgement survives the first claim leaving before a misfit's own pass has run.
 // All of it is gated on the shareable mark, which only placement behind the test-only switch writes.
 
 // recordShareRefused is the value of v1alpha1.LabelRecord on a share refusal record (shareRefusal).
@@ -202,9 +204,10 @@ func (p *pass) writeShareRefusal(r shareRefusal) error {
 }
 
 // loadShareRefusals reads the namespace's share refusal records, for a deployment that places as a share group's
-// member (sharesPlacement): nothing is read for any other deployment.
+// member (sharesPlacement), and for a pass that holds a shareable Allocation (holdsShareable), whose claims it may remove
+// (recordOverflow): nothing is read for any other deployment.
 func (p *pass) loadShareRefusals() error {
-	if !p.sharesPlacement() {
+	if !p.sharesPlacement() && !p.holdsShareable() {
 		return nil
 	}
 	rs, err := readShareRefusals(p.ctx, p.r.Reader, p.key.Namespace)
@@ -303,25 +306,90 @@ func (p *pass) endIfShareDoesNotFit(in *v1alpha1.Instance, alloc *v1alpha1.Alloc
 	if !misfit {
 		return false, nil
 	}
-	if r := m.refusal; r.Kind != "" {
-		r.Provider, r.Allocation, r.Instance = alloc.Labels[v1alpha1.LabelProvider], alloc.Name, in.Name
-		if b := alloc.Spec.ForProvider.Batch; b != nil {
-			if r.Kind == refusedMemory {
-				r.Partition = b.Partition
-			} else {
-				r.AgentDigest = b.AgentDigest
-			}
-		}
-		if r.Kind == refusedMemory {
-			r.GPUMemory, r.AllocationUID = partitionGPUMemory(p.pvOf(alloc.Labels)), alloc.UID
-		}
-		if err := p.writeShareRefusal(r); err != nil {
+	if m.refusal.Kind != "" {
+		if err := p.writeShareRefusal(p.refusalOn(m.refusal, alloc, in.Name)); err != nil {
 			return true, err
 		}
 	}
 	msg := fmt.Sprintf("Allocation %s can't hold its claim: %s", alloc.Name, m.why)
 	return true, p.failNoted(in, alloc, v1alpha1.ReasonShareDoesNotFit, msg,
 		fmt.Sprintf("the job of Allocation %s can't hold the Instance's claim in its share record; the Instance's end message says why", alloc.Name))
+}
+
+// refusalOn is a misfit's refusal (judgeShares) as its record holds it, for the misfit claim of the Instance named
+// instance on the Allocation: the Provider, the Allocation's name and the Instance's for the message; for a device, the
+// partition, its gpuMemory as the pass's view of the Provider gives it, and the Allocation's UID; for an agent build, the
+// build's digest. One function for every writer, so the same refusal found by two passes is one record (shareRefusalName).
+func (p *pass) refusalOn(r shareRefusal, alloc *v1alpha1.Allocation, instance string) shareRefusal {
+	r.Provider, r.Allocation, r.Instance = alloc.Labels[v1alpha1.LabelProvider], alloc.Name, instance
+	if b := alloc.Spec.ForProvider.Batch; b != nil {
+		if r.Kind == refusedMemory {
+			r.Partition = b.Partition
+		} else {
+			r.AgentDigest = b.AgentDigest
+		}
+	}
+	if r.Kind == refusedMemory {
+		r.GPUMemory, r.AllocationUID = partitionGPUMemory(p.pvOf(alloc.Labels)), alloc.UID
+	}
+	return r
+}
+
+// holdsShareable reports whether an Allocation of the pass, its own or one another deployment created, is shareable.
+func (p *pass) holdsShareable() bool {
+	for _, m := range []map[string]*v1alpha1.Allocation{p.allocs, p.foreign} {
+		for _, a := range m {
+			if shareable(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dropsConfirmed reports whether a record's next value leaves out a confirmed claim of its current one.
+func dropsConfirmed(entries, next []v1alpha1.ShareEntry) bool {
+	for _, e := range entries {
+		if e.UID != "" && claimIndex(next, e.Deployment, e.Instance) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// recordOverflow writes the refusal record of each device of a shareable Allocation whose confirmed claims its agent's
+// latest registration can't hold (judgeShares) and that has no record yet, before a confirmed claim leaves the
+// Allocation's share record (HBEP-259, phase 1, When the job doesn't fit what was claimed; the science agent's ruling on
+// PR D2, #259 comment 8262305682: "the refusal record written before the first claim leaves"). Without it a device that
+// overflowed loses its judgement once the claim held there, the first, leaves before a misfit's own pass has written the
+// record (endIfShareDoesNotFit): the claims left could fit, and the next one, never held, would be listed after the
+// first list began, its image built beside a loaded engine. The record names the claim held when it overflowed, the
+// first (keptUID), and the misfit it found first; the record's name doesn't depend on which, so a misfit's own pass
+// finds the same record. A device with a record already keeps it (overflowedOn). Nothing is written for an Allocation
+// that isn't shareable, or whose agent hasn't registered with this controller: until it has, nothing is listed.
+func (p *pass) recordOverflow(a *v1alpha1.Allocation, entries []v1alpha1.ShareEntry) error {
+	if !shareable(a) {
+		return nil
+	}
+	regs := p.r.Backend.registrations(a.UID)
+	if len(regs) == 0 {
+		return nil
+	}
+	claims := confirmedClaims(entries)
+	misfits := judgeShares(claims, regs[len(regs)-1], overflowedOn(p.shareRefusals, a))
+	for _, e := range claims {
+		m, ok := misfits[claimKey{e.Deployment, e.Instance}]
+		if !ok || m.refusal.Kind != refusedMemory {
+			continue
+		}
+		if _, was := overflowedOn(p.shareRefusals, a)(m.refusal.Position); was {
+			continue
+		}
+		if err := p.writeShareRefusal(p.refusalOn(m.refusal, a, e.Instance)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // warmUpShare is the most concurrent sessions a listed Instance's warm-up asks, and is judged at (HBEP-259, phase 1, The
@@ -342,4 +410,16 @@ func warmUpShare(target int32, a *v1alpha1.Allocation) int32 {
 		return target
 	}
 	return min(target, agentapi.MaxWorkerTargetSessions(n))
+}
+
+// warmUpSessions is the warm-up a listed Instance asks and is judged at: the share its verification record keeps
+// (verificationData.WarmUpSessions), written when its claims were read for the verification, so the Backend that sends
+// it and the pass that judges it read one number whatever claims leave between them (the science agent's ruling on PR
+// D2, #259 comment 8262305682); a record without one (written before it was kept) reads the share from the record as
+// it is now (warmUpShare).
+func warmUpSessions(d verificationData, target int32, a *v1alpha1.Allocation) int32 {
+	if d.WarmUpSessions > 0 {
+		return d.WarmUpSessions
+	}
+	return warmUpShare(target, a)
 }

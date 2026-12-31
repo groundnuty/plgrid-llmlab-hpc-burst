@@ -311,6 +311,12 @@ func (p *pass) endAlone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error
 			return err
 		}
 	}
+	// A device that overflowed keeps its judgement once this claim has left (recordOverflow): its refusal record first.
+	if dropsConfirmed(entries, kept) {
+		if err := p.recordOverflow(alloc, entries); err != nil {
+			return err
+		}
+	}
 	v, err := v1alpha1.EncodeShares(kept)
 	if err != nil {
 		return err
