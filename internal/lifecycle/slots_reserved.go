@@ -198,7 +198,9 @@ func reservedAndReadsFrom(ctx context.Context, r client.Reader, snap slotSnapsho
 		if joinedElsewhere(in, a) {
 			a, made = nil, false
 		}
-		if countable(in) && !made && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
+		// A joined Instance never has an Allocation made under its name (The joined mark: it ends instead), so a joined
+		// replacement whose Allocation is gone holds no slot for one: none is ever submitted for it.
+		if countable(in) && !made && joinedOf(in) == "" && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
 			out = append(out, reservedSlot{key: allocKey, deployment: deploymentKey(in), kind: slotForOwnAllocation, created: in.CreationTimestamp.Time, uid: string(in.UID), gpus: launchGPUs(in)})
 			continue
 		}
