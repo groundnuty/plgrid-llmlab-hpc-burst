@@ -370,7 +370,7 @@ func TestAJoinedInstanceIsOnlyOnTheAllocationItJoinedInTheFairShareStep(t *testi
 	t.Run("an empty Allocation of a deployment that releases for fair share (step 1)", func(t *testing.T) {
 		f := newFsFix()
 		f.md("a", true, v1alpha1.RetentionKeep)
-		shared(f.alloc("a-empty", "a", 1, fsNow.Add(-2*time.Hour)))
+		f.alloc("a-empty", "a", 1, fsNow.Add(-2*time.Hour))
 		f.md("z", false, v1alpha1.RetentionKeep)
 		joined(f.inst("z0", "z", "a-empty", v1alpha1.InstanceReady, "", fsNow.Add(72*time.Hour)), "uid-earlier")
 		f.fill(8) // 1 + 8 = 9
