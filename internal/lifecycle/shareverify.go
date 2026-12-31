@@ -156,18 +156,33 @@ func judgeCap(data verificationData, v *agentapi.VerifyResult, share, injected s
 }
 
 // keyShare adds a shared Instance's share and co-tenancy to its gate key (HBEP-259, phase 1, The throughput gate):
-// its claim's gpuMemory, and the claims on its device, itself included, in its Allocation's share record as the pass
-// that judges its settled warm-up reads it. An Instance without a claim keeps its key as it is, unless its deployment
-// declares a share: then why says so, and the gate records only, since a shared Instance is never judged against a
-// whole-GPU entry.
-func (p *pass) keyShare(in *v1alpha1.Instance, key *v1alpha1.ReferenceKey) (why string, err error) {
-	s, shared, err := shareOf(in, p.allocFor(in))
+// its claim's gpuMemory, and its device's co-tenancy when its warm-up ran: the one its verification record keeps
+// (verificationData.CoTenancy, written with the warm-up share the warm-up ran at), else the claims on its device as
+// the pass that judges its settled warm-up reads them (shareOf). record, when given, names the verification record the
+// warm-up ran under. An Instance without a claim keeps its key as it is, unless its deployment declares a share: then
+// why says so, and the gate records only, since a shared Instance is never judged against a whole-GPU entry.
+func (p *pass) keyShare(in *v1alpha1.Instance, key *v1alpha1.ReferenceKey, records ...string) (why string, err error) {
+	record := ""
+	if len(records) > 0 {
+		record = records[0]
+	}
+	alloc := p.allocFor(in)
+	s, shared, err := shareOf(in, alloc)
 	switch {
 	case err != nil:
 		return "", err
 	case shared:
 		q := v1alpha1.ShareQuantity(s.gpuMemory.String())
 		n := s.coTenancy
+		if record != "" && shareable(alloc) {
+			d, found, err := p.r.readVerification(p.ctx, in.Namespace, record)
+			if err != nil {
+				return "", err
+			}
+			if found && d.CoTenancy > 0 {
+				n = d.CoTenancy
+			}
+		}
 		key.Share, key.CoTenancy = &q, &n
 	case p.declaresShare():
 		return "its deployment declares a share, and its Allocation's share record holds no claim for it, so its share and co-tenancy are not known", nil

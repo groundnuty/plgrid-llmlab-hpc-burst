@@ -88,7 +88,11 @@ func (p *pass) gateJudge(in *v1alpha1.Instance, sh shapes, ws []gateWorker) (gat
 	}
 	// A shared Instance's key carries its share and co-tenancy, so it matches only an entry of both, and an unshared
 	// one's is as before, matching only a whole-GPU entry (HBEP-259, phase 1, The throughput gate).
-	why, err := p.keyShare(in, &key)
+	record := ""
+	if len(ws) > 0 {
+		record = ws[0].record // a shared Instance has one worker (HBEP-259, phase 1, The declaration)
+	}
+	why, err := p.keyShare(in, &key, record)
 	if err != nil {
 		return gateWork{}, err
 	}

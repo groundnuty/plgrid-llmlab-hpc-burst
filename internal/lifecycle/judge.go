@@ -157,6 +157,12 @@ type verificationData struct {
 	// leaving between the two changes neither (the science agent's ruling on PR D2, #259 comment 8262305682). Absent for
 	// any other Instance, whose record reads as before.
 	WarmUpSessions int32 `json:"warmUpSessions,omitempty"`
+	// CoTenancy is, beside WarmUpSessions, the Instance's device's co-tenancy as its warm-up runs: the claims on its
+	// device in the share record when this verification was recorded, itself included, a dead one not (shareOf). The
+	// gate keys the Instance at it (keyShare), so a co-tenant leaving during the warm-up doesn't change the key
+	// (HBEP-259, phase 1, The throughput gate: "when its warm-up ran"; the science agent's ruling on PR D3, #259 comment
+	// 8266329701). Absent for any other Instance.
+	CoTenancy int32 `json:"coTenancy,omitempty"`
 }
 
 type rehashOutcome struct {

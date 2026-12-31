@@ -353,9 +353,15 @@ func (p *pass) verified(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, v *ag
 		if data, wait, err = p.shareVerification(in, alloc, data, v); err != nil || wait {
 			return err
 		}
-		// The warm-up this verification's Instance asks and is judged at, kept with it (warmUpSessions).
+		// The warm-up this verification's Instance asks and is judged at, kept with it (warmUpSessions), and its device's
+		// co-tenancy, which the gate keys it at (keyShare).
 		if shareable(alloc) {
 			data.WarmUpSessions = warmUpShare(sh.targetSessions, alloc)
+			if s, found, err := shareOf(in, alloc); err != nil {
+				return err
+			} else if found {
+				data.CoTenancy = s.coTenancy
+			}
 		}
 		data.Instance, data.DeploymentID, data.Generation = in.Name, string(in.Spec.DeploymentID), gen
 		data.Restart = restartKind(in)
