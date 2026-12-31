@@ -279,10 +279,14 @@ func (b *planBuilder) view(a *v1alpha1.Allocation, base fateView) fateView {
 }
 
 // addFate adds the Allocation target for what retention does with an Allocation the plan empties: kept, or
-// released at once. A trim, over-allocation's own, needs no approval.
+// released at once. A trim, over-allocation's own, needs no approval. An Allocation with a share record follows every
+// one of its deployments' retention (sharedFate).
 func (b *planBuilder) addFate(a *v1alpha1.Allocation, base fateView, trim bool) {
 	v := b.view(a, base)
 	effect, until := allocationFate(a, v, b.req.at)
+	if members := b.sharedPlanMembers(a, v); members != nil {
+		effect, until = sharedFate(members, b.req.at)
+	}
 	needs, rule := allocationNeeds(effect)
 	if effect == v1alpha1.PlanEffectKeep {
 		rule = ruleKeep + ", until " + keepDate(until)

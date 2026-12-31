@@ -345,8 +345,8 @@ func (p *pass) tombstone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) erro
 	owes := alloc != nil && alloc.DeletionTimestamp.IsZero() && p.owesRelease(in, alloc)
 	if owes && len(p.occupants(alloc.Name)) == 0 {
 		// The same cause as the release that failed or was cut short: the one already written, keep on failure's bound, or
-		// the failure's reason.
-		if err := p.deleteAllocation(alloc, failureReleaseCause(in, alloc)); err != nil {
+		// the failure's reason. A marked Instance's owed release names it first (markReleasedByFailure).
+		if err := p.deleteAllocation(alloc, failureReleaseCause(in, alloc), func() error { return p.markReleasedByFailure(in, alloc) }); err != nil {
 			return err
 		}
 	} else if err := p.anchorIfLast(alloc); err != nil {
