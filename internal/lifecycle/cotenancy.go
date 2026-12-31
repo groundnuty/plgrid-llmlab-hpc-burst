@@ -244,3 +244,15 @@ func ladderSpent(recent []v1alpha1.InstanceRestart, force, worker, skip string, 
 	}
 	return instTries >= attempts
 }
+
+// coTenantExempt reports whether a spent ladder's RestartLoop end holds no deployment ID: only when a restart in it was
+// a co-tenant's crash (signalCoTenantCrash) and the ladder would not be spent without those (ladderSpent). With no such
+// restart, which every unshared Instance's ladder is, it is false, and the end holds as before.
+func coTenantExempt(recent []v1alpha1.InstanceRestart, force, worker string, attempts int32) bool {
+	for _, r := range recent {
+		if r.Signal == signalCoTenantCrash {
+			return !ladderSpent(recent, force, worker, signalCoTenantCrash, attempts)
+		}
+	}
+	return false
+}

@@ -245,7 +245,7 @@ func (p *pass) climbWith(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, sign
 	if part == "" {
 		// Spent: a RestartLoop end. It holds no deployment ID when the ladder would not be spent without the restarts
 		// its co-tenants' crashes caused (HBEP-259, phase 1, Crashes are correlated; cotenancy.go).
-		if !ladderSpent(recent, force, worker, signalCoTenantCrash, st.attemptsPerRung) {
+		if coTenantExempt(recent, force, worker, st.attemptsPerRung) {
 			if p.holdExempt == nil {
 				p.holdExempt = map[types.UID]bool{}
 			}

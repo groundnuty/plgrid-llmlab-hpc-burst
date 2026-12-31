@@ -423,3 +423,18 @@ func TestACoTenantsCrashOnTheDeviceDoesNotCountTowardTheHold(t *testing.T) {
 		}
 	})
 }
+
+// TestALadderWithNoCoTenantCrashHoldsAsBefore: a ladder none of whose restarts was a co-tenant's crash is judged as
+// before, whatever its restarts' rungs: two whole-Instance restarts that a spent router rung forced (signal
+// ProbeFailing), attemptsPerRung 2, and a third forced there: it is spent and exempts nothing, so its RestartLoop holds.
+func TestALadderWithNoCoTenantCrashHoldsAsBefore(t *testing.T) {
+	recent := []v1alpha1.InstanceRestart{
+		{Part: v1alpha1.PartRouter, Generation: 1, Signal: v1alpha1.ReasonProbeFailing},
+		{Part: v1alpha1.PartRouter, Generation: 2, Signal: v1alpha1.ReasonProbeFailing},
+		{Part: v1alpha1.PartInstance, Generation: 1, Signal: v1alpha1.ReasonProbeFailing},
+		{Part: v1alpha1.PartInstance, Generation: 2, Signal: v1alpha1.ReasonProbeFailing},
+	}
+	if coTenantExempt(recent, v1alpha1.PartInstance, v1alpha1.WorkerName(0), 2) {
+		t.Errorf("a ladder with no CoTenantCrash restart is exempt from the hold; want it judged as before (spent, held)")
+	}
+}
