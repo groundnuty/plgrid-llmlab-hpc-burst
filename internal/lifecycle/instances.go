@@ -524,6 +524,9 @@ func (p *pass) settingsOf(pv *providerView) settings {
 // agentView is what the controller knows of an Instance's agent in this pass.
 type agentView struct {
 	report *agentapi.InstanceReport
+	// listed is the Allocation's report's list, when its agent runs from a list (HBEP-259, phase 1): every Instance it
+	// reports, this one's entry among them; nil in the single form.
+	listed []agentapi.InstanceReport
 	// reportAt is when the controller received the Report (its clock), and
 	// reportTime the Report's own Time (the agent's clock).
 	reportAt    time.Time
@@ -573,6 +576,11 @@ func (p *pass) running(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error 
 			return p.fail(in, alloc, v1alpha1.ReasonRequeued,
 				fmt.Sprintf("the job registered again as agent %s with restart count %d: a requeue", reg.agentInstanceID, reg.restartCount))
 		}
+	}
+	// On a shareable Allocation, the registration judged against the claims: an Instance whose claim the job can't hold
+	// ends ShareDoesNotFit (HBEP-259, phase 1, When the job doesn't fit what was claimed; sharefit.go).
+	if done, err := p.endIfShareDoesNotFit(in, alloc); done || err != nil {
+		return err
 	}
 	pv := p.pvOf(in.Labels)
 	st := p.settingsOf(pv)
@@ -628,9 +636,11 @@ func (p *pass) agent(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, st setti
 	}
 	if rep != nil && from == in.Status.Agent.AgentInstanceID {
 		reportAt = at
-		if rep.Instance != nil && rep.Instance.UID == string(in.UID) {
-			av.report, av.reportAt, av.reportTime = rep.Instance, at, rep.Time
+		// Its entry, by UID: the single Instance, or its entry in a list (HBEP-259, phase 1).
+		if ir := instanceReportOf(rep, string(in.UID)); ir != nil {
+			av.report, av.reportAt, av.reportTime = ir, at, rep.Time
 		}
+		av.listed = rep.Instances
 	}
 	last := lastAgentSign(p.mem.started, startInstr, reportAt)
 	deadline := agentDeadline(p.mem.started, startInstr, reportAt, st.agentTimeout)

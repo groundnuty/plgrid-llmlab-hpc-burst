@@ -106,6 +106,7 @@ var guideNames = map[string]string{
 	"AllocationLost":       v1alpha1.ReasonAllocationLost,
 	"AllocationRefused":    v1alpha1.ReasonAllocationRefused,
 	"AllocationEndedEarly": v1alpha1.ReasonAllocationEndedEarly,
+	"ShareDoesNotFit":      v1alpha1.ReasonShareDoesNotFit,
 	"Requeued":             v1alpha1.ReasonRequeued,
 	"Drained":              v1alpha1.ReasonDrained,
 	"HedgeLost":            v1alpha1.ReasonHedgeLost,

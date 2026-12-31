@@ -276,6 +276,12 @@ func TestTheControllersShareRefusals(t *testing.T) {
 				opts = append(opts, withPartition(func(p *v1alpha1.PartitionProfile) { tc.partition(p) }))
 			}
 			rg := psRig(t, append(opts, tc.opts...)...)
+			if tc.why == "" {
+				// A row that is placed keeps its job in the queue: the table judges placement, before any agent registers.
+				// The rig's agent registers without the instances capability, which ends every claim once its job runs
+				// (TestAMissingCapabilityEndsEveryClaim).
+				rg.batch.Enqueue(pfake.Script{QueueWait: 3 * time.Hour})
+			}
 			judged, submitted := "md-x", 0
 			if tc.group {
 				rg.create(psShared("md-x", "24Gi", "md-y"))

@@ -177,6 +177,9 @@ type pass struct {
 	// sizingRefused collects the Providers that refused the spec's size, by
 	// name, with the refusal.
 	sizingRefused map[string]string
+	// shareRefusals are the namespace's share refusal records, read only for a deployment that places as a share group's
+	// member (loadShareRefusals; sharefit.go).
+	shareRefusals []shareRefusal
 	// hostShareRefused names the Providers of sizingRefused that refused only the deployment's host share
 	// (hostshare.go): an unsupported spec only when no allowed Provider's partition fits it (noProvider).
 	hostShareRefused map[string]bool
@@ -406,7 +409,11 @@ func (p *pass) observe() error {
 		return a.Name < b.Name
 	})
 	// What the share records need, read only for a record (shares.go).
-	return p.loadShares()
+	if err := p.loadShares(); err != nil {
+		return err
+	}
+	// The share refusals, read only for a member of a share group behind the switch (sharefit.go).
+	return p.loadShareRefusals()
 }
 
 // ownedBy reports whether the Instance belongs to the ModelDeployment: its

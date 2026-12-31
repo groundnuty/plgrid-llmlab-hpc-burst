@@ -44,6 +44,8 @@ var endOutcome = map[string]string{
 	v1alpha1.ReasonSpecUnsupported:             "", // its Allocation can never be placed: the spec's, not a start's
 	v1alpha1.ReasonAllocationRefused:           "", // refused at submission: its job never started
 	string(v1alpha1.ConditionSubmittedAsOther): "", // submitted under another identity: the configuration's, not a start's
+	// The job can't hold its claim (HBEP-259, phase 1): the profile's gpuMemory or the agent build's, not a start's.
+	v1alpha1.ReasonShareDoesNotFit: "",
 }
 
 // startOutcomeOf returns the start-up outcome an Instance adds, and false when it adds none: its Allocation's job has

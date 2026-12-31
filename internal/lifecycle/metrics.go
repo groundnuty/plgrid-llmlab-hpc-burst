@@ -236,7 +236,8 @@ func (c *instanceCollector) collect(out []prometheus.Metric) []prometheus.Metric
 		} else {
 			rep = nil
 		}
-		if rep == nil || rep.Instance == nil || rep.Instance.UID != string(e.uid) {
+		ir := instanceReportOf(rep, string(e.uid)) // its entry, by UID, in the single form or a list (HBEP-259, phase 1)
+		if ir == nil {
 			// No report of this Instance from its agent since this controller
 			// started, so no worker is reported: the alpha Instance's one
 			// desired worker (the Backend's desiredInstance) stands in, and
@@ -247,12 +248,12 @@ func (c *instanceCollector) collect(out []prometheus.Metric) []prometheus.Metric
 			out = collectUnreported(out, e, unreachable)
 			continue
 		}
-		av := agentView{report: rep.Instance, reportAt: at, reportTime: rep.Time, unreachable: unreachable, now: now, probeInterval: e.probeInterval}
-		gen := strconv.FormatInt(rep.Instance.Generation, 10)
+		av := agentView{report: ir, reportAt: at, reportTime: rep.Time, unreachable: unreachable, now: now, probeInterval: e.probeInterval}
+		gen := strconv.FormatInt(ir.Generation, 10)
 		reported := map[string]bool{}
-		for i := range rep.Instance.Workers {
-			out = collectWorker(out, e, av, &rep.Instance.Workers[i], gen)
-			reported[rep.Instance.Workers[i].Name] = true
+		for i := range ir.Workers {
+			out = collectWorker(out, e, av, &ir.Workers[i], gen)
+			reported[ir.Workers[i].Name] = true
 		}
 		// With several workers, a worker of launch.workers that the report lacks shows as unknown, never
 		// absent (HBEP-7, Several workers, Metrics; HBEP-8, Unknown samples: stale, unless the agent is
