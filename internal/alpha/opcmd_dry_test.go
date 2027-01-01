@@ -12,7 +12,8 @@ import (
 // failure it must raise.
 var opDryCases = []dryCase{
 	{"", ""},
-	{"no-foreign", ""}, // no other stack's job at the time: SAFE still holds, and the text says the shared-login path was not exercised
+	{"no-foreign", ""},     // no other stack's job at the time: SAFE still holds, and the text says the shared-login path was not exercised
+	{"marker-foreign", ""}, // another stack's job identified by its stack marker, so listed with no provider prefix: it shares no prefix with the run's Provider
 	{"check-fails", "hpcburst check gave FAIL, exit 1; want PASS, exit 0"},
 	{"check-not-run", "hpcburst check did not run"},
 	{"serving-safe", "while serving, can-submit gave SAFE, exit 0; want UNSAFE, exit 1"},
@@ -111,6 +112,8 @@ func (d *drySteps) OperatorCommands(_ context.Context, p Plan) (OperatorObs, err
 	case d.fault("foreign-own"):
 		o.AfterEnd.Foreign = append(o.AfterEnd.Foreign, ForeignJob{Name: tag, ProviderPrefix: "alpha-dry"})
 		o.QueueAfter = append(o.QueueAfter, QueueJob{Name: tag, State: "COMPLETED"})
+	case d.fault("marker-foreign"):
+		o.AfterEnd.Foreign[0].ProviderPrefix, o.AfterEdit.Foreign[0].ProviderPrefix = "", ""
 	case d.fault("shared-prefix"):
 		o.Provider = "sano"
 		o.AfterEnd.Foreign[0].ProviderPrefix = "sano-a100"
