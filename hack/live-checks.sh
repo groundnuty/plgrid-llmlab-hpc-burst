@@ -33,11 +33,12 @@
 # A prebuilt set lets an alpha row run on a host with no room for its builds (the rows that prepare_alpha builds for: alpha-*, beta-* and
 # tunnel-hour-* that run the stack). --build-prebuilt, on a host of this one's kind (the same OS, architecture and C library, since the host
 # binaries and the test binary run here), in a clean checkout, builds what the row's run would build here (alpha_build, the one build of both)
-# into a new directory, and writes its MANIFEST last: the commit, the row, the Go that built it and the sha256 of every file (the format is at
-# check_prebuilt). Copy the directory here with its modes (tar, or rsync -a), onto LIVE_OUT_DIR's file system so that it is linked, not copied,
-# and name it in LIVE_ALPHA_PREBUILT: the row then builds nothing, and runs from the set only if its MANIFEST names this checkout's HEAD,
-# in a clean checkout, and this row, and the set's files are exactly the ones listed, each with its sha256. Anything else FAILs the row
-# before the run lock, so before anything is submitted. The output names the set's commit.
+# with the pinned Go (go.mod's go line, pinned in hack/go-pins.txt, on linux/amd64; any other is refused), into a new directory, and writes its
+# MANIFEST last: the commit, the row, the Go that built it and the sha256 of every file (the format is at check_prebuilt). Copy the directory
+# here with its modes (tar, or rsync -a), onto LIVE_OUT_DIR's file system so that it is linked, not copied, and name it in LIVE_ALPHA_PREBUILT:
+# the row then builds nothing, and runs from the set only if its MANIFEST names this checkout's HEAD, in a clean checkout, this row and the
+# pinned Go, and the set's files are exactly the ones listed, each with its sha256. Anything else FAILs the row before the run lock, so before
+# anything is submitted. The output names the set's commit.
 #
 # alpha-sano-model-attach (issue #735; the owner's direction of 16 Dec 2026) is a local row of a different kind: the model rows' checks, the same code
 # (internal/modelcheck, which internal/alpha's sanomodel_attach.go wraps), run against a deployment that a persistent service stack already serves on Sano, read-only. It has no job of its own and
@@ -2134,13 +2135,24 @@ prebuilt_files() {
   ( cd "$1" && find . -type f -printf '%P\n' ) | awk '$0 != "MANIFEST"' | LC_ALL=C sort
 }
 
+# pinned_go: the one Go a prebuilt set may be built with, as `go version` prints it: go.mod's go line, which hack/go-pins.txt must pin for amd64,
+# on linux/amd64, the one platform pinned. hack/fetch-go.sh --pinned-version reads both files, so this script holds no second reading of them;
+# the variables that point that script at other files, for its own tests, are dropped, so that the caller's shell cannot move the pin. Fails when
+# go.mod names no pinned release. Without it, a set built with another Go would match its own MANIFEST and run binaries the release does not ship.
+pinned_go() {
+  local v
+  v=$(env -u GO_MOD_FILE -u GO_PINS_FILE bash "$ROOT/hack/fetch-go.sh" --pinned-version 2>/dev/null) || return 1
+  [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf 'go version go%s linux/amd64\n' "$v"
+}
+
 # check_prebuilt <name> <dir>: whether <dir> is a prebuilt set for the row in this checkout, read in full before anything is used: its MANIFEST,
 # each line of its one form; the row; the commit, the checkout's HEAD, exactly, in a checkout with no change (git status --porcelain, untracked
-# files too); nothing in <dir> but regular files and directories, and its files exactly the ones listed; the test binary and the three host
+# files too); the Go it was built with, the pinned Go exactly (pinned_go); nothing in <dir> but regular files and directories, and its files exactly the ones listed; the test binary and the three host
 # binaries, which this host runs, listed and executable (a sha256 does not cover a mode); and each file's sha256 the one listed. On success
 # PB_COMMIT, PB_GO, PB_PATHS and PB_SUMS hold what it read; on a refusal PB_WHY says why, and the build log (stderr) says which files.
 check_prebuilt() {
-  local n=$1 d=$2 m=$2/MANIFEST line i=0 row="" head st found listed p s bad=0
+  local n=$1 d=$2 m=$2/MANIFEST line i=0 row="" head st found listed p s bad=0 want
   local re_commit='^commit ([0-9a-f]{40}|[0-9a-f]{64})$' re_row='^row ([a-z0-9-]+)$' re_go="^go ($PREBUILT_GO)\$"
   local re_file='^([0-9a-f]{64})  (.+)$'
   local -A seen=()
@@ -2171,6 +2183,8 @@ check_prebuilt() {
   [ "$PB_COMMIT" = "$head" ] || { PB_WHY="it was built from commit $PB_COMMIT, and this checkout is at $head"; return 1; }
   st=$(git -C "$ROOT" status --porcelain --untracked-files=normal 2>/dev/null) || { PB_WHY="this checkout's state could not be read"; return 1; }
   [ -z "$st" ] || { PB_WHY="this checkout has changes (git status --porcelain), so it is not the commit the set was built from"; return 1; }
+  want=$(pinned_go) || { PB_WHY="the pinned Go could not be read (hack/fetch-go.sh --pinned-version: go.mod's go line, pinned in hack/go-pins.txt)"; return 1; }
+  [ "$PB_GO" = "$want" ] || { PB_WHY="it was built with $PB_GO, and the pinned Go is $want (go.mod's go line, pinned in hack/go-pins.txt)"; return 1; }
   p=$(find "$d" -mindepth 1 ! -type f ! -type d -printf '%P\n' 2>/dev/null) || { PB_WHY="its files could not be listed"; return 1; }
   [ -z "$p" ] || { printf 'not a regular file or a directory: %s\n' "$p" >&2; PB_WHY="it holds a link or a special file"; return 1; }
   found=$(prebuilt_files "$d") || { PB_WHY="its files could not be listed"; return 1; }
@@ -2217,13 +2231,13 @@ use_alpha_prebuilt() {
 }
 
 # build_prebuilt <name> <dir>: --build-prebuilt: alpha_build for the row into <dir>, then its MANIFEST (above), written last, so that a set with a
-# MANIFEST is whole. It refuses (exit 3) a checkout with any change, untracked files too, since the MANIFEST names the commit and an untracked source
+# MANIFEST is whole. It refuses (exit 3) a go that is not the pinned Go (pinned_go), a checkout with any change, untracked files too, since the MANIFEST names the commit and an untracked source
 # file would be built in, and a checkout that changed during the build; it takes only a row that prepare_alpha builds for, by its own name, and a
 # <dir> that is new or empty, outside the checkout, so that the set holds nothing else. It reads no settings and asks nothing of a cluster. Its own
 # lines name no path, but the build tools' output, which it passes through as they run, names the set's paths: it is a build's output, not a
 # text to post. Exit 1 when a build fails.
 build_prebuilt() {
-  local n=$1 d=$2 head st gov re files p s count=0 entries
+  local n=$1 d=$2 head st gov re want files p s count=0 entries
   alpha_row "$n" && [ "${STATUS[$n]}" = ready ] || { say "live-checks: --build-prebuilt takes an alpha or beta row that runs the stack, by its own name (see --list)"; return 2; }
   [ -n "$d" ] && d=$(realpath -m -- "$d" 2>/dev/null) && [ -n "$d" ] || { say "live-checks: --build-prebuilt needs the directory to build into"; return 2; }
   # Outside the checkout: a set inside it would be an untracked change to the commit it names, found only once the build had run.
@@ -2238,6 +2252,8 @@ build_prebuilt() {
   gov=$(cd "$ROOT" && go version 2>/dev/null) || gov=""
   re="^$PREBUILT_GO\$"
   [[ $gov =~ $re ]] || { refuse "$n: go version printed nothing this script can record"; return 3; }
+  want=$(pinned_go) || { refuse "$n: the pinned Go could not be read (hack/fetch-go.sh --pinned-version: go.mod's go line, pinned in hack/go-pins.txt)"; return 3; }
+  [ "$gov" = "$want" ] || { refuse "$n: go version reports \"$gov\", and a set is built with the pinned Go, \"$want\" (go.mod's go line, pinned in hack/go-pins.txt; hack/fetch-go.sh installs it)"; return 3; }
   mkdir -p "$d" && mkdir "$d/bin" "$d/agent-builds" || { say "live-checks: the set's directory could not be made"; return 1; }
   say "$n: building the prebuilt set at commit $head ($gov)"
   alpha_build "$n" "$d/$n.test" "$d" || { say "$n: a build step failed (its output is above); no MANIFEST was written"; return 1; }

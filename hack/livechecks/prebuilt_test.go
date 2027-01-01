@@ -21,15 +21,33 @@ import (
 	"testing"
 )
 
-// prebuiltGoVersion is what the fixture's go prints for `go version`.
-const prebuiltGoVersion = "go version go1.26.0 linux/amd64"
+// pinnedRelease is the Go release the repository pins: go.mod's go line (hack/go-pins.txt must list it; hack/gotoolchain checks that), read here
+// by a rule of this test's own.
+func pinnedRelease(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^go\s+([0-9]+\.[0-9]+\.[0-9]+)\s*$`).FindStringSubmatch(string(b))
+	if m == nil {
+		t.Fatal("go.mod has no go line of three numbers")
+	}
+	return m[1]
+}
+
+// pinnedGoLine is what `go version` prints for the pinned release on linux/amd64: the fixture's go prints it unless a test says otherwise
+// (STUB_GO_VERSION), and a set's MANIFEST must name it.
+func pinnedGoLine(t *testing.T) string { return "go version go" + pinnedRelease(t) + " linux/amd64" }
 
 // prebuiltRow is the row most cases use: a stack row with no build of its own beyond the common ones.
 const prebuiltRow = "alpha-athena-handover"
 
 // newPrebuiltWorld is an alpha world in a clean checkout, as a set needs: the fixture's build scripts made executable and its hack/cpu-arch.sh
-// added (newAlphaWorldAt does both after the base commit) are committed, with hack/build-alpha-prebuilt.sh. Its go answers `go version` too, and
-// writes that call down in go-argv as the stub go writes its builds, so that a run that calls go at all shows.
+// added (newAlphaWorldAt does both after the base commit) are committed, with hack/build-alpha-prebuilt.sh, and the pin a set is held to: the
+// repository's hack/fetch-go.sh and hack/go-pins.txt, and go.mod's go line the pinned release. Its go answers `go version` too, with the pinned
+// Go unless STUB_GO_VERSION says another, and writes that call down in go-argv as the stub go writes its builds, so that a run that calls go at
+// all shows.
 func newPrebuiltWorld(t *testing.T) *world {
 	t.Helper()
 	w := newAlphaWorld(t)
@@ -38,6 +56,14 @@ func newPrebuiltWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(w.repo, "hack", "build-alpha-prebuilt.sh"), string(b), 0o755)
+	for f, mode := range map[string]os.FileMode{"fetch-go.sh": 0o755, "go-pins.txt": 0o644} {
+		b, err := os.ReadFile(filepath.Join(repoRoot(t), "hack", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(w.repo, "hack", f), string(b), mode)
+	}
+	write(t, filepath.Join(w.repo, "go.mod"), "module example.test/fx\n\ngo "+pinnedRelease(t)+"\n", 0o644)
 	git(t, w.repo, "add", "-A")
 	git(t, w.repo, "commit", "-q", "-m", "the alpha fixture as it runs")
 	alphaGo := filepath.Join(w.bin, "go-alpha")
@@ -45,7 +71,7 @@ func newPrebuiltWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(w.bin, "go"), `#!/bin/bash
-if [ "$1" = version ]; then printf '%s\n' "$*" >> "$STUB_STATE/go-argv"; echo '`+prebuiltGoVersion+`'; exit 0; fi
+if [ "$1" = version ]; then printf '%s\n' "$*" >> "$STUB_STATE/go-argv"; echo "${STUB_GO_VERSION:-`+pinnedGoLine(t)+`}"; exit 0; fi
 exec '`+alphaGo+`' "$@"
 `, 0o755)
 	if st := git(t, w.repo, "status", "--porcelain"); st != "" {
@@ -57,11 +83,11 @@ exec '`+alphaGo+`' "$@"
 // buildPrebuilt runs the fixture's hack/build-alpha-prebuilt.sh for the row into dir. The script's own lines on its screen are held to the
 // screen rules (no path, no seed); the fixture's build stubs print nothing, so this says nothing of the real build tools' output, which the
 // builder passes through and which names the set's paths (a build's output, not a text to post: the script's header).
-func (w *world) buildPrebuilt(row, dir string) result {
+func (w *world) buildPrebuilt(row, dir string, extra ...string) result {
 	w.t.Helper()
 	cmd := exec.Command(filepath.Join(w.repo, "hack", "build-alpha-prebuilt.sh"), row, dir)
 	cmd.Dir = w.repo
-	cmd.Env = w.env(nil)
+	cmd.Env = w.env(extra)
 	out, err := cmd.CombinedOutput()
 	w.noLeak(string(out))
 	return result{string(out), exitCode(err)}
@@ -225,8 +251,8 @@ func TestAPrebuiltSetIsTheRowsBuildAndTheRowRunsFromItBuildingNothing(t *testing
 			head := w.headOf()
 			w.contains(res, row+": prebuilt set built: ", "commit "+head)
 			m := readManifest(t, set)
-			if m.commit != head || m.row != row || m.goVersion != prebuiltGoVersion {
-				t.Errorf("the MANIFEST names commit %q, row %q, Go %q; want %s, %s, %s", m.commit, m.row, m.goVersion, head, row, prebuiltGoVersion)
+			if m.commit != head || m.row != row || m.goVersion != pinnedGoLine(t) {
+				t.Errorf("the MANIFEST names commit %q, row %q, Go %q; want %s, %s, %s", m.commit, m.row, m.goVersion, head, row, pinnedGoLine(t))
 			}
 			files := filesOf(t, set)
 			delete(files, "MANIFEST")
@@ -259,7 +285,7 @@ func TestAPrebuiltSetIsTheRowsBuildAndTheRowRunsFromItBuildingNothing(t *testing
 			if res.code != 0 {
 				t.Fatalf("the run from the set: exit %d:\n%s", res.code, res.out)
 			}
-			w.contains(res, row+": PASS", row+": using the prebuilt set built from commit "+head+" ("+prebuiltGoVersion+")", "and 0 copied")
+			w.contains(res, row+": PASS", row+": using the prebuilt set built from commit "+head+" ("+pinnedGoLine(t)+")", "and 0 copied")
 			if g := w.stateFile("go-argv"); g != "" {
 				t.Errorf("the run from the set called go:\n%s", g)
 			}
@@ -525,4 +551,42 @@ func TestThePrebuiltSettingIsRefusedForAnyRunButOneAlphaRow(t *testing.T) {
 			t.Errorf("a refused build called go:\n%s", g)
 		}
 	})
+}
+
+// A set is built with the pinned Go and used only when its MANIFEST names it (the science agent on #940): the sha256s check a set against its own
+// MANIFEST alone, so a set built with another Go would pass them, and the row would prove binaries the release does not ship. The builder refuses
+// (exit 3), before it builds anything, a go that reports another release, the pinned one's prefix, or another platform; the run refuses a set whose
+// MANIFEST names another Go, before the run.
+func TestAPrebuiltSetIsBuiltAndUsedOnlyWithThePinnedGo(t *testing.T) {
+	v := pinnedRelease(t)
+	want := pinnedGoLine(t)
+	others := []struct{ name, goLine string }{
+		{"another release", "go version go1.99.0 linux/amd64"},
+		{"the pinned release's prefix", "go version go" + v[:strings.LastIndex(v, ".")] + " linux/amd64"},
+		{"another platform", "go version go" + v + " linux/arm64"},
+	}
+	for _, c := range others {
+		t.Run("the builder, "+c.name, func(t *testing.T) {
+			w := newPrebuiltWorld(t)
+			set := filepath.Join(w.dir, "set")
+			res := w.buildPrebuilt(prebuiltRow, set, "STUB_GO_VERSION="+c.goLine)
+			if res.code != 3 {
+				t.Errorf("exit %d, want 3:\n%s", res.code, res.out)
+			}
+			w.contains(res, "refused: "+prebuiltRow+": go version reports \""+c.goLine+"\", and a set is built with the pinned Go, \""+want+"\"")
+			if _, err := os.Stat(filepath.Join(set, "MANIFEST")); err == nil {
+				t.Errorf("a set built with %s has a MANIFEST", c.goLine)
+			}
+			if g := w.stateFile("go-argv"); g != "version\n" {
+				t.Errorf("the builder called go for more than its version:\n%s", g)
+			}
+		})
+		t.Run("the run, "+c.name, func(t *testing.T) {
+			w := newPrebuiltWorld(t)
+			set := w.builtSet(prebuiltRow)
+			edit(t, filepath.Join(set, "MANIFEST"), "\ngo "+want+"\n", "\ngo "+c.goLine+"\n")
+			w.usePrebuilt(set)
+			w.refusedBeforeTheRun(w.run(nil, "--run", prebuiltRow, "--yes"), prebuiltRow, "it was built with "+c.goLine+", and the pinned Go is "+want)
+		})
+	}
 }

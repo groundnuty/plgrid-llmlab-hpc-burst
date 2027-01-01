@@ -1347,6 +1347,9 @@ beta-athena-now-router|LIVE_OWNER_GO_ATHENA_NOW|60@@beta-athena-now-router|LIVE_
   'hack/live-checks.sh@@status --porcelain --untracked-files=normal 2>/dev/null) || { PB_WHY=@@status --porcelain 2>/dev/null) || { PB_WHY='
   'hack/live-checks.sh@@status --porcelain --untracked-files=normal 2>/dev/null) || { refuse@@status --porcelain 2>/dev/null) || { refuse'
   'hack/live-checks.sh@@  case $d/ in "$ROOT"/*) say@@  case $d/ in "$ROOT"/nowhere/*) say'
+  # The science agent on #940: a set is built with the pinned Go, and used only when its MANIFEST names it.
+  'hack/live-checks.sh@@  [ "$gov" = "$want" ] || { refuse@@  true || { refuse'
+  'hack/live-checks.sh@@  [ "$PB_GO" = "$want" ] || { PB_WHY=@@  true || { PB_WHY='
 )
 # The mutants of a test of this script: a file with one mutant per line, in place of the list above.
 [ -z "${MUTATE_ALPHA_MUTANTS:-}" ] || mapfile -t mutants < "$MUTATE_ALPHA_MUTANTS"
