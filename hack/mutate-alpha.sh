@@ -1326,6 +1326,30 @@ beta-athena-now-router|LIVE_OWNER_GO_ATHENA_NOW|60@@beta-athena-now-router|LIVE_
   'baselineflow.go@@	if !gateAnswered(o.Gate) {@@	if false && !gateAnswered(o.Gate) {'
   # #776's review, point 1: P0's 200 is no answer unless it is a completed stream with tokens.
   'baselinejudge.go@@	case !p0Completed(o.P0.Row):@@	case false && !p0Completed(o.P0.Row):'
+  # The prebuilt sets (LIVE_ALPHA_PREBUILT; prebuilt_test.go): a set is used and nothing is built; a set of another commit, of another row, with a
+  # file changed, missing or not listed, a line with no sha256, a commit's prefix, a link, a host binary that lost its mode, and a dirty checkout
+  # are each refused, and the builder builds from a clean checkout alone; the setting is one alpha row's.
+  'hack/live-checks.sh@@  if [ -n "${S[LIVE_ALPHA_PREBUILT]:-}" ]; then@@  if false; then'
+  'hack/live-checks.sh@@  [ "$PB_COMMIT" = "$head" ] || {@@  true || {'
+  'hack/live-checks.sh@@  [ "$row" = "$n" ] || {@@  true || {'
+  'hack/live-checks.sh@@    if [ "$s" != "${PB_SUMS[$i]}" ]; then@@    if false; then'
+  'hack/live-checks.sh@@  if [ "$found" != "$listed" ]; then@@  if false; then'
+  'hack/live-checks.sh@@[0-9a-f]{64})  (.+)@@[0-9a-f]{0,64})  (.+)'
+  'hack/live-checks.sh@@commit ([0-9a-f]{40}|[0-9a-f]{64})@@commit ([0-9a-f]{7,64})'
+  'hack/live-checks.sh@@  [ -z "$p" ] || { printf@@  true || { printf'
+  'hack/live-checks.sh@@    [ -x "$d/$p" ] || { PB_WHY=@@    true || { PB_WHY='
+  'hack/live-checks.sh@@  [ -z "$st" ] || { PB_WHY=@@  true || { PB_WHY='
+  'hack/live-checks.sh@@  [ -z "$st" ] || { refuse@@  true || { refuse'
+  'hack/live-checks.sh@@    alpha_row "$name" || { say@@    true || { say'
+  'hack/live-checks.sh@@  [ "$#" -eq 1 ] || { say "live-checks: LIVE_ALPHA_PREBUILT@@  true || { say "live-checks: LIVE_ALPHA_PREBUILT'
+  # Carbon's review of the prebuilt sets: a checkout's status.showUntrackedFiles=no hides no untracked file from either check, and a set is built outside
+  # the checkout.
+  'hack/live-checks.sh@@status --porcelain --untracked-files=normal 2>/dev/null) || { PB_WHY=@@status --porcelain 2>/dev/null) || { PB_WHY='
+  'hack/live-checks.sh@@status --porcelain --untracked-files=normal 2>/dev/null) || { refuse@@status --porcelain 2>/dev/null) || { refuse'
+  'hack/live-checks.sh@@  case $d/ in "$ROOT"/*) say@@  case $d/ in "$ROOT"/nowhere/*) say'
+  # The science agent on #940: a set is built with the pinned Go, and used only when its MANIFEST names it.
+  'hack/live-checks.sh@@  [ "$gov" = "$want" ] || { refuse@@  true || { refuse'
+  'hack/live-checks.sh@@  [ "$PB_GO" = "$want" ] || { PB_WHY=@@  true || { PB_WHY='
 )
 # The mutants of a test of this script: a file with one mutant per line, in place of the list above.
 [ -z "${MUTATE_ALPHA_MUTANTS:-}" ] || mapfile -t mutants < "$MUTATE_ALPHA_MUTANTS"
@@ -1375,7 +1399,7 @@ compile_of() {
 # parent-death SIGKILL, which it asks for.
 rehearsal_tests='ExitedSSHD|ZeroRowSignalsNothing|BelowWalksNothing|Guard2Alone|SignalProcs|RefusalIsTheErrorOfClose|WithRelayEnvSelectsNothing|ReportLeaks|CloseReturnsWhen|BeforeItsParent|LeftTheTree|StillAliveAtItsDeadline|StillOutsideTheTree|RelayGuard|ForcedCommandDies|ForcedCommandExecs|GuardFailureIsLogged'
 # The tests of the script's kind.
-script_tests='AccountingRow|TimeoutIs|AccountingRowsGet|ScriptsShapes|EveryAlphaRowRuns|GH200|Conformance|LateJobOnEvery|OwnersGo|ReadAgain|SlotHold|MostJobs|TunnelLease|LeaseBounds|BuildsBefore|PendingBound|PendingPastTheBound|CanBeNotRun|Reach|RealEngineJobPending|RealEngineNotRun|EveryRowInAOneJobSlot|RunsJobsByItsPrefix|NotRunAtItsFirstEnd|DiesMidWait|FrontLabel|FrontRan|LabelReaches|FrontRoles|ATableThat|NeverStarted|EveryRowCanBeNotRun|OnlyAMarkedCleanSkip|AMarkerAnEarlierRow|TimeoutReaches|AnAccountingRowWithNoSlot|HostDialedMode|HandoverRowsLead|LeadMarkersReason|LeadMarkerOnARow|EveryStackRow|TheRowsThatStartNoStack|TunnelRowsLongStream|LongMarkersReason|LongMarkerOnARow|InvalidMarkerOnAnotherRow|TheKeeperRowsNotRunsThroughTheScript|TheKeeperMarkerOnAnotherRow|TheRouterRowsNotRunsThroughTheScript|TheHeliosRouterRowsNotRunsThroughTheScriptPostTheGlibc|TheGlibcMarkerOnAnotherRow|TheBulkRowsFourVerdictsThroughTheScript|TheFindingMarkerIsTheBulkRowsAlone|TheSanoStagingDirectoryAndModeAreRefused|ASanoRowRunsInDirectMode|TheRunsOwnStackIsStoppedBeforeItsJobsAreCancelled|TheStackIsStoppedOnlyAsTheRunNamedIt|AStoppedRunsCleanupReadsForTheSubmissionWindow|TheStoppedCleanupWindowCoversTheProfilesSubmissionWindow|AFailedLLMLabP0ReportsNoSubmissionThroughTheScript|TheAthenaBaseline|TheRunsAllocationsGoBeforeItsStackIsStopped|AnAllocationTheReleaseCannotSeeGoIsSaid|TheReleasesBoundIsTheClosesWait'
+script_tests='AccountingRow|TimeoutIs|AccountingRowsGet|ScriptsShapes|EveryAlphaRowRuns|GH200|Conformance|LateJobOnEvery|OwnersGo|ReadAgain|SlotHold|MostJobs|TunnelLease|LeaseBounds|BuildsBefore|PendingBound|PendingPastTheBound|CanBeNotRun|Reach|RealEngineJobPending|RealEngineNotRun|EveryRowInAOneJobSlot|RunsJobsByItsPrefix|NotRunAtItsFirstEnd|DiesMidWait|FrontLabel|FrontRan|LabelReaches|FrontRoles|ATableThat|NeverStarted|EveryRowCanBeNotRun|OnlyAMarkedCleanSkip|AMarkerAnEarlierRow|TimeoutReaches|AnAccountingRowWithNoSlot|HostDialedMode|HandoverRowsLead|LeadMarkersReason|LeadMarkerOnARow|EveryStackRow|TheRowsThatStartNoStack|TunnelRowsLongStream|LongMarkersReason|LongMarkerOnARow|InvalidMarkerOnAnotherRow|TheKeeperRowsNotRunsThroughTheScript|TheKeeperMarkerOnAnotherRow|TheRouterRowsNotRunsThroughTheScript|TheHeliosRouterRowsNotRunsThroughTheScriptPostTheGlibc|TheGlibcMarkerOnAnotherRow|TheBulkRowsFourVerdictsThroughTheScript|TheFindingMarkerIsTheBulkRowsAlone|TheSanoStagingDirectoryAndModeAreRefused|ASanoRowRunsInDirectMode|TheRunsOwnStackIsStoppedBeforeItsJobsAreCancelled|TheStackIsStoppedOnlyAsTheRunNamedIt|AStoppedRunsCleanupReadsForTheSubmissionWindow|TheStoppedCleanupWindowCoversTheProfilesSubmissionWindow|AFailedLLMLabP0ReportsNoSubmissionThroughTheScript|TheAthenaBaseline|TheRunsAllocationsGoBeforeItsStackIsStopped|AnAllocationTheReleaseCannotSeeGoIsSaid|TheReleasesBoundIsTheClosesWait|Prebuilt'
 # tests_of <path> [control|<names>]: the command that judges a mutant of path, in the array tests. With control, the same command with
 # no mutant: from the binaries kept at the baseline, the tree being as it was. With names (a regexp), that, for those tests alone, to
 # the end. The

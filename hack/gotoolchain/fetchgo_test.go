@@ -235,6 +235,35 @@ func TestFetchGoVersionReadsGoModsGoLine(t *testing.T) {
 	}
 }
 
+// --pinned-version prints go.mod's release only when the pins file holds its line for amd64, whole:
+// hack/live-checks.sh holds a prebuilt set's Go to it. A release with no pin, a patchless go line and a
+// pin line with a broken sum each exit 1, saying why.
+func TestFetchGoPinnedVersionPrintsOnlyAPinnedRelease(t *testing.T) {
+	r := newRelease(t)
+	if out, code := run(t, r.live(), "--pinned-version"); code != 0 || out != fakeVersion+"\n" {
+		t.Errorf("a pinned release: exit %d, output %q, want 0 and %q", code, out, fakeVersion+"\n")
+	}
+	for _, tc := range []struct {
+		name, mod, want string
+		brokenPin       bool
+	}{
+		{"a release with no pin", "module m\n\ngo 1.99.1\n", "is not pinned", false},
+		{"patchless", "module m\n\ngo 1.99\n", "exact version", false},
+		{"a pin with a broken sum", "module m\n\ngo " + fakeVersion + "\n", "are not sha256", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRelease(t)
+			write(t, r.gomod, []byte(tc.mod), 0o644)
+			if tc.brokenPin {
+				r.writePins("not-a-sum", r.goSum)
+			}
+			if out, code := run(t, r.live(), "--pinned-version"); code != 1 || !strings.Contains(out, tc.want) {
+				t.Errorf("exit %d, want 1 saying %q:\n%s", code, tc.want, out)
+			}
+		})
+	}
+}
+
 // A go.mod that is not an exact release, or names one with no pin, stops the run before the first
 // download, so a bump without its pin fails loudly in every job instead of running an unpinned Go.
 func TestFetchGoStopsBeforeAnyDownloadWithoutAnExactPinnedVersion(t *testing.T) {

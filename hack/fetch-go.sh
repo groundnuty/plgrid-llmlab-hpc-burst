@@ -2,6 +2,7 @@
 # Install the pinned Go toolchain that CI runs, from a pinned tarball, and check it.
 #
 # usage: hack/fetch-go.sh --version
+#        hack/fetch-go.sh --pinned-version
 #        hack/fetch-go.sh DOWNLOAD_DIR INSTALL_DIR
 #        hack/fetch-go.sh --check INSTALL_DIR
 #
@@ -14,6 +15,10 @@
 # workflow sets, stays what stops the go command from fetching another toolchain on its own.
 #
 # --version prints go.mod's version (1.26.0) and does nothing else. CI reads it for the cache key.
+#
+# --pinned-version prints the same, but only once the pins file holds that release's line for amd64, whole, and does nothing else
+# (exit 1 when it does not). hack/live-checks.sh holds an alpha row's prebuilt set to it: the Go that builds a set, and the one its
+# MANIFEST names, must be this release on linux/amd64.
 #
 # DOWNLOAD_DIR INSTALL_DIR makes INSTALL_DIR/go the pinned toolchain, in two steps.
 #   1. DOWNLOAD_DIR/<tarball> must have the pinned sha256. When it does, nothing is downloaded. When
@@ -72,6 +77,12 @@ read -r tarball tsha bsha < <(awk -v v="$gover" '$1 !~ /^#/ && NF && $1 == v && 
 [[ ${tsha:-} =~ ^[0-9a-f]{64}$ && ${bsha:-} =~ ^[0-9a-f]{64}$ ]] ||
   die "$pins: the sums of the go $gover line are not sha256 of 64 lowercase hex characters"
 
+if [ "${1:-}" = "--pinned-version" ]; then
+  [ $# -eq 1 ] || die "usage: hack/fetch-go.sh --pinned-version"
+  echo "$gover"
+  exit 0
+fi
+
 case "$(uname -s) $(uname -m)" in
   "Linux x86_64" | "Linux amd64") ;;
   *) die "only linux_amd64 is pinned, and this machine is $(uname -s) $(uname -m)" ;;
@@ -99,7 +110,7 @@ if [ "${1:-}" = "--check" ]; then
   exit 0
 fi
 
-[ $# -eq 2 ] && [ -n "$1" ] && [ -n "$2" ] || die "usage: hack/fetch-go.sh --version | DOWNLOAD_DIR INSTALL_DIR | --check INSTALL_DIR"
+[ $# -eq 2 ] && [ -n "$1" ] && [ -n "$2" ] || die "usage: hack/fetch-go.sh --version | --pinned-version | DOWNLOAD_DIR INSTALL_DIR | --check INSTALL_DIR"
 dl=$1
 inst=$2
 archive=$dl/$tarball

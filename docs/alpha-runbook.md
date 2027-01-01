@@ -185,6 +185,7 @@ The settings file is named by `HPCBURST_LIVE_SETTINGS`: `KEY=VALUE` lines, mode 
 | `LIVE_OUT_DIR` | every row | a private directory for logs and records |
 | `LIVE_LOCK_DIR` | every row | the directory with the hosts' lock files |
 | `LIVE_BUILD_LOCK` | optional | the shared build lock; builds take it, test runs never do |
+| `LIVE_ALPHA_PREBUILT` | optional, one row that runs the stack | the absolute path of a prebuilt set for the one row run with it, which then builds nothing ([Running a row from a prebuilt set](#running-a-row-from-a-prebuilt-set)). With it set, a run of more than one row, or of a row that takes no set (the pre-staging, conformance, accounting, reach and real-engine rows), is refused (exit 3) before anything is built or asked of a cluster |
 | `ACCOUNT_ATHENA_A100` | Athena rows | the grant account for `plgrid-gpu-a100` |
 | `ACCOUNT_HELIOS_GH200` | Helios rows (beta's) | the grant account for `plgrid-gpu-gh200` |
 | `ACCOUNT_SANO_GPU` | Sano rows (beta's, #735) | the account for Sano's `gpu` partition |
@@ -230,6 +231,22 @@ Alpha's host runs the stack rows in `host-dialed` mode, because compute nodes ca
   - `superseded` after a hand-over is expected and final: the agent keeps the newer copy's relay, and nothing needs doing.
   - An event with the reason `RelayFailed`, regarding the Allocation, naming the channel and the cause, means a relay ended for good for another reason than `superseded` or its job's end: `srun` refused the step because the job's step limit is reached, or one channel's sessions came up and dropped more than 120 times within an hour (failures before a session comes up, such as `agent not ready` or a login node down, never count). The controller starts no relay of that channel again while the job runs, unless it restarts, and at the same moment it writes the Allocation's condition `RelayEndedForGood` True, which a controller restart does not lose (if that write fails, its next observation of the Allocation sets it). The lifecycle controller's next pass then ends the Instance with `RelayEndedForGood` and a `failing` event and releases the Allocation, whose finalizer cancels the job, and the planner makes a replacement (issue #304). So the GPU is not held; a row that judges no Instance failed fails, and the cause in the event's message says whether the next job will meet it too.
 - **Cleanup:** the relays stop by PID with the Allocation, and each `srun` step ends with its job at the latest (HBEP-6, Paths), so cancelling the run's jobs by tag, as the cleanup does, also ends their steps.
+
+## Running a row from a prebuilt set
+
+A row that runs the stack (`alpha-*`, `beta-*` and `tunnel-hour-*`, less the pre-staging rows) builds its test binary, the three host binaries, the agent and frpc builds, Envoy's builds for the router rows and the test shim for the bulk row before it takes the slot, which takes gigabytes of scratch (Go's build cache as well as the binaries); a run from a prebuilt set needs only the set's own room. On a host without the room for the build, build the set on another host and run the row from the copy.
+
+1. **Build the set** on a host of the running host's kind, with the same OS, architecture and C library, since the host binaries and the test binary run there, and with the pinned Go first on `PATH`: go.mod's `go` line, which `hack/go-pins.txt` pins, on linux/amd64 (`hack/fetch-go.sh DOWNLOAD_DIR INSTALL_DIR` installs it from its pinned tarball). The builder refuses any other `go version`, exactly, before it builds anything (exit 3): a set's sha256s check it only against its own `MANIFEST`, so a set built with another Go would pass them and the row would prove binaries the release does not ship. Use a clean checkout of the commit to run, and a network that reaches the frp and Envoy releases. Any change in the checkout, an untracked file too, is refused with exit 3, since the set names the commit and an untracked source file would be built in:
+
+   ```
+   hack/build-alpha-prebuilt.sh <row> <new-or-empty-dir-outside-the-checkout>
+   ```
+
+   It is `hack/live-checks.sh --build-prebuilt`, the same build the row's run makes (`alpha_build`), into the directory as the run lays it out: `<row>.test`, `bin/`, `agent-builds/` and, for the bulk row, `test-shim/`. It writes `MANIFEST` last: the format line `hpcburst-alpha-prebuilt 1`, `commit <full hex>`, `row <row>`, `go <go version's output>`, then `<sha256>  <path>` for each file. A set without a `MANIFEST` is not whole. Its output is the build tools' own, which names the set's paths: it is not a text to post.
+2. **Copy it** to the running host with its modes (`tar`, or `rsync -a`: the test binary and the host binaries must stay executable). Put it on `LIVE_OUT_DIR`'s file system, so that the run links the files instead of copying them.
+3. **Run the row** from a clean checkout of the same commit, with `LIVE_ALPHA_PREBUILT=<the set's absolute path>` in the settings file and the rest as for a built run: `hack/live-checks.sh --run <row> --yes`. The row builds nothing and calls no `go`. It first checks the set, with nothing skipped: every `MANIFEST` line in its one form, the commit exactly this checkout's `HEAD` (no prefix), the checkout clean, the row this row, the Go it names the pinned Go exactly, the set's files exactly the ones listed, no link or special file, the test binary and host binaries executable, and every file's sha256 as listed. Anything else is a `FAIL` that says why ("the prebuilt set is refused: ..."; the files concerned are named in the build log), before the run lock and the slot's second look, so before anything is submitted. A set that passes is hard-linked where the build would have put it (copied where linking fails), and the run says `using the prebuilt set built from commit <hex> (<go version>): <n> files, <n> linked and <n> copied`. Then the row runs as it always does.
+
+Unset, nothing changes: every row builds as before.
 
 ## The one-job slot, the jobs a run holds, and the owner's go
 
