@@ -13,11 +13,11 @@ import (
 // (stack.WatchUses): a removed catch-up, a new reader or a context dropped fails
 // it, a read moved before its catch-up does not.
 var watchReaders = map[string]stack.WatchClass{
-	"whyGone":       {Syncs: []string{"KindDeployments|KindInstances"}},
-	"workerRestart": {Syncs: []string{"KindInstances"}},
-	"Handover":      {Syncs: []string{"KindAllocations|KindInstances"}},
-	"NoOverlap":     {Syncs: []string{"KindAllocations|KindDeployments|KindInstances"}},
-	"endDeployment": {Syncs: []string{"KindAllocations"}},
+	"whyGone":        {Syncs: []string{"KindDeployments|KindInstances"}},
+	"workerRestart":  {Syncs: []string{"KindInstances"}},
+	"Handover":       {Syncs: []string{"KindAllocations|KindInstances"}},
+	"NoOverlap":      {Syncs: []string{"KindAllocations|KindDeployments|KindInstances"}},
+	"endDeployments": {Syncs: []string{"KindAllocations"}},
 	// Row A (issue #376; now_flows_test.go).
 
 	"attribution": {Why: "helper: Handover makes the catch-up before it calls this"},
@@ -47,6 +47,9 @@ var watchReaders = map[string]stack.WatchClass{
 	// The serving-window row (#834; servingwindow_flow_test.go).
 	"ServingWindow": {Syncs: []string{"KindAllocations|KindInstances"}},
 	"swReopen":      {Syncs: []string{"KindAllocations|KindInstances"}},
+	// The shared-GPU row (HBEP-259, phase 1; sharedgpu_flow_test.go).
+	"SharedGPU":  {Syncs: []string{"KindAllocations|KindInstances"}},
+	"sharedKill": {Syncs: []string{"KindInstances"}},
 }
 
 func TestWatchInventory(t *testing.T) {

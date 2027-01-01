@@ -270,6 +270,7 @@ alpha-sano-model-nanbeige|cluster|internal/alpha|^TestAlphaSanoModelNanbeige$|HP
 alpha-sano-model-inkling|cluster|internal/alpha|^TestAlphaSanoModelInkling$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-inkling-2-mini.yaml|host|ready
 alpha-sano-operator-commands|cluster|internal/alpha|^TestAlphaSanoOperatorCommands$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-nanbeige43-3b.yaml|host|ready
 alpha-sano-serving-window|cluster|internal/alpha|^TestAlphaSanoServingWindow$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-nanbeige43-3b.yaml|host|ready
+alpha-sano-shared-gpu|cluster|internal/alpha|^TestAlphaSanoSharedGPU$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-shared-nanbeige-inkling.yaml|host|ready
 alpha-sano-model-attach|local|internal/alpha|^TestAlphaSanoModelAttach$|HPCBURST_ATTACH_ROW|-|host|ready
 alpha-sano-handover|cluster|internal/alpha|^TestAlphaSanoHandover$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-qwen25-7b-instruct.yaml|host|ready
 beta-sano-llmlab-baseline|cluster|internal/alpha|^TestBetaSanoLLMLabBaseline$|HPCBURST_ALPHA_ROW|profiles/sano.yaml,profiles/llmlab.yaml,examples/provider-sano-a100.yaml,examples/modeldeployment-sano-qwen3-vl-8b-instruct.yaml,examples/provider-llmlab.yaml,examples/modeldeployment-llmlab.yaml|host|ready
@@ -372,6 +373,7 @@ alpha-sano-model-nanbeige|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:0
 alpha-sano-model-inkling|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-operator-commands|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|202|--qos=gpu1 -J hb-estimate
 alpha-sano-serving-window|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|205|--qos=gpu1 -J hb-estimate
+alpha-sano-shared-gpu|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-sano-handover|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|151|--qos=gpu1 -J hb-estimate
 beta-sano-llmlab-baseline|sano|sano|gpu|-|-|ACCOUNT_SANO_GPU|1|4|65536Mi|01:46:00|150|--qos=gpu1 -J hb-estimate
 alpha-athena-now-nooverlap|athena|athena-now|plgrid-now|-|plgrid-now|ACCOUNT_ATHENA_A100|1|16|125Gi|00:21:00|122|-|10
@@ -413,6 +415,7 @@ alpha-sano-model-nanbeige|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-fron
 alpha-sano-model-inkling|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-sano-operator-commands|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-sano-serving-window|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
+alpha-sano-shared-gpu|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-sano-handover|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 beta-sano-llmlab-baseline|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
 alpha-athena-now-nooverlap|cmd/hpcburst,cmd/hpcburst-controller,cmd/hpcburst-front,cmd/hb-agent
@@ -446,6 +449,7 @@ alpha-sano-model-nanbeige|1
 alpha-sano-model-inkling|1
 alpha-sano-operator-commands|1
 alpha-sano-serving-window|1
+alpha-sano-shared-gpu|1
 alpha-sano-handover|2
 beta-sano-llmlab-baseline|1
 beta-athena-now-llmlab-baseline|1
@@ -555,6 +559,7 @@ alpha-sano-model-nanbeige
 alpha-sano-model-inkling
 alpha-sano-operator-commands
 alpha-sano-serving-window
+alpha-sano-shared-gpu
 alpha-sano-handover
 beta-sano-llmlab-baseline
 beta-athena-now-llmlab-baseline
@@ -1506,7 +1511,7 @@ not_run_verdict() {
   ! slot_marker || [ "$n" = alpha-athena-now-nooverlap ] || return 1
   ! lead_marker || case $n in alpha-athena-handover|alpha-helios-nooverlap|alpha-athena-now-nooverlap|alpha-sano-handover) true ;; *) false ;; esac || return 1
   ! long_marker || case $n in tunnel-hour-*) true ;; *) false ;; esac || return 1
-  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|alpha-sano-operator-commands|alpha-sano-serving-window|beta-sano-llmlab-baseline) true ;; *) false ;; esac
+  ! first_end_marker || case $n in tunnel-hour-*|alpha-sano-serve|alpha-sano-model-nanbeige|alpha-sano-model-inkling|alpha-sano-operator-commands|alpha-sano-serving-window|alpha-sano-shared-gpu|beta-sano-llmlab-baseline) true ;; *) false ;; esac
 }
 
 # row_a_marker: the run's NOT RUN marker says a plgrid-now row's run that did start was not put to the test (internal/alpha,

@@ -184,6 +184,18 @@ var servingWindowFaults = []string{"no-window", "end-time-set", "not-ready", "ch
 	"few-passes", "allocation-after-reopen", "instance-after-reopen", "job-after-reopen", "end-dropped", "reopened", "refused-none", "refused-twice", "refused-no-object",
 	"raised-unread", "raised-fell", "unsafe-after-reopen", "untagged"}
 
+// sharedGPUFaults are the shared-GPU row's failing faults (HBEP-259, phase 1; internal/alpha, sharedgpu_dry_test.go's sgDryCases): a fault per wrong
+// result and per forbidden verification; sharedGPUPassing its faults that pass (a reported cap written with a trailing zero is the cap).
+var sharedGPUFaults = []string{
+	"member-missing", "member-not-ready", "two-allocations", "not-shareable", "share-record-unread", "claim-missing", "claim-unconfirmed",
+	"claim-wrong-gpu", "claim-wrong-share", "cap-unrecorded", "cap-share-wrong", "cap-wrong", "cap-reported-differs", "cap-reported-absent",
+	"verification-failed", "text-503", "not-found", "survivor-503", "survivor-unanswered", "survivor-wrong-instance", "no-chat-while-down",
+	"survivor-restarted", "survivor-not-ready", "victim-not-back", "victim-new-instance", "victim-moved", "victim-two-restarts", "victim-instance-rung",
+	"victim-unverified", "victim-cap-after", "second-allocation", "third-instance", "job-lingers", "untagged",
+}
+
+var sharedGPUPassing = []string{"cap-reported-as-number"}
+
 // betaRouterFaults are the router row's failing faults (issue #521; internal/alpha, dry_betarouter_test.go's betaRouterCases). Its NOT RUNs,
 // a node whose glibc is under 2.30, are TestTheRouterRowsGlibcNotRunThroughTheScript's; the dry run at the minimum is no failure.
 var betaRouterFaults = []string{"not-ready", "no-router-launch", "several-workers", "healthy-zero-at-ready", "healthy-absent-after-restart", "router-refused", "not-serving",
@@ -271,6 +283,8 @@ var dryRows = []dryRow{
 	{"alpha-sano-operator-commands", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", operatorCommandsFaults, []string{"no-foreign"}, nil},
 	// The serving-window row (#834; internal/alpha, servingwindow.go): a fault per wrong result of the window and per forbidden verification.
 	{"alpha-sano-serving-window", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", servingWindowFaults, nil, nil},
+	// The shared-GPU row (HBEP-259, phase 1; internal/alpha, sharedgpu.go): a fault per wrong result and per forbidden verification.
+	{"alpha-sano-shared-gpu", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", sharedGPUFaults, sharedGPUPassing, nil},
 	// The baseline row (issue #764): its failing faults; its INVALID faults end the run with exit 3 (baseline_test.go).
 	{"beta-sano-llmlab-baseline", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", baselineFaults, []string{"long-engine-readings", "engine-waiting-twice", "engine-waiting-blip", "engine-waiting-split", "ratio-wide", "p0-counts-null-events", "engine-waiting-cached", "llmlab-spill-1ms-before-the-cap", "dial-failure-other-target", "dial-failure-wrong-level", "dial-failure-in-error-field", "dial-failure-malformed"}, nil},
 	// The baseline's Athena twin (issue #764): row A's shape and slot on plgrid-now, host-dialed alone, with the baseline's flow at the cap of 3.

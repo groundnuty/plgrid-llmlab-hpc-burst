@@ -94,7 +94,7 @@ func TestTheScriptsSanoShapesArePackagesRows(t *testing.T) {
 // accepts anything would hide a missing one.
 func TestTheSanoEstimateAsksForWhatTheSubmitPluginRequires(t *testing.T) {
 	cpus, mem, qos := readSanoProfile(t)
-	for _, row := range []string{"alpha-sano-serve", "alpha-sano-handover", "alpha-sano-stage", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling", "alpha-sano-operator-commands", "alpha-sano-serving-window"} {
+	for _, row := range []string{"alpha-sano-serve", "alpha-sano-handover", "alpha-sano-stage", "alpha-sano-model-nanbeige", "alpha-sano-model-inkling", "alpha-sano-operator-commands", "alpha-sano-serving-window", "alpha-sano-shared-gpu"} {
 		t.Run(row, func(t *testing.T) {
 			w := newAlphaWorld(t)
 			res := w.run(nil, "--run", row)
@@ -233,6 +233,7 @@ func TestASanoRowRunsInDirectModeAndGivesTheTestItsAddressAndListenAddress(t *te
 		{"alpha-sano-model-nanbeige", "TestAlphaSanoModelNanbeige"}, {"alpha-sano-model-inkling", "TestAlphaSanoModelInkling"},
 		{"alpha-sano-operator-commands", "TestAlphaSanoOperatorCommands"},
 		{"alpha-sano-serving-window", "TestAlphaSanoServingWindow"},
+		{"alpha-sano-shared-gpu", "TestAlphaSanoSharedGPU"},
 		{"beta-sano-llmlab-baseline", "TestBetaSanoLLMLabBaseline"}} {
 		t.Run(r.row, func(t *testing.T) {
 			w := newAlphaWorld(t)

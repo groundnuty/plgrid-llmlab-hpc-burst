@@ -646,14 +646,20 @@ func (s *sampler) end() []TunnelSample {
 
 // endDeployment deletes the run's deployment, and waits until the cluster's
 // record shows every job of the run ended.
-func (r *liveRun) endDeployment(ctx context.Context, p Plan) {
+func (r *liveRun) endDeployment(ctx context.Context, p Plan) { r.endDeployments(ctx, p, r.w.md.Name) }
+
+// endDeployments is endDeployment for the run's deployments of those names, deleted one after another: the shared-GPU row ends its two together
+// (sharedgpu.go).
+func (r *liveRun) endDeployments(ctx context.Context, p Plan, names ...string) {
 	t := r.t
 	t.Helper()
-	cctx, cancel := stack.CallCtx(t)
-	err := r.c.Delete(cctx, &v1alpha1.ModelDeployment{ObjectMeta: metav1.ObjectMeta{Name: r.w.md.Name, Namespace: r.w.md.Namespace}})
-	cancel()
-	if err != nil {
-		t.Fatalf("delete the run's deployment: %v", err)
+	for _, name := range names {
+		cctx, cancel := stack.CallCtx(t)
+		err := r.c.Delete(cctx, &v1alpha1.ModelDeployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.w.md.Namespace}})
+		cancel()
+		if err != nil {
+			t.Fatalf("delete the run's deployment %s: %v", name, err)
+		}
 	}
 	led := r.Ledger()
 	// The run's tags are read from the watch while the jobs end: every Allocation

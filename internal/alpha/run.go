@@ -450,6 +450,14 @@ func Run(ctx context.Context, cfg Config, st Steps, rec *Recorder, logf func(str
 		tags, obs = o.Tags, o
 		judge = func(j []provider.Job) []string { return VerifyServingWindow(cfg.Row, o, j) }
 		summary = func(f []string, _ []provider.Job) string { return servingWindowPost(cfg.Row, o, f) }
+	case IsSanoSharedGPU(cfg.Row.Name):
+		o, serr := st.SharedGPU(ctx, plan)
+		if serr != nil {
+			return nil, serr
+		}
+		tags, obs = o.Tags, o
+		judge = func(j []provider.Job) []string { return VerifySharedGPU(cfg.Row, o, j) }
+		summary = func(f []string, _ []provider.Job) string { return sharedGPUPost(cfg.Row, o, f) }
 	case strings.HasPrefix(cfg.Row.Name, "alpha-athena-now-serve"), IsSanoServe(cfg.Row.Name):
 		o, serr := st.NowServe(ctx, plan)
 		if serr != nil {

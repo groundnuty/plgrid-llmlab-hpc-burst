@@ -160,6 +160,11 @@ func (r Row) WorstCase(pendingMax time.Duration) time.Duration {
 		// router row's are; there is no worker restart and no events read last. The deployment's end adds a drain window and EndMargin for the job to end,
 		// and its one catch-up (the Allocations'), then Close.
 		return StartupWait + first + r.Lease + EndMargin + stack.CatchUpWorstCase + closing
+	case SanoSharedGPUName:
+		// The shared-GPU row (sharedgpu.go): both members' requests, the KV reads, the streams, the kill and the victim's return are steps before the
+		// drain start, which the lease covers. The group's end adds EndMargin for the job to end, and three catch-ups (the survivor's versions after
+		// the kill, the Allocations' at the group's end, and the run's objects after it), then Close.
+		return StartupWait + first + r.Lease + EndMargin + 3*stack.CatchUpWorstCase + closing
 	case SanoOperatorCommandsName:
 		// The operator-commands row (opcmd.go): check and the first can-submit are steps before the drain start, which the lease covers; the end
 		// comes well before it, by end --now, and then the job's end (a drain window, the idle limit after which retention releases the emptied
