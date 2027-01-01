@@ -28,7 +28,7 @@ env:
   # As in ci.yml: the pinned Go only, and the module's origin when the proxy fails.
   GOTOOLCHAIN: local
   GOPROXY: "https://proxy.golang.org|direct"
-  FREEZE: 128a18b8344c8bf2bc695a4d86e0e8902b286578
+  FREEZE: 258b72e46d7510d4f7eabbc2c7f7d1bc5114a074
   PREV_TAG: v0.1.0-alpha.6
   # The local run's own paths (step3-command.md), here on the runner's /.
   RUN_DIR: /tmp/s3l-run
