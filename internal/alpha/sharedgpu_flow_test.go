@@ -311,9 +311,17 @@ func (r *liveRun) sharedKill(ctx context.Context, p Plan, victim, survivor *shar
 		for _, x := range now.Status.Restarts[k.RestartsBefore:] {
 			k.NewParts = append(k.NewParts, x.Part)
 		}
-		k.Record = r.capRecordOf(now)
 		return true
 	})
+	// The victim's verification for its restart (a worker restart's checks run again: internal/lifecycle, health.go) is read once it is written, or
+	// after the API's deadline, whatever the record says then: a record still the start's is the verdict's to fail, never a failed step.
+	deadline, _ := stack.BoundedDeadline(t, stack.WaitDeadline)
+	for {
+		if k.Record = r.capRecordOf(r.current(vin)); k.Record.Restart == "worker" || !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(time.Second)
+	}
 	k.SurvivorRestartsAfter = len(r.current(sin).Status.Restarts)
 	// The survivor's versions between the kill and the victim's return, from the watch once it has caught up: one not ready between two looks counts.
 	if err := r.syncWatch(ctx, stack.KindInstances, "the survivor's versions across the kill"); err != nil {
