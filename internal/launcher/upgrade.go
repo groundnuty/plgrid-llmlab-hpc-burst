@@ -339,6 +339,8 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 	var buildsErr error
 	if o.ManifestsDir != "" && nst.Controllers != nil {
 		rep.AgentBuilds, buildsErr = ops.checkBuilds(ctx, l, nst.Ports)
+		// As up: an agent build from another source than this hpcburst's is warned about, never refused.
+		warnOfBuildSources(rep.AgentBuilds, &rep.Warnings, o.Log)
 	}
 	// The copy of the agent builds that ran follows the check: refreshed when it passed, removed when it failed
 	// (ranbuilds.go).

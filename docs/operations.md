@@ -195,6 +195,8 @@ hack/fetch-envoy.sh --agent-builds "$STATE/agent-builds"
 
 The line reads `not checked` with the cause when the API server was not asked (`hpcburst status --no-api`, or an unhealthy host). A Provider whose partition has no build also shows on the deployment, as `ProviderUnavailable`.
 
+Below those lines, `status` shows each agent build's source beside this hpcburst's: the version the release archive, or hack/build-agents.sh given a version, stamps in the agent, read from the file without running it, or the commit of one made by go build in a clone. A build from another source adds `degraded: agent builds from <X>, this hpcburst is <Y>`, which leaves the host healthy and `status` exiting 0, and `up` and `upgrade` warn and go on; a build that carries no version, as the commands above make, shows its source as unknown, which changes nothing. So after restarting a stack on new binaries, replace its agent builds too, with the release archive's `agent-builds/` or hack/build-agents.sh given that release's version.
+
 ## Can anything still submit (beta)
 
 Before you leave a stack unattended, or give a Provider back, ask whether anything of it can still submit a job or still holds one. `hpcburst status` answers for the host and never for a deployment; `hpcburst can-submit` answers for the stack, its jobs included:

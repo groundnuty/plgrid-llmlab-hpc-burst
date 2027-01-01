@@ -585,6 +585,8 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 		// Last, with the host and its controllers up: a problem with the builds is not a failed
 		// start. The host keeps running, so the operator can place the builds and run status.
 		err := checkBuildsAtUp(ctx, l, ports, rep)
+		// An agent build from another source than this hpcburst's is warned about, never refused (agentsource.go).
+		warnOfBuildSources(rep.AgentBuilds, &rep.Warnings, o.Log)
 		// The copy of the agent builds that ran follows the check: refreshed when it passed, for the next upgrade's
 		// backup, and removed when it failed (ranbuilds.go; HBEP-11, amended 2026-12-29).
 		if w := l.ranBuildsAfterCheck(err, o.Log); w != "" {
