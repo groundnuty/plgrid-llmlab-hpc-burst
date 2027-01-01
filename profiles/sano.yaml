@@ -41,6 +41,10 @@ spec:
       # because another user's job held 8 of its CPUs (19 Nov 2026).
       cpusPerGpu: 4 # the science agent's #735 decision of 19 Nov 2026. The cap is 11 (derived: facts.partitions[name=gpu].node_classes, the smaller node's 44 allocatable CPUs over its 4 GPUs; the larger node's 92 over 8 is 11.5)
       memPerGpu: 65536Mi # the same decision, 64 GiB. The cap is 135904Mi (derived: (560,000 MB - 16,384 MB reserved for the system) / 4 GPUs and (1,120,000 - 32,768) / 8 GPUs are both 135,904, facts.partitions[name=gpu].node_classes; 8 x 135,904 MiB = 1,087,232 MiB, exactly gpu8's cap, facts.slurm.qos_per_job_caps)
+      # gpuMemory is one GPU's memory, against which the shares placed on one device are checked before submission, with a headroom of 5%
+      # (HBEP-259, phase 1, Validation by the controller; HBEP-4, Platform profile schema). It is the memory nvidia-smi reports, which the
+      # agent registers for the GPU and computes each shared engine's cap from.
+      gpuMemory: 80Gi # facts.gpu_memory (probe 5): nvidia-smi memory.total on both node classes, 80 GiB = 81,920 MiB; HBEP-259's spike 0 read the same 81,920 MiB in a one-A100 job (https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/259#issuecomment-8191919949)
       # The QOS an Allocation runs under, by its GPU count: the first entry whose gpus is at least the
       # count; a count above 8 is refused before any call (HBEP-4, The Slurm dialect, The QOS by GPU count; #745).
       # A Provider on this partition sets no qos of its own: ReadProfile refuses both.

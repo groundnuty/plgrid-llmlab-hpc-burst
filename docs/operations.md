@@ -702,6 +702,47 @@ hbk patch modeldeployment <name> --type=merge -p '{"spec":{"resources":{"cpusPer
 
 Deployments that declare a GPU share, `spec.share`, and name each other in its `with` place their Instances on one Allocation's GPU before its job starts, each engine capped at its share ([HBEP-259](../hbep/0259-shared-allocations/README.md), phase 1). Sharing is opt-in per deployment, so not declaring `spec.share` is the off switch: a deployment without it runs alone on whole GPUs, exactly as before.
 
+`examples/modeldeployment-sano-shared-nanbeige-inkling.yaml` is a group of two on one Sano A100, Nanbeige4.3-3B at 24Gi and Inkling-2-Mini at 48Gi:
+
+```
+hbk apply -f examples/modeldeployment-sano-shared-nanbeige-inkling.yaml
+```
+
+- **Declare the share and the group.** Each member sets:
+  - `spec.share.gpuMemory`, the GPU memory its Instance needs: its weights plus the smallest KV cache it accepts;
+  - `spec.share.with`, the names of the other members in its namespace. Deployments that name each other form a group, read as a clique: a member joins an Allocation only when every deployment on it names it and is named by it. A name that doesn't name this one back forms no group, and the deployment runs alone, capped at its share;
+  - `spec.resources`, with both `cpusPerGpu` and `memPerGpu`: the CPUs and memory its Instance needs inside the job.
+- **What admission refuses** for a deployment with a share:
+  - a cap of its own: `gpu-memory-utilization` or `kv-cache-memory-bytes` in its flags, or `CUDA_VISIBLE_DEVICES` in its engine's env. The framework sets the cap and names the engine's GPU;
+  - more than one GPU per Instance (`tensor-parallel-size` or `pipeline-parallel-size` above 1), `workersPerInstance` above 1, or `instances` above 1;
+  - `overAllocation` and `hedgeWidth` left unset: write `overAllocation: 0` and `hedgeWidth: 1`, or their schema defaults apply first and it is refused;
+  - a `servingWindow` or `retentionPolicy.releaseWhenUnusable`, or a managed source;
+  - an update that adds `spec.share` to a deployment or removes it. A share's presence is fixed at creation; its values (`gpuMemory`, `with`) may change.
+- **What the controller refuses against the profile,** with `Degraded` `SpecUnsupported` naming the values:
+  - a partition with no `gpuMemory`. `profiles/sano.yaml` gives 80Gi for the `gpu` partition's A100s;
+  - shares on one GPU that add up to more than its `gpuMemory` less a headroom of 5% of it: 76Gi of Sano's 80Gi, of which the example's two take 72Gi;
+  - a member's `spec.resources` above the partition's `cpusPerGpu` or `memPerGpu`;
+  - members whose `spec.resources` add up to more than the job asks for. The job is still submitted with whole GPUs and the partition's values (on Sano, 4 CPUs and 64 GiB for one GPU), and nothing is resized after submission, so the example gives each member 2 CPUs and 32Gi.
+- **Apply the members together.** A member joins its group's Allocation only while that Allocation's job hasn't started, so the order doesn't matter, but the second must come before the job starts. A member applied after the job started runs alone, capped at its share, and joins its group at its next placement.
+- **The cap.** The agent starts each engine with `--gpu-memory-utilization=<cap>` as its command line's last argument: the share divided by the memory the agent registered for that GPU, rounded down to four decimals and written without trailing zeros. On Sano's A100, registered at 81,920 MiB, 24Gi gives `0.3` and 48Gi gives `0.6`. Each engine sees its own GPU alone. Verification compares the engine's reported `gpu_memory_utilization` with that cap, as numbers, and records both with the share in the Instance's verification record. A mismatch fails that Instance's verification and restarts it on its own ladder, never its co-tenant. The cap is no deployment-ID input, so a share never changes a deployment ID.
+- **The engines start in turn.** In a shared job the agent builds every Instance's image first, one build at a time. It then starts the engines on a GPU one at a time, each once the one before answers its health check, and never beside an engine there that is still ending. Two engines started together corrupt each other's memory profiling (HBEP-259's spike 0), so a shared Instance takes longer to be ready than it would alone.
+- **What a co-tenant's failure does.**
+  - A failed Instance ends alone while another Instance on the Allocation lives. Its deployment places again on another Allocation, never back on that one, and the Allocation is released only once no Instance on it lives.
+  - A restart at the worker or Instance rung restarts that Instance only; its co-tenant serves on. A rung-2 restart whose image must be built again while a co-tenant's engine runs ends the Instance with `BuildBesideLoadedCoTenant` instead, and it places elsewhere.
+  - When the agent registers, the claims are checked against what it reports. Shares that exceed a GPU's registered memory end every claim on it but the first, and an agent built without several Instances ends them all, each with `ShareDoesNotFit`; sharing on that partition or Provider is then refused with `SpecUnsupported` until the profile's `gpuMemory` or the agent build changes.
+  - A failure of the job itself ends every Instance on it at once, and each deployment provisions again by its own rules.
+  - An Allocation created for a share is never kept after a failure and never used as warm capacity.
+- **Release and handover.** Deleting one member leaves the Allocation to the other. An emptied shared Allocation is released at the latest of its members' release times: `Keep` gives its date, or the job's hard end; `ReleaseWhenIdle` gives the time the Allocation went idle plus its `idleLimit`. A shared Allocation reserves one replacement slot, and its members hand over together: the first to reach the earliest member's planned time creates one replacement Allocation with room claimed for every member.
+- **See it.** `hpcburst inventory` lists each member's Instance with the same `Allocation <name>`; the Allocation's own line names the deployment that created it. The Allocation's annotation `hpcburst.groundnuty.github.io/shares` is its share record: one claim per Instance, with its deployment, GPU position, `gpuMemory`, `cpusPerGpu`, `memPerGpu` and, once the Instance is confirmed, its UID. The Allocation also carries `hpcburst.groundnuty.github.io/shareable`.
+- **The stated limits of phase 1.**
+  - **No hard walls.** The engines keep to their caps as a budget; nothing enforces them. A spike in one, such as a large image request, can exhaust the GPU for the other.
+  - **Shared speed and shared fate.** The engines share the GPU's compute, so each one's speed depends on the other's load. One Instance's host memory can push the whole job over its memory limit, which ends every co-tenant, so set `spec.resources.memPerGpu` to what the engine really needs.
+  - **The throughput gate records only** for a shared Instance until an expected-performance entry keyed by its share and its GPU's co-tenancy exists. Its warm-up asks at most its share of the warm-up budget, 512 sessions each for two Instances, and the front's cap per Instance is unchanged.
+  - **A Keep lost in a restart window.** When an Instance fails while its job's agent is unregistered, after a controller restart, and its co-tenant ends before the agent registers again, the release that failure owes is made at once, earlier than the co-tenant's `Keep` would have kept the GPU.
+  - **A reason behind a profile's gap.** Where a Provider's sizing fails first on a profile's missing field, such as no `memPerGpu`, a deployment with a share shows `ProviderUnavailable` naming that gap, and a refusal of the share itself shows only once the profile is complete.
+  - **GPU-hours are not split by share.** The Allocation's accounting record stays under the deployment that created it.
+- **Stop sharing.** Since a share can't be removed by an update, create each deployment again under a new name without `spec.share` (and `spec.resources`, unless you want it lower), then delete the shared ones. Each new one runs alone on whole GPUs; the shared Allocation is released once none of its Instances lives, by the members' retention as above. **Before a downgrade** to a build without sharing, end the deployments that share first: an older controller reads only a shared Allocation's first Instance and would release it under the others.
+
 ### The bulk path (beta)
 
 On one frp session a large non-streamed reply holds an Instance's token streams back for about frp's 6 MiB stream window over the path rate: spike S15 measured a gap p99 of 137 ms in `direct` mode and 206 ms in `host-dialed` mode, against 52 ms. The bulk path gives each Instance's non-streamed replies a tunnel of their own ([HBEP-6](../hbep/0006-instance-reachability/README.md), The bulk path; [issue 448](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/448)). It is off unless you ask for it, and works in `direct` and `host-dialed` mode only.
