@@ -6,6 +6,8 @@
 #   hack/live-checks.sh --list
 #   hack/live-checks.sh --plan <base>..<head>        which live tests cover what the range changed; runs nothing
 #   hack/live-checks.sh --run <name>... [--yes]      runs only the named tests
+#   hack/live-checks.sh --build-prebuilt <row> <dir> builds an alpha row's binaries into <dir>, for a run on another host
+#                                                    (hack/build-alpha-prebuilt.sh; LIVE_ALPHA_PREBUILT below)
 #
 # --plan maps the range's changed files to the code each live test runs, read from
 # the two ends of the range (copies of their trees, not the current checkout): the
@@ -27,6 +29,15 @@
 # timeout panic, a signal). The builds come first, under the build lock, into a directory of the row's own; the
 # run itself takes no lock (REHEARSAL_PREBUILT=1). It needs LIVE_BIN_DIR, and lasts up to 35 minutes: the
 # test's -test.timeout of 30 minutes, then the scope's teardown. An interrupt waits for that teardown.
+#
+# A prebuilt set lets an alpha row run on a host with no room for its builds (the rows that prepare_alpha builds for: alpha-*, beta-* and
+# tunnel-hour-* that run the stack). --build-prebuilt, on a host of this one's kind (the same OS, architecture and C library, since the host
+# binaries and the test binary run here), in a clean checkout, builds what the row's run would build here (alpha_build, the one build of both)
+# into a new directory, and writes its MANIFEST last: the commit, the row, the Go that built it and the sha256 of every file (the format is at
+# check_prebuilt). Copy the directory here with its modes (tar, or rsync -a), onto LIVE_OUT_DIR's file system so that it is linked, not copied,
+# and name it in LIVE_ALPHA_PREBUILT: the row then builds nothing, and runs from the set only if its MANIFEST names this checkout's HEAD,
+# in a clean checkout, and this row, and the set's files are exactly the ones listed, each with its sha256. Anything else FAILs the row
+# before the run lock, so before anything is submitted. The output names the set's commit.
 #
 # alpha-sano-model-attach (issue #735; the owner's direction of 16 Dec 2026) is a local row of a different kind: the model rows' checks, the same code
 # (internal/modelcheck, which internal/alpha's sanomodel_attach.go wraps), run against a deployment that a persistent service stack already serves on Sano, read-only. It has no job of its own and
@@ -138,6 +149,9 @@
 #   LIVE_OUT_DIR                 absolute path of a private directory for logs and records (always)
 #   LIVE_LOCK_DIR                absolute path of the directory with the hosts' lock files (cluster tests)
 #   LIVE_BUILD_LOCK              optional absolute path of the shared build lock; builds, never test runs, take it
+#   LIVE_ALPHA_PREBUILT          optional absolute path of a prebuilt set (--build-prebuilt) for the one alpha row run with it, which then
+#                                builds nothing (above). Set, the script refuses (exit 3) a run of more than one row, or of a row that
+#                                takes no set; a set that does not match this checkout and row FAILs the row before anything is submitted
 #   LIVE_LLMLAB_CREDENTIALS      absolute path of the managed credentials file, mode 600 (llmlab-smoke, llmlab-min-tokens, and the
 #                                baseline rows beta-sano-llmlab-baseline and beta-athena-now-llmlab-baseline, whose managed Provider reads it)
 #   LIVE_STUDYLOAD_BIN           absolute path of #768's load generator binary (hack/studyload), an executable file, for the baseline row
@@ -702,6 +716,7 @@ usage: hack/live-checks.sh --list
        hack/live-checks.sh --plan <base>..<head>      which live tests cover the range; runs nothing
        hack/live-checks.sh --run <name>... [--yes]    runs only the named tests (a cluster test needs --yes);
                                                       tunnel-hour, gpu-accounting, reach and reach-host-dialed stand for their Athena row
+       hack/live-checks.sh --build-prebuilt <row> <dir>   builds an alpha row's binaries into <dir> with a MANIFEST, for LIVE_ALPHA_PREBUILT
 Settings: HPCBURST_LIVE_SETTINGS names a mode-600 KEY=VALUE file; the keys are listed in this script's header.
 Exit: 0 passed; 1 failed, skipped or left a job; 2 usage; 3 refused; 4 cluster test not run (no --yes); 5 FINDING (the bulk row).
 USAGE
@@ -731,7 +746,7 @@ load_settings() {
     [ "$k" != "$line" ] || continue
     v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}
     case $k in
-      LIVE_OUT_DIR|LIVE_LOCK_DIR|LIVE_BUILD_LOCK|LIVE_LLMLAB_CREDENTIALS|LIVE_LLMLAB_MODEL|LIVE_STUDYLOAD_BIN|LIVE_STUDYLOAD_OMIT_MIN_TOKENS|LIVE_BASELINE_PHASES|LIVE_CONF_CREDENTIALS_HELIOS|LIVE_CONF_CREDENTIALS_ATHENA|LIVE_CONF_CREDENTIALS_SANO|ACCOUNT_HELIOS_CPU|ACCOUNT_HELIOS_GH200|ACCOUNT_ATHENA_A100|ACCOUNT_SANO_GPU|LIVE_SANO_STAGING_DIR|LIVE_ATTACH_FRONT|LIVE_ATTACH_KEY_FILE|LIVE_ATTACH_KUBECONFIG|LIVE_ATTACH_DEPLOYMENT|LIVE_ATTACH_IMAGE_CHECK|LIVE_ATTACH_SERVICE_COMMIT|LIVE_ATTACH_HUB_TOKEN_FILE|LIVE_DIALHOME_MODE|LIVE_DIALHOME_ADDR|LIVE_DIALHOME_KEY|LIVE_DIALHOME_LISTEN|LIVE_BIN_DIR|LIVE_OWNER_GO_HELIOS_NOW|LIVE_OWNER_GO_ATHENA_NOW|LIVE_TUNNEL_LEASE_MINUTES|LIVE_PROBE_HOST|LIVE_PROBE_PORT|LIVE_PROBE_LABEL|LIVE_FRONT_HOST_LABEL)
+      LIVE_OUT_DIR|LIVE_LOCK_DIR|LIVE_BUILD_LOCK|LIVE_ALPHA_PREBUILT|LIVE_LLMLAB_CREDENTIALS|LIVE_LLMLAB_MODEL|LIVE_STUDYLOAD_BIN|LIVE_STUDYLOAD_OMIT_MIN_TOKENS|LIVE_BASELINE_PHASES|LIVE_CONF_CREDENTIALS_HELIOS|LIVE_CONF_CREDENTIALS_ATHENA|LIVE_CONF_CREDENTIALS_SANO|ACCOUNT_HELIOS_CPU|ACCOUNT_HELIOS_GH200|ACCOUNT_ATHENA_A100|ACCOUNT_SANO_GPU|LIVE_SANO_STAGING_DIR|LIVE_ATTACH_FRONT|LIVE_ATTACH_KEY_FILE|LIVE_ATTACH_KUBECONFIG|LIVE_ATTACH_DEPLOYMENT|LIVE_ATTACH_IMAGE_CHECK|LIVE_ATTACH_SERVICE_COMMIT|LIVE_ATTACH_HUB_TOKEN_FILE|LIVE_DIALHOME_MODE|LIVE_DIALHOME_ADDR|LIVE_DIALHOME_KEY|LIVE_DIALHOME_LISTEN|LIVE_BIN_DIR|LIVE_OWNER_GO_HELIOS_NOW|LIVE_OWNER_GO_ATHENA_NOW|LIVE_TUNNEL_LEASE_MINUTES|LIVE_PROBE_HOST|LIVE_PROBE_PORT|LIVE_PROBE_LABEL|LIVE_FRONT_HOST_LABEL)
         S[$k]=$v ;;
     esac
   done 2>/dev/null < "$HPCBURST_LIVE_SETTINGS"
@@ -744,6 +759,15 @@ check_settings() {
   need LIVE_OUT_DIR && case ${S[LIVE_OUT_DIR]} in /*) ;; *) say "live-checks: LIVE_OUT_DIR must be an absolute path"; bad=1 ;; esac
   if [ -n "${S[LIVE_BUILD_LOCK]:-}" ]; then
     case ${S[LIVE_BUILD_LOCK]} in /*) ;; *) say "live-checks: LIVE_BUILD_LOCK must be an absolute path"; bad=1 ;; esac
+  fi
+  # A prebuilt set is one alpha row's builds (prepare_alpha): another row would build here after all, with nothing said, and a second row would be
+  # refused by the set's MANIFEST only after the first had run. So both are refused here, before anything is built or asked of a cluster.
+  if [ -n "${S[LIVE_ALPHA_PREBUILT]:-}" ]; then
+    case ${S[LIVE_ALPHA_PREBUILT]} in /*) ;; *) say "live-checks: LIVE_ALPHA_PREBUILT must be an absolute path"; bad=1 ;; esac
+    [ "$#" -eq 1 ] || { say "live-checks: LIVE_ALPHA_PREBUILT is one row's prebuilt set: run that row alone with it"; bad=1; }
+    for name in "$@"; do
+      alpha_row "$name" || { say "live-checks: LIVE_ALPHA_PREBUILT is set, and $name takes no prebuilt set (only the alpha and beta rows that run the stack do); unset it to build"; bad=1; }
+    done
   fi
   for name in "$@"; do
     case $name in
@@ -1953,10 +1977,21 @@ prepare_cluster() {
   case $1 in
     real-engine) prepare_real_engine "$1" ;;
     alpha-athena-now-stage|alpha-athena-now-stage-qwen3-vl|alpha-sano-stage) prepare_stage "$1" ;;
-    alpha-*|tunnel-hour-*|beta-*) prepare_alpha "$1" ;;
     reach-host-dialed-*) prepare_host_dialed "$1" ;;
-    *) build_test_binary "$1" "$OUT/$1.test" ;;
+    *) if alpha_row "$1"; then prepare_alpha "$1"; else build_test_binary "$1" "$OUT/$1.test"; fi ;;
   esac
+}
+
+# alpha_row <name>: whether the row's builds are prepare_alpha's: a cluster row that runs the stack (alpha-*, tunnel-hour-*, beta-*), less the
+# pre-staging rows, which are conformance runs. prepare_cluster sends these rows to prepare_alpha, and they are the rows a prebuilt set is for
+# (--build-prebuilt and LIVE_ALPHA_PREBUILT), so the two sets are one.
+alpha_row() {
+  [ "${KIND[$1]:-}" = cluster ] || return 1
+  case $1 in
+    alpha-athena-now-stage|alpha-athena-now-stage-qwen3-vl|alpha-sano-stage) return 1 ;;
+    alpha-*|tunnel-hour-*|beta-*) return 0 ;;
+  esac
+  return 1
 }
 
 # prepare_host_dialed <name>: the test binary and the agent builds that the Provider's controller stages for the job
@@ -2030,22 +2065,187 @@ prepare_stage() {
 
 # prepare_alpha <name>: the test binary, the three host binaries of the stack, and the agent and frpc builds of
 # the controller's agent-builds directory (and Envoy's, for the router row, hack/fetch-envoy.sh), all before the slot is taken. The test finds them through
-# HPCBURST_ALPHA_BUILD_DIR. Nothing here holds the slot.
+# HPCBURST_ALPHA_BUILD_DIR. Nothing here holds the slot. With LIVE_ALPHA_PREBUILT set, nothing is built: the files come from that prebuilt set
+# (use_alpha_prebuilt), or the row FAILs here, before the run lock and the slot's second look, so before anything is submitted.
 ALPHA_BUILD_DIR=""
 prepare_alpha() {
   local n=$1 w
   w="$OUT/$n-build-$(date -u +%Y%m%dT%H%M%SZ)-$$"
   mkdir -m 700 "$w" && mkdir "$w/bin" "$w/agent-builds" || { say "$n: FAIL (the build directory could not be made)"; return 1; }
+  if [ -n "${S[LIVE_ALPHA_PREBUILT]:-}" ]; then
+    use_alpha_prebuilt "$n" "$w" || return 1
+    ALPHA_BUILD_DIR=$w
+    return 0
+  fi
   say "$n: building the test binary, the host binaries and the agent builds"
+  alpha_build "$n" "$OUT/$n.test" "$w" >"$OUT/$n-build.log" 2>&1 ||
+    { say "$n: FAIL (a build step failed; see the build log in the output directory)"; return 1; }
+  ALPHA_BUILD_DIR=$w
+}
+
+# alpha_build <name> <test binary> <dir>: what an alpha row runs, built: the row's test binary at <test binary>, and in <dir> the three host binaries
+# of the stack (bin/), the agent and frpc builds of the controller's agent-builds directory (agent-builds/; Envoy's too for the router rows) and, for
+# the bulk row, its test shim (test-shim/, build_test_shims). <dir>/bin and <dir>/agent-builds exist. The one build of both prepare_alpha and
+# --build-prebuilt, so that a prebuilt set holds what a build here would have made.
+alpha_build() {
+  local n=$1 tb=$2 w=$3
   ( cd "$ROOT" &&
-    with_build_lock go test -c -o "$OUT/$n.test" "./${PKG[$n]}" &&
+    with_build_lock go test -c -o "$tb" "./${PKG[$n]}" &&
     with_build_lock go build -o "$w/bin/" ./cmd/hpcburst ./cmd/hpcburst-controller ./cmd/hpcburst-front &&
     with_build_lock hack/build-agents.sh "$w/agent-builds" &&
     hack/fetch-frp.sh --agent-builds "$w/agent-builds" &&
     { case $n in beta-athena-now-router|beta-helios-now-router) hack/fetch-envoy.sh --agent-builds "$w/agent-builds" ;; esac; } &&
-    { [ "$n" != beta-athena-now-bulk ] || build_test_shims "$w/agent-builds" "$w/test-shim"; } ) >"$OUT/$n-build.log" 2>&1 ||
-    { say "$n: FAIL (a build step failed; see the build log in the output directory)"; return 1; }
-  ALPHA_BUILD_DIR=$w
+    { [ "$n" != beta-athena-now-bulk ] || build_test_shims "$w/agent-builds" "$w/test-shim"; } )
+}
+
+# ---------------------------------------------------------------- prebuilt sets
+#
+# A prebuilt set is what alpha_build makes for one alpha row, built on another host (--build-prebuilt; hack/build-alpha-prebuilt.sh) and copied
+# here, so that a row runs on a host with no room for its builds. Its directory holds <row>.test, bin/, agent-builds/ and, for the bulk row,
+# test-shim/, as alpha_build lays them out, and a MANIFEST, written last:
+#
+#   hpcburst-alpha-prebuilt 1
+#   commit <the 40 hex of the commit it was built from>
+#   row <the row>
+#   go <what `go version` printed on the build host>
+#   <sha256>  <path>        one line for each file of the set but MANIFEST, in the C locale's order of the paths
+#
+# A line of any other form refuses the set: none is skipped. The set is used only for that row, in a clean checkout of that commit, and only when
+# its files are exactly the files listed, each with its sha256 (check_prebuilt).
+PREBUILT_FORMAT="hpcburst-alpha-prebuilt 1"
+PREBUILT_GO='go version [A-Za-z0-9._+:/ -]{1,120}'   # the form of `go version`'s output a MANIFEST records, and the screen may show
+PB_WHY=""         # why check_prebuilt refused the set, in words fit for the screen
+PB_COMMIT=""        # the set's commit, once check_prebuilt has read it
+PB_GO=""            # the Go that built it, as `go version` printed it
+declare -a PB_PATHS=() PB_SUMS=()   # its files, in the MANIFEST's order, and their sha256
+
+# prebuilt_path_ok <path>: a path a MANIFEST may list: relative, of letters, digits and ._/- with no empty, . or .. component, and not MANIFEST.
+prebuilt_path_ok() {
+  [[ $1 =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] && [[ /$1/ != */./* ]] && [[ /$1/ != */../* ]] && [ "$1" != MANIFEST ]
+}
+
+# prebuilt_files <dir>: the set's files, every regular file under <dir> but the top-level MANIFEST, by path relative to <dir>, in the C locale's order.
+prebuilt_files() {
+  ( cd "$1" && find . -type f -printf '%P\n' ) | awk '$0 != "MANIFEST"' | LC_ALL=C sort
+}
+
+# check_prebuilt <name> <dir>: whether <dir> is a prebuilt set for the row in this checkout, read in full before anything is used: its MANIFEST,
+# each line of its one form; the row; the commit, the checkout's HEAD, exactly, in a checkout with no change (git status --porcelain, untracked
+# files too); nothing in <dir> but regular files and directories, and its files exactly the ones listed; the test binary and the three host
+# binaries, which this host runs, listed and executable (a sha256 does not cover a mode); and each file's sha256 the one listed. On success
+# PB_COMMIT, PB_GO, PB_PATHS and PB_SUMS hold what it read; on a refusal PB_WHY says why, and the build log (stderr) says which files.
+check_prebuilt() {
+  local n=$1 d=$2 m=$2/MANIFEST line i=0 row="" head st found listed p s bad=0
+  local re_commit='^commit ([0-9a-f]{40}|[0-9a-f]{64})$' re_row='^row ([a-z0-9-]+)$' re_go="^go ($PREBUILT_GO)\$"
+  local re_file='^([0-9a-f]{64})  (.+)$'
+  local -A seen=()
+  PB_WHY="" PB_COMMIT="" PB_GO="" PB_PATHS=() PB_SUMS=()
+  [ -d "$d" ] && [ ! -L "$d" ] || { PB_WHY="it is not a directory"; return 1; }
+  [ -f "$m" ] && [ ! -L "$m" ] || { PB_WHY="it has no MANIFEST"; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    i=$((i+1))
+    case $i in
+      1) [ "$line" = "$PREBUILT_FORMAT" ] || { PB_WHY="its MANIFEST's first line is not \"$PREBUILT_FORMAT\""; return 1; } ;;
+      2) [[ $line =~ $re_commit ]] || { PB_WHY="its MANIFEST's second line is not 'commit <the commit's full hex>'"; return 1; }
+         PB_COMMIT=${BASH_REMATCH[1]} ;;
+      3) [[ $line =~ $re_row ]] || { PB_WHY="its MANIFEST's third line is not 'row <row>'"; return 1; }
+         row=${BASH_REMATCH[1]} ;;
+      4) [[ $line =~ $re_go ]] || { PB_WHY="its MANIFEST's fourth line is not 'go <go version's output>'"; return 1; }
+         PB_GO=${BASH_REMATCH[1]} ;;
+      *) [[ $line =~ $re_file ]] || { PB_WHY="its MANIFEST's line $i is not '<sha256>  <path>'"; return 1; }
+         s=${BASH_REMATCH[1]} p=${BASH_REMATCH[2]}
+         prebuilt_path_ok "$p" || { PB_WHY="its MANIFEST's line $i does not hold a relative path of letters, digits and ._/-"; return 1; }
+         [ -z "${seen[$p]:-}" ] || { PB_WHY="its MANIFEST lists a path twice (line $i)"; return 1; }
+         seen[$p]=1; PB_SUMS+=("$s"); PB_PATHS+=("$p") ;;
+    esac
+  done < "$m"
+  [ "${#PB_PATHS[@]}" -gt 0 ] || { PB_WHY="its MANIFEST lists no file"; return 1; }
+  [ "$row" = "$n" ] || { PB_WHY="it was built for another row, $row"; return 1; }
+  head=$(git -C "$ROOT" rev-parse --verify -q HEAD 2>/dev/null) || head=""
+  [ -n "$head" ] || { PB_WHY="this checkout's commit could not be read"; return 1; }
+  [ "$PB_COMMIT" = "$head" ] || { PB_WHY="it was built from commit $PB_COMMIT, and this checkout is at $head"; return 1; }
+  st=$(git -C "$ROOT" status --porcelain 2>/dev/null) || { PB_WHY="this checkout's state could not be read"; return 1; }
+  [ -z "$st" ] || { PB_WHY="this checkout has changes (git status --porcelain), so it is not the commit the set was built from"; return 1; }
+  p=$(find "$d" -mindepth 1 ! -type f ! -type d -printf '%P\n' 2>/dev/null) || { PB_WHY="its files could not be listed"; return 1; }
+  [ -z "$p" ] || { printf 'not a regular file or a directory: %s\n' "$p" >&2; PB_WHY="it holds a link or a special file"; return 1; }
+  found=$(prebuilt_files "$d") || { PB_WHY="its files could not be listed"; return 1; }
+  listed=$(printf '%s\n' "${PB_PATHS[@]}" | LC_ALL=C sort)
+  if [ "$found" != "$listed" ]; then
+    echo "the set's files (>) against its MANIFEST's (<):" >&2
+    diff <(printf '%s\n' "$listed") <(printf '%s\n' "$found") >&2
+    PB_WHY="its files are not the files its MANIFEST lists: a file is missing, or one is not listed"; return 1
+  fi
+  for p in "$n.test" bin/hpcburst bin/hpcburst-controller bin/hpcburst-front; do
+    [ -n "${seen[$p]:-}" ] || { PB_WHY="its MANIFEST does not list $p"; return 1; }
+    [ -x "$d/$p" ] || { PB_WHY="$p is not executable (copy a set with its modes: tar, or rsync -a)"; return 1; }
+  done
+  for i in "${!PB_PATHS[@]}"; do
+    s=$(sha256sum < "$d/${PB_PATHS[$i]}") || { PB_WHY="a file could not be read"; return 1; }
+    s=${s%% *}
+    if [ "$s" != "${PB_SUMS[$i]}" ]; then echo "sha256 differs from the MANIFEST's: ${PB_PATHS[$i]}" >&2; bad=1; fi
+  done
+  [ "$bad" = 0 ] || { PB_WHY="a file's sha256 is not the one its MANIFEST lists"; return 1; }
+}
+
+# use_alpha_prebuilt <name> <dir>: the row's builds from the prebuilt set LIVE_ALPHA_PREBUILT names, in place of alpha_build: nothing is built. A set
+# that check_prebuilt refuses FAILs the row. Then each file is put where alpha_build would have put it, in <dir> and the test binary at
+# $OUT/<name>.test, by a hard link where the file system allows it and a copy where not (hack/release-unpack.sh's place). A hard link, not a
+# symbolic one: every file then sits at its path as a regular file, as a build leaves it, whatever reads it (the test reads HPCBURST_ALPHA_BUILD_DIR,
+# runs bin/, and copies agent-builds/ into its stack's state), a later change of the set's directory entries (a file renamed, removed or
+# replaced) reaches no file of this run, and on one file system it takes no room. Put the set on LIVE_OUT_DIR's file system for that.
+use_alpha_prebuilt() {
+  local n=$1 w=$2 d=${S[LIVE_ALPHA_PREBUILT]} log="$OUT/$1-build.log" p dst linked=0 copied=0
+  say "$n: checking the prebuilt set (LIVE_ALPHA_PREBUILT); nothing is built"
+  if ! check_prebuilt "$n" "$d" 2>"$log"; then
+    say "$n: FAIL (the prebuilt set is refused: $PB_WHY; see the build log in the output directory)"
+    return 1
+  fi
+  for p in "${PB_PATHS[@]}"; do
+    if [ "$p" = "$n.test" ]; then dst=$OUT/$n.test; else dst=$w/$p; fi
+    mkdir -p "${dst%/*}" && rm -f "$dst" || { say "$n: FAIL (the prebuilt set could not be put in place)"; return 1; }
+    if ln "$d/$p" "$dst" 2>/dev/null; then linked=$((linked+1))
+    elif cp "$d/$p" "$dst" 2>>"$log"; then copied=$((copied+1))
+    else say "$n: FAIL (the prebuilt set could not be put in place; see the build log in the output directory)"; return 1
+    fi
+  done
+  say "$n: using the prebuilt set built from commit $PB_COMMIT ($PB_GO): ${#PB_PATHS[@]} files, $linked linked and $copied copied"
+}
+
+# build_prebuilt <name> <dir>: --build-prebuilt: alpha_build for the row into <dir>, then its MANIFEST (above), written last, so that a set with a
+# MANIFEST is whole. It refuses (exit 3) a checkout with any change, untracked files too, since the MANIFEST names the commit and an untracked source
+# file would be built in, and a checkout that changed during the build; it takes only a row that prepare_alpha builds for, by its own name, and a
+# <dir> that is new or empty, so that the set holds nothing else. It reads no settings and asks nothing of a cluster. Exit 1 when a build fails.
+build_prebuilt() {
+  local n=$1 d=$2 head st gov re files p s count=0
+  alpha_row "$n" && [ "${STATUS[$n]}" = ready ] || { say "live-checks: --build-prebuilt takes an alpha or beta row that runs the stack, by its own name (see --list)"; return 2; }
+  case $d in /*) ;; *) d=$PWD/$d ;; esac
+  if [ -e "$d" ] || [ -L "$d" ]; then
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -z "$(ls -A "$d" 2>/dev/null)" ] || { say "live-checks: --build-prebuilt builds into a new or empty directory, so that the set holds nothing but its own files"; return 2; }
+  fi
+  head=$(git -C "$ROOT" rev-parse --verify -q HEAD 2>/dev/null) || { refuse "$n: this checkout's commit could not be read"; return 3; }
+  st=$(git -C "$ROOT" status --porcelain 2>/dev/null) || { refuse "$n: this checkout's state could not be read"; return 3; }
+  [ -z "$st" ] || { refuse "$n: this checkout has changes (git status --porcelain): a set names the commit it was built from, so it is built from a clean one"; return 3; }
+  gov=$(cd "$ROOT" && go version 2>/dev/null) || gov=""
+  re="^$PREBUILT_GO\$"
+  [[ $gov =~ $re ]] || { refuse "$n: go version printed nothing this script can record"; return 3; }
+  mkdir -p "$d" && mkdir "$d/bin" "$d/agent-builds" || { say "live-checks: the set's directory could not be made"; return 1; }
+  say "$n: building the prebuilt set at commit $head ($gov)"
+  alpha_build "$n" "$d/$n.test" "$d" || { say "$n: a build step failed (its output is above); no MANIFEST was written"; return 1; }
+  [ "$(git -C "$ROOT" rev-parse --verify -q HEAD 2>/dev/null)" = "$head" ] && st=$(git -C "$ROOT" status --porcelain 2>/dev/null) && [ -z "$st" ] ||
+    { refuse "$n: this checkout moved or changed during the build; no MANIFEST was written"; return 3; }
+  p=$(find "$d" -mindepth 1 ! -type f ! -type d -printf '%P\n') && [ -z "$p" ] || { say "$n: the build left a link or a special file in the set; no MANIFEST was written"; return 1; }
+  files=$(prebuilt_files "$d") || { say "$n: the set's files could not be listed; no MANIFEST was written"; return 1; }
+  # In a subshell, whose exit ends the listing alone. Its file is renamed into place only whole.
+  (
+    printf '%s\ncommit %s\nrow %s\ngo %s\n' "$PREBUILT_FORMAT" "$head" "$n" "$gov"
+    while IFS= read -r p; do
+      prebuilt_path_ok "$p" || { echo "live-checks: the build made a file whose path a MANIFEST cannot list" >&2; exit 1; }
+      s=$(sha256sum < "$d/$p") || exit 1
+      printf '%s  %s\n' "${s%% *}" "$p"
+    done <<<"$files"
+  ) >"$d/.MANIFEST.tmp" && mv "$d/.MANIFEST.tmp" "$d/MANIFEST" || { rm -f "$d/.MANIFEST.tmp"; say "$n: the MANIFEST could not be written"; return 1; }
+  count=$(grep -c . <<<"$files")
+  say "$n: prebuilt set built: $count files and the MANIFEST, commit $head"
 }
 
 execute_cluster() {
@@ -2644,13 +2844,14 @@ plan() {
 
 # ---------------------------------------------------------------- main
 
-MODE=""; RANGE=""; YES=0
+MODE=""; RANGE=""; YES=0; PB_ROW=""; PB_DIR=""
 declare -a REQUESTED=()
 while [ $# -gt 0 ]; do
   case $1 in
     --plan) MODE=plan; RANGE=${2:-}; [ $# -ge 2 ] || usage 2; shift 2 ;;
     --run) MODE=run; shift; while [ $# -gt 0 ] && [[ $1 != -* ]]; do REQUESTED+=("$1"); shift; done ;;
     --list) MODE=list; shift ;;
+    --build-prebuilt) MODE=build-prebuilt; [ $# -eq 3 ] || usage 2; PB_ROW=$2; PB_DIR=$3; shift 3 ;;
     --yes) YES=1; shift ;;
     -h|--help) usage 0 ;;
     *) say "live-checks: unknown argument"; usage 2 ;;
@@ -2665,6 +2866,7 @@ case $MODE in
     for name in "${!ALIAS[@]}"; do say "$name  alias  runs ${ALIAS[$name]// /, } in turn"; done | sort
     exit 0 ;;
   plan) plan "$RANGE"; exit $? ;;
+  build-prebuilt) build_prebuilt "$PB_ROW" "$PB_DIR"; exit $? ;;
 esac
 
 # --run
