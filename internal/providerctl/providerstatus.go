@@ -210,6 +210,11 @@ func (l *statusLoop) compute(prov *v1alpha1.Provider, h slurm.Health, cfgErr, po
 			msg += "; no read is made: " + truncate(invalid.Error())
 		case errors.Is(cfgErr, provider.ErrCredentials):
 			msg += "; no read is made: the credentials are refused"
+		case cfgErr == nil && h.ListingFailed && h.ListingError != "":
+			// Why the listing fails: a squeue that ran names the --json=<v> it asked for and Slurm's own error text,
+			// so a cluster without the profile's version reads apart from a connection fault (HBEP-4, The Slurm
+			// dialect; amended 2027-01-01).
+			msg += "; the latest listing failed: " + truncate(h.ListingError)
 		}
 		set(v1alpha1.ConditionProviderReady, metav1.ConditionFalse, v1alpha1.ReasonReadsFailing, msg)
 	}

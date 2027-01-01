@@ -78,6 +78,16 @@ type Health struct {
 	// DialectMismatch is the data_parser version of the latest reply that
 	// differed from the profile's, or "" when the latest listing matched.
 	DialectMismatch string
+	// ListingError says why the latest listing failed, or is "" once one
+	// succeeds. A squeue that ran and failed is named with the --json=<v> it
+	// asked for and Slurm's own error text (exitError), so a cluster that no
+	// longer carries the profile's version reads apart from a connection fault
+	// (HBEP-4, The Slurm dialect; amended 2027-01-01). One that did not run or
+	// whose result was lost gets a fixed text (noAnswer), never the
+	// transport's own, which can name a host. Any other failure is the read's
+	// own error: a reply that is not the expected JSON, a dialect mismatch, or
+	// a profile version the plugin does not read.
+	ListingError string
 	// PathUnresolved says why the login-node paths could not be resolved, or
 	// is nil once they are.
 	PathUnresolved error
@@ -214,6 +224,20 @@ func (b *Batch) maxAge() time.Duration {
 	return b.poll
 }
 
+// noAnswer is Health.ListingError's text for a listing that did not run or
+// whose result was lost, after the command and its --json=<v>.
+const noAnswer = "no answer from the login node (the connection failed or the command timed out)"
+
+// exitError is a JSON read whose command ran and exited non-zero: the command
+// with the --json=<v> it asked for first, so no cap on Slurm's text can drop
+// it, then the exit code and Slurm's own error text (slurmMessage: paths and
+// hosts removed). A cluster that no longer carries the profile's version
+// fails the read this way, and the message says which version was asked for
+// and what Slurm answered (HBEP-4, The Slurm dialect; amended 2027-01-01).
+func exitError(cmd, v string, res Result) error {
+	return fmt.Errorf("%s --json=%s: exit %d: %s", cmd, v, res.ExitCode, slurmMessage(string(res.Stderr)))
+}
+
 // ListingMaxAge is the poll interval in force: how old the cached queue
 // listing may get before a read refreshes it, the short interval while any
 // tag is busy. The relay keeper's desired sets carry it in their validity
@@ -252,24 +276,32 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 		return b.cache, nil
 	}
 	profile, _ := b.config()
-	line, err := queueLine(profile.Spec.JSONDataParser)
+	v := profile.Spec.JSONDataParser
+	line, err := queueLine(v)
 	var res Result
+	var why string // Health.ListingError, when it is not err's own text
 	if err == nil {
-		res, err = b.run(ctx, line, nil)
+		if res, err = b.run(ctx, line, nil); err != nil {
+			why = "squeue --json=" + v + ": " + noAnswer
+		}
 	}
 	if err == nil && res.ExitCode != 0 {
-		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		err = exitError("squeue", v, res)
 	}
 	var recs []queueRecord
 	var parser string
 	if err == nil {
-		recs, parser, err = parseQueue(res.Stdout, profile.Spec.JSONDataParser)
+		recs, parser, err = parseQueue(res.Stdout, v)
 		b.noteDialect(err, parser)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err != nil {
+		if why == "" {
+			why = err.Error()
+		}
 		b.health.ListingFailed = true
+		b.health.ListingError = why
 		b.health.ReadFailures++
 		return nil, err
 	}
@@ -277,6 +309,7 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 	b.stale = false
 	b.health.LastListing = now
 	b.health.ListingFailed = false
+	b.health.ListingError = ""
 	b.health.DialectMismatch = ""
 	return b.cache, nil
 }
@@ -294,7 +327,7 @@ func (b *Batch) ReadWaiting(ctx context.Context) (provider.Waiting, error) {
 		res, err = b.run(ctx, line, nil)
 	}
 	if err == nil && res.ExitCode != 0 {
-		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		err = exitError("squeue", profile.Spec.JSONDataParser, res)
 	}
 	if err != nil {
 		return provider.Waiting{}, err
@@ -433,7 +466,7 @@ func (b *Batch) readAccounting(ctx context.Context, build func(v string) (string
 		return nil, fmt.Errorf("sacct: %w", err)
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("sacct: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		return nil, exitError("sacct", profile.Spec.JSONDataParser, res)
 	}
 	recs, parser, err := parseAccounting(res.Stdout, profile.Spec.JSONDataParser)
 	if err != nil {
@@ -552,7 +585,7 @@ func (b *Batch) QueueJob(ctx context.Context, jobID string) (provider.Job, bool,
 		return provider.Job{}, false, nil
 	}
 	if res.ExitCode != 0 {
-		return provider.Job{}, false, fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		return provider.Job{}, false, exitError("squeue", profile.Spec.JSONDataParser, res)
 	}
 	recs, parser, err := parseQueue(res.Stdout, profile.Spec.JSONDataParser)
 	if err != nil {

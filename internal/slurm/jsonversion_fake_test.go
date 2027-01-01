@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -217,4 +218,96 @@ func TestAVersionThePluginDoesNotReadRunsNoRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// answerAs is a runner between the Batch and the fake that answers the lines match picks with res and err instead of
+// running them; every other line reaches the fake.
+type answerAs struct {
+	*fakeslurm.Session
+	match func(line string) bool
+	res   slurm.Result
+	err   error
+}
+
+func (a answerAs) Run(ctx context.Context, cmd slurm.Command) (slurm.Result, error) {
+	if a.match(cmd.Line) {
+		return a.res, a.err
+	}
+	return a.Session.Run(ctx, cmd)
+}
+
+// A cluster that no longer carries the profile's version fails the read with the tool's own error, not with a reply in
+// another version: that is a failed read, not a dialect mismatch, and its message names the --json=<v> asked for and the
+// tool's text, so an operator tells it apart from a connection fault (HBEP-4, The Slurm dialect; amended 2027-01-01).
+// Nobody has measured what Slurm prints for a version it lacks, so the error lines here are invented, and they do not
+// name the version: the version in the message is the Batch's. The listing's message is kept in the health, and a fault
+// of the connection is a fixed text there, never the transport's own, which can name a host.
+func TestAFailedReadNamesTheVersionAndTheToolsText(t *testing.T) {
+	const squeueErr = "squeue: error: the requested data parser plugin is not available\n"
+	const sacctErr = "sacct: error: the requested data parser plugin is not available\n"
+	refuse := func(stderr string) slurm.Result { return slurm.Result{ExitCode: 1, Stderr: []byte(stderr)} }
+	for i, c := range []struct {
+		match func(string) bool
+		res   slurm.Result
+		want  string
+	}{
+		{func(l string) bool { return l == "squeue --me --json=v0.0.42" }, refuse(squeueErr),
+			"squeue --json=v0.0.42: exit 1: squeue: error: the requested data parser plugin is not available"},
+		{func(l string) bool { return strings.HasPrefix(l, "squeue --me --json=v0.0.42 --jobs=") }, refuse(squeueErr),
+			"squeue --json=v0.0.42: exit 1: squeue: error: the requested data parser plugin is not available"},
+		{func(l string) bool { return strings.HasPrefix(l, "squeue --json=v0.0.42 --states=") }, refuse(squeueErr),
+			"squeue --json=v0.0.42: exit 1: squeue: error: the requested data parser plugin is not available"},
+		{func(l string) bool { return strings.HasPrefix(l, "sacct --json=v0.0.42 -X -D --name=") }, refuse(sacctErr),
+			"sacct --json=v0.0.42: exit 1: sacct: error: the requested data parser plugin is not available"},
+		{func(l string) bool { return strings.HasPrefix(l, "sacct --json=v0.0.42 -X -D -j ") }, refuse(sacctErr),
+			"sacct --json=v0.0.42: exit 1: sacct: error: the requested data parser plugin is not available"},
+	} {
+		rd := jsonReads[i]
+		t.Run(rd.name, func(t *testing.T) {
+			r := newJSONRig(t, fakeslurm.Config{DataParser: "v0.0.42"}, "v0.0.42", func(s slurm.Runner) slurm.Runner {
+				return answerAs{Session: s.(*fakeslurm.Session), match: c.match, res: c.res}
+			})
+			err := rd.read(context.Background(), r)
+			if err == nil || err.Error() != c.want {
+				t.Errorf("error %v; want %q", err, c.want)
+			}
+			if errors.Is(err, provider.ErrDialectMismatch) {
+				t.Errorf("error %v is a dialect mismatch; want a failed read", err)
+			}
+			h := r.batch.Health()
+			if h.DialectMismatch != "" {
+				t.Errorf("health's DialectMismatch %q; want none", h.DialectMismatch)
+			}
+			wantListing := ""
+			if i == 0 {
+				wantListing = c.want
+			}
+			if h.ListingFailed != (i == 0) || h.ListingError != wantListing {
+				t.Errorf("health ListingFailed %v, ListingError %q; want %v, %q", h.ListingFailed, h.ListingError, i == 0, wantListing)
+			}
+		})
+	}
+
+	t.Run("a connection fault, then a good listing", func(t *testing.T) {
+		var down atomic.Bool
+		down.Store(true)
+		r := newJSONRig(t, fakeslurm.Config{DataParser: "v0.0.42"}, "v0.0.42", func(s slurm.Runner) slurm.Runner {
+			return answerAs{Session: s.(*fakeslurm.Session), match: func(l string) bool { return down.Load() && l == "squeue --me --json=v0.0.42" },
+				err: fmt.Errorf("%w: ssh: connect to host login01.example.org port 22: Connection refused", slurm.ErrTransport)}
+		})
+		if err := r.batch.Poll(context.Background()); !errors.Is(err, slurm.ErrTransport) {
+			t.Fatalf("Poll = %v; want the transport error", err)
+		}
+		const want = "squeue --json=v0.0.42: no answer from the login node (the connection failed or the command timed out)"
+		if h := r.batch.Health(); !h.ListingFailed || h.ListingError != want {
+			t.Errorf("health ListingFailed %v, ListingError %q; want true, %q", h.ListingFailed, h.ListingError, want)
+		}
+		down.Store(false)
+		if err := r.batch.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if h := r.batch.Health(); h.ListingFailed || h.ListingError != "" {
+			t.Errorf("after a good listing: ListingFailed %v, ListingError %q; want false and none", h.ListingFailed, h.ListingError)
+		}
+	})
 }
