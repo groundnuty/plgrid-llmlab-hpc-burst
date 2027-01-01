@@ -276,10 +276,10 @@ func TestBatchOverFakeSlurm(t *testing.T) {
 		t.Errorf("DialHomeKeysPresent with both files = %v, %v, want true", present, err)
 	}
 
-	// The plugin never reads squeue's text output, whose times are local.
+	// The plugin never reads squeue's text output, whose times are local, and names the profile's version.
 	for _, c := range r.plat.Calls() {
-		if c.Words[0] == "squeue" && !contains(c.Words, "--json") {
-			t.Errorf("the plugin ran squeue without --json: %v", c.Words)
+		if c.Words[0] == "squeue" && !contains(c.Words, "--json=v0.0.42") {
+			t.Errorf("the plugin ran squeue without --json=v0.0.42: %v", c.Words)
 		}
 	}
 }

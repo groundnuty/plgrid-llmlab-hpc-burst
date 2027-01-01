@@ -271,7 +271,7 @@ rehearsal-part3|local|internal/rehearsal/scenario|^TestRehearsalPart3$|HPCBURST_
 conformance-helios|cluster|internal/providerctl/conformance|^TestConformance$|HPCBURST_CONFORMANCE|profiles/helios.yaml|host|ready
 conformance-helios-gh200|cluster|internal/providerctl/conformance|^TestConformance$|HPCBURST_CONFORMANCE|profiles/helios.yaml|host|ready
 conformance-athena|cluster|internal/providerctl/conformance|^TestConformance$|HPCBURST_CONFORMANCE|profiles/athena.yaml|host|ready
-real-engine|cluster|cmd/hb-agent|^TestRealEngine$|HB_REAL_ENGINE_PLAN|spikes/s94/job.sh|host,linux-arm64|ready
+real-engine|cluster|cmd/hb-agent|^TestRealEngine$|HB_REAL_ENGINE_PLAN|spikes/s94/job.sh,profiles/helios.yaml|host,linux-arm64|ready
 alpha-athena-handover|cluster|internal/alpha|^TestAlphaAthenaHandover$|HPCBURST_ALPHA_ROW|profiles/athena.yaml,examples/provider-athena-a100.yaml|host|ready
 alpha-helios-nooverlap|cluster|internal/alpha|^TestAlphaHeliosNoOverlap$|HPCBURST_ALPHA_ROW|profiles/helios.yaml,examples/provider-helios-gh200.yaml|host,linux-arm64|ready
 tunnel-hour-helios|cluster|internal/alpha|^TestTunnelHour$|HPCBURST_ALPHA_ROW|profiles/helios.yaml|host,linux-arm64|ready
@@ -2405,6 +2405,7 @@ now_epoch() { if [ -n "${LIVE_FAKE_CLOCK:-}" ]; then cat "$LIVE_FAKE_CLOCK"; els
 RE_DIR=""
 RE_TAG=""
 RE_PENDING_JOB=""     # the real-engine job still pending at its bound, whose history settle_real_engine_not_run reads
+RE_JSON_VERSION=""    # the data_parser version its history read names (row_json_version)
 RE_PENDING_BOUND=0    # the wait in the queue it was given, in seconds
 
 # prepare_real_engine <name>: build the arm64 agent and its test binary, write the plan, stage all of it.
@@ -2414,6 +2415,9 @@ prepare_real_engine() {
   # The history read after a pending bound is decoded by python3 (#300): without it the run would wait out the queue and only then fail.
   command -v "${LIVE_PYTHON:-python3}" >/dev/null 2>&1 ||
     { say "$n: FAIL (python3 is not on this host, and the read of a pending job's history needs it)"; return 1; }
+  # That read names the profile's data_parser version (row_json_version); a profile that names none fails here, before anything is submitted.
+  RE_JSON_VERSION=$(row_json_version "$n") ||
+    { say "$n: FAIL (the profile names no data_parser version, jsonDataParser, for the read of a pending job's history)"; return 1; }
   sha=$(git -C "$ROOT" rev-parse --short=9 HEAD 2>/dev/null || echo unknown)
   tag="live-$(date -u +%Y%m%d%H%M%S)-$sha"
   [[ $tag =~ ^live-[0-9]{14}-[0-9a-f]{7,12}$ ]] || { say "$n: FAIL (no commit to name the run by)"; return 1; }
@@ -2600,12 +2604,26 @@ history_verdict() {
   echo "started $((10#$start))"
 }
 
-# job_history <host> <job>: the job's accounting record, as sacct --json (-X: the job, not its steps; -D: every execution, as the real
-# capture was read) with the status of the command on a line of its own before it, so that a login banner or a failed command cannot pass
-# for a reply.
+# row_json_version <name>: the data_parser version the row's profile names, its jsonDataParser in profiles/<profile>.yaml, which the
+# JSON reads the script makes itself name, --json=<v>, as the framework's do (HBEP-4, The Slurm dialect; amended 2027-01-01): a bare
+# --json answers in the cluster's own default, which a newer Slurm raises (Slurm 26.05 answers v0.0.45). A row whose profile column is -
+# (real-engine, which starts no Provider) takes its host's, profiles/<host>.yaml. The spec's line must be there exactly once, v0.0.<n>
+# with nothing after it but a comment; anything else prints nothing and returns 1.
+row_json_version() {
+  local p=${PROFILE[$1]} v
+  [ "$p" != - ] || p=${HOST[$1]}
+  [[ $p =~ ^[a-z0-9-]+$ ]] || return 1
+  v=$(sed -n -E 's/^  jsonDataParser: (v0\.0\.[0-9]{1,3})( +#.*)?$/\1/p' "$ROOT/profiles/$p.yaml" 2>/dev/null) || return 1
+  [[ $v =~ ^v0\.0\.[0-9]{1,3}$ ]] || return 1 # one line only: two hold a newline
+  printf '%s\n' "$v"
+}
+
+# job_history <host> <job> <version>: the job's accounting record, as sacct --json=<version> (the row's profile's, row_json_version; -X:
+# the job, not its steps; -D: every execution, as the real capture was read) with the status of the command on a line of its own before
+# it, so that a login banner or a failed command cannot pass for a reply.
 job_history() {
-  { preamble JOB "$2"; cat <<'EOS'
-out=$(sacct -j "$JOB" --json -X -D 2>/dev/null); rc=$?
+  { preamble JOB "$2" JSONV "$3"; cat <<'EOS'
+out=$(sacct -j "$JOB" --json="$JSONV" -X -D 2>/dev/null); rc=$?
 echo "sacct_rc=$rc"
 echo "---SACCT---"
 printf '%s\n' "$out"
@@ -2613,14 +2631,14 @@ EOS
   } | remote "$1"
 }
 
-# real_engine_history_verdict <host> <job>: history_verdict of what sacct says now, asked up to five times a few seconds apart (LIVE_SACCT_GAP,
+# real_engine_history_verdict <host> <job> <version>: history_verdict of what sacct --json=<version> says now, asked up to five times a few seconds apart (LIVE_SACCT_GAP,
 # as fetch_real_engine does): accounting can lag the job's leaving the queue by a moment. A "never" or a "started" ends it at once. A read that
 # fails, an empty reply and every other "unclear" are asked again, and the last one stands.
 real_engine_history_verdict() {
-  local host=$1 job=$2 i reply rc body v="unclear sacct was not asked"
+  local host=$1 job=$2 ver=$3 i reply rc body v="unclear sacct was not asked"
   for i in 1 2 3 4 5; do
     [ -z "$INTERRUPTED" ] || { echo "unclear the run was interrupted"; return; }
-    if ! reply=$(job_history "$host" "$job"); then
+    if ! reply=$(job_history "$host" "$job" "$ver"); then
       v="unclear the read did not complete"
     else
       rc=$(printf '%s\n' "$reply" | sed -n -E 's/^sacct_rc=([0-9]+)$/\1/p' | head -1)
@@ -2651,7 +2669,7 @@ settle_real_engine_not_run() {
     fi
     return 1
   fi
-  v=$(real_engine_history_verdict "$host" "$RE_PENDING_JOB")
+  v=$(real_engine_history_verdict "$host" "$RE_PENDING_JOB" "$RE_JSON_VERSION")
   case $v in
     never)
       say "$n: NOT RUN (a job was still pending after $(fmt_pending "$RE_PENDING_BOUND") in the queue and was cancelled by its tag; not a failure)"; return 0 ;;

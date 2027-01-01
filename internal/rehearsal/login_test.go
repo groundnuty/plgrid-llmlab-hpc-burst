@@ -95,7 +95,7 @@ func TestSqueueMeJSON(t *testing.T) {
 	}
 	id := atoi(t, must(t, s, "sbatch --parsable --hold '--wrap=true'"))
 
-	q := decodeSqueue(t, []byte(must(t, s, "squeue --me --json")))
+	q := decodeSqueue(t, []byte(must(t, s, "squeue --me --json=v0.0.42")))
 	if len(q.Jobs) != 1 {
 		t.Fatalf("squeue --me listed %d jobs, want only the cluster user's one: %+v", len(q.Jobs), q.Jobs)
 	}

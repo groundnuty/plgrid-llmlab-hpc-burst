@@ -78,6 +78,16 @@ type Health struct {
 	// DialectMismatch is the data_parser version of the latest reply that
 	// differed from the profile's, or "" when the latest listing matched.
 	DialectMismatch string
+	// ListingError says why the latest listing failed, or is "" once one
+	// succeeds. A squeue that ran and failed is named with the --json=<v> it
+	// asked for and Slurm's own error text (exitError), so a cluster that no
+	// longer carries the profile's version reads apart from a connection fault
+	// (HBEP-4, The Slurm dialect; amended 2027-01-01). One that did not run or
+	// whose result was lost gets a fixed text (noAnswer), never the
+	// transport's own, which can name a host. Any other failure is the read's
+	// own error: a reply that is not the expected JSON, a dialect mismatch, or
+	// a profile version the plugin does not read.
+	ListingError string
 	// PathUnresolved says why the login-node paths could not be resolved, or
 	// is nil once they are.
 	PathUnresolved error
@@ -214,6 +224,20 @@ func (b *Batch) maxAge() time.Duration {
 	return b.poll
 }
 
+// noAnswer is Health.ListingError's text for a listing that did not run or
+// whose result was lost, after the command and its --json=<v>.
+const noAnswer = "no answer from the login node (the connection failed or the command timed out)"
+
+// exitError is a JSON read whose command ran and exited non-zero: the command
+// with the --json=<v> it asked for first, so no cap on Slurm's text can drop
+// it, then the exit code and Slurm's own error text (slurmMessage: paths and
+// hosts removed). A cluster that no longer carries the profile's version
+// fails the read this way, and the message says which version was asked for
+// and what Slurm answered (HBEP-4, The Slurm dialect; amended 2027-01-01).
+func exitError(cmd, v string, res Result) error {
+	return fmt.Errorf("%s --json=%s: exit %d: %s", cmd, v, res.ExitCode, slurmMessage(string(res.Stderr)))
+}
+
 // ListingMaxAge is the poll interval in force: how old the cached queue
 // listing may get before a read refreshes it, the short interval while any
 // tag is busy. The relay keeper's desired sets carry it in their validity
@@ -252,20 +276,32 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 		return b.cache, nil
 	}
 	profile, _ := b.config()
-	res, err := b.run(ctx, queueLine(), nil)
+	v := profile.Spec.JSONDataParser
+	line, err := queueLine(v)
+	var res Result
+	var why string // Health.ListingError, when it is not err's own text
+	if err == nil {
+		if res, err = b.run(ctx, line, nil); err != nil {
+			why = "squeue --json=" + v + ": " + noAnswer
+		}
+	}
 	if err == nil && res.ExitCode != 0 {
-		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		err = exitError("squeue", v, res)
 	}
 	var recs []queueRecord
 	var parser string
 	if err == nil {
-		recs, parser, err = parseQueue(res.Stdout, profile.Spec.JSONDataParser)
+		recs, parser, err = parseQueue(res.Stdout, v)
 		b.noteDialect(err, parser)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err != nil {
+		if why == "" {
+			why = err.Error()
+		}
 		b.health.ListingFailed = true
+		b.health.ListingError = why
 		b.health.ReadFailures++
 		return nil, err
 	}
@@ -273,6 +309,7 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 	b.stale = false
 	b.health.LastListing = now
 	b.health.ListingFailed = false
+	b.health.ListingError = ""
 	b.health.DialectMismatch = ""
 	return b.cache, nil
 }
@@ -284,9 +321,13 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 // a fault of the Provider (HBEP-7, Fair yielding).
 func (b *Batch) ReadWaiting(ctx context.Context) (provider.Waiting, error) {
 	profile, settings := b.config()
-	res, err := b.run(ctx, pendingLine(settings.Partition), nil)
+	line, err := pendingLine(profile.Spec.JSONDataParser, settings.Partition)
+	var res Result
+	if err == nil {
+		res, err = b.run(ctx, line, nil)
+	}
 	if err == nil && res.ExitCode != 0 {
-		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		err = exitError("squeue", profile.Spec.JSONDataParser, res)
 	}
 	if err != nil {
 		return provider.Waiting{}, err
@@ -401,9 +442,11 @@ func (b *Batch) QueueStates(ctx context.Context) ([]QueueState, error) {
 
 // accounting runs one sacct line and merges its records. A failed read is
 // counted in Health.ReadFailures: the listing can succeed while accounting
-// fails, and then ListingFailed stays false.
-func (b *Batch) accounting(ctx context.Context, line string) ([]provider.Job, error) {
-	jobs, err := b.readAccounting(ctx, line)
+// fails, and then ListingFailed stays false. build makes the line from the
+// profile's jsonDataParser, and the reply is checked against the same
+// profile's version.
+func (b *Batch) accounting(ctx context.Context, build func(v string) (string, error)) ([]provider.Job, error) {
+	jobs, err := b.readAccounting(ctx, build)
 	if err != nil {
 		b.mu.Lock()
 		b.health.ReadFailures++
@@ -412,14 +455,18 @@ func (b *Batch) accounting(ctx context.Context, line string) ([]provider.Job, er
 	return jobs, err
 }
 
-func (b *Batch) readAccounting(ctx context.Context, line string) ([]provider.Job, error) {
+func (b *Batch) readAccounting(ctx context.Context, build func(v string) (string, error)) ([]provider.Job, error) {
 	profile, _ := b.config()
+	line, err := build(profile.Spec.JSONDataParser)
+	if err != nil {
+		return nil, fmt.Errorf("sacct: %w", err)
+	}
 	res, err := b.run(ctx, line, nil)
 	if err != nil {
 		return nil, fmt.Errorf("sacct: %w", err)
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("sacct: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		return nil, exitError("sacct", profile.Spec.JSONDataParser, res)
 	}
 	recs, parser, err := parseAccounting(res.Stdout, profile.Spec.JSONDataParser)
 	if err != nil {
@@ -454,7 +501,7 @@ func (b *Batch) FindByTag(ctx context.Context, tag string, since time.Time) ([]p
 		return nil, err
 	}
 	seconds := int64(math.Ceil(b.clock.Now().Sub(since).Seconds()))
-	acct, err := b.accounting(ctx, accountingTagLine(tag, seconds))
+	acct, err := b.accounting(ctx, func(v string) (string, error) { return accountingTagLine(v, tag, seconds) })
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +541,7 @@ func (b *Batch) Observe(ctx context.Context, jobID string) (provider.Job, bool, 
 }
 
 // ReadAccounting reads one job from accounting alone, past the queue listing
-// (sacct --json -X -D -j <id>): the job's record from accounting, with
+// (sacct --json=<v> -X -D -j <id>): the job's record from accounting, with
 // Accounting set from every execution -D returns (HBEP-8, Provider accounting).
 // The controller makes it once for a recorded job after the job is first seen
 // started, to learn what the scheduler allocated (HBEP-4, Poll rate); Observe
@@ -505,7 +552,7 @@ func (b *Batch) ReadAccounting(ctx context.Context, jobID string) (provider.Job,
 	if err := checkJobID(jobID); err != nil {
 		return provider.Job{}, false, err
 	}
-	acct, err := b.accounting(ctx, accountingJobLine(jobID))
+	acct, err := b.accounting(ctx, func(v string) (string, error) { return accountingJobLine(v, jobID) })
 	if err != nil {
 		return provider.Job{}, false, err
 	}
@@ -517,7 +564,7 @@ func (b *Batch) ReadAccounting(ctx context.Context, jobID string) (provider.Job,
 	return provider.Job{}, false, nil
 }
 
-// QueueJob reads one job from the queue with squeue --me --json --jobs=<id>,
+// QueueJob reads one job from the queue with squeue --me --json=<v> --jobs=<id>,
 // past the cache. listed is false for both of Slurm's "not listed" answers: an
 // empty jobs list with exit 0, and exit 1 with "Invalid job id specified"
 // (S7's capture). Any other failure is an error.
@@ -526,7 +573,11 @@ func (b *Batch) QueueJob(ctx context.Context, jobID string) (provider.Job, bool,
 		return provider.Job{}, false, err
 	}
 	profile, _ := b.config()
-	res, err := b.run(ctx, queueJobLine(jobID), nil)
+	line, err := queueJobLine(profile.Spec.JSONDataParser, jobID)
+	if err != nil {
+		return provider.Job{}, false, fmt.Errorf("squeue: %w", err)
+	}
+	res, err := b.run(ctx, line, nil)
 	if err != nil {
 		return provider.Job{}, false, fmt.Errorf("squeue: %w", err)
 	}
@@ -534,7 +585,7 @@ func (b *Batch) QueueJob(ctx context.Context, jobID string) (provider.Job, bool,
 		return provider.Job{}, false, nil
 	}
 	if res.ExitCode != 0 {
-		return provider.Job{}, false, fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
+		return provider.Job{}, false, exitError("squeue", profile.Spec.JSONDataParser, res)
 	}
 	recs, parser, err := parseQueue(res.Stdout, profile.Spec.JSONDataParser)
 	if err != nil {

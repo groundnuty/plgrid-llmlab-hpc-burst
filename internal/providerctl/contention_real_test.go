@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	pendingLinePrefix = "squeue --json --states=PENDING"
+	pendingLinePrefix = "squeue --json=v0.0.42 --states=PENDING"
 	otherLogin        = "other-login"
 	otherJobName      = "other-users-training-run"
 )
