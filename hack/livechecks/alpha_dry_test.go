@@ -190,7 +190,7 @@ var sharedGPUFaults = []string{
 	"member-missing", "member-not-ready", "two-allocations", "not-shareable", "share-record-unread", "claim-missing", "claim-unconfirmed",
 	"claim-wrong-gpu", "claim-wrong-share", "cap-unrecorded", "cap-share-wrong", "cap-wrong", "cap-reported-differs", "cap-reported-absent",
 	"verification-failed", "text-503", "not-found", "survivor-503", "survivor-unanswered", "survivor-wrong-instance", "no-chat-while-down",
-	"survivor-restarted", "survivor-not-ready", "victim-not-back", "victim-new-instance", "victim-moved", "victim-two-restarts", "victim-instance-rung",
+	"survivor-restarted", "survivor-not-ready", "victim-not-back", "victim-ended", "victim-new-instance", "victim-moved", "victim-two-restarts", "victim-instance-rung",
 	"victim-unverified", "victim-cap-after", "second-allocation", "third-instance", "job-lingers", "untagged",
 }
 

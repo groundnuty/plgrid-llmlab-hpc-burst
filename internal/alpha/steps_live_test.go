@@ -137,6 +137,13 @@ func portsFor(name string, p stack.Ports) stack.Ports {
 		p.Base, p.ClientAddr = 28640, "127.0.0.1:28653"
 		return p
 	}
+	// The shared-GPU row runs in its own block, 28680-28699 (IMPL-COMMON's for HBEP-259's live row; the science agent's go on #259, comment
+	// 8270172084), so a leftover of another row stays out of its way: up's block from 28680, the client listener at base+13, the dial-home listener
+	// the settings name.
+	if name == SanoSharedGPUName {
+		p.Base, p.ClientAddr = 28680, "127.0.0.1:28693"
+		return p
+	}
 	if name == BetaBulkName {
 		p.ClientAddr = "127.0.0.1:29716"
 		if p.DialHomeListen != "" {

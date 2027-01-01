@@ -140,6 +140,10 @@ type SharedKillObs struct {
 	SurvivorRestartsBefore int  `json:"survivorRestartsBefore"`
 	SurvivorRestartsAfter  int  `json:"survivorRestartsAfter"`
 	SurvivorNotReady       bool `json:"survivorNotReady"`
+	// Ended says the victim's Instance ended (or was gone) after the kill instead of restarting at its worker rung, with the reason it ended with:
+	// a move places it on another Allocation, a second GPU job, which the row must not make.
+	Ended     bool   `json:"ended"`
+	EndReason string `json:"endReason,omitempty"`
 	// The victim once back: its Instance's UID and Allocation, its status.restarts before and after, the parts of the restarts the kill added,
 	// when it answered through the front again under its own UID, and its verification record then.
 	Back           bool         `json:"back"`
@@ -285,6 +289,9 @@ func killChecks(members []SharedMember, o SharedGPUObs) []string {
 	if k.SurvivorNotReady {
 		f = append(f, fmt.Sprintf("%s: its Instance was seen not ready between the victim's kill and its return", survivor.Model))
 	}
+	if k.Ended {
+		return append(f, fmt.Sprintf("%s: its Instance ended after its kill (reason %q) instead of restarting at the worker rung: a move to another Allocation is a second GPU job, which this one-job row must not make", victim.Model, k.EndReason))
+	}
 	if !k.Back || k.ServedAgainAt.IsZero() {
 		return append(f, victim.Model+": did not come back ready and answering through the front after its kill")
 	}
@@ -292,7 +299,7 @@ func killChecks(members []SharedMember, o SharedGPUObs) []string {
 		f = append(f, victim.Model+": came back as another Instance than the one killed")
 	}
 	if k.BackAllocation == "" || k.BackAllocation != o.Allocation {
-		f = append(f, victim.Model+": came back on another Allocation than the shared one (a move)")
+		f = append(f, victim.Model+": came back on another Allocation than the shared one (a move): a second GPU job, which this one-job row must not make")
 	}
 	if n := k.RestartsAfter - k.RestartsBefore; n != 1 || len(k.NewParts) != 1 || !strings.HasPrefix(k.NewParts[0], "worker-") {
 		f = append(f, fmt.Sprintf("%s: %d restart(s) after its kill, of parts %v; want one, at the worker rung", victim.Model, n, k.NewParts))
@@ -405,11 +412,15 @@ func sharedGPUPost(row Row, o SharedGPUObs, failures []string) string {
 	}
 	fmt.Fprintf(&b, "- the kill: the victim's engine killed by its PID; %d chat(s) to the survivor until the victim was back, %d of them while it was down, %d of those answered 200; the survivor's restarts %d -> %d, seen not ready: %t\n",
 		len(k.Chats), down, ok, k.SurvivorRestartsBefore, k.SurvivorRestartsAfter, k.SurvivorNotReady)
-	if k.Back && !k.ServedAgainAt.IsZero() {
+	switch {
+	case k.Ended:
+		fmt.Fprintf(&b, "- the victim's return: none; its Instance ended after the kill (reason %s) instead of restarting at the worker rung. A move to another Allocation is a second GPU job, which this one-job row must not make, so the row fails\n",
+			postable(k.EndReason, capWordRE))
+	case k.Back && !k.ServedAgainAt.IsZero():
 		fmt.Fprintf(&b, "- the victim's return: answering through the front again %s after the kill; the same Instance %t, on the shared Allocation %t; restarts %d -> %d, parts %v; its record for the %s restart: cap %s, reported %s, verdict %s\n",
 			k.ServedAgainAt.Sub(k.Killed).Round(time.Second), len(o.Members) > SharedVictim && k.BackUID == o.Members[SharedVictim].InstanceUID, k.BackAllocation == o.Allocation,
 			k.RestartsBefore, k.RestartsAfter, k.NewParts, postable(k.Record.Restart, capWordRE), postable(k.Record.Cap, capWordRE), postable(k.Record.Reported, capWordRE), postable(k.Record.Verdict, capWordRE))
-	} else {
+	default:
 		b.WriteString("- the victim's return: not seen\n")
 	}
 	fmt.Fprintf(&b, "- the job ended once both deployments were deleted: %t\n", o.JobEnded)

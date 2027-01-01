@@ -50,6 +50,8 @@ var sgDryCases = []dryCase{
 	{"survivor-restarted", inklingModel + ": restarted 1 time(s) across the victim's kill, want none"},
 	{"survivor-not-ready", inklingModel + ": its Instance was seen not ready between the victim's kill and its return"},
 	{"victim-not-back", nanbeigeModel + ": did not come back ready and answering through the front after its kill"},
+	// A move (rung 3) ends the killed Instance and places it on another Allocation, a second GPU job: the row records the end and fails, saying why.
+	{"victim-ended", nanbeigeModel + `: its Instance ended after its kill (reason "RestartLoop") instead of restarting at the worker rung: a move to another Allocation is a second GPU job`},
 	{"victim-new-instance", nanbeigeModel + ": came back as another Instance than the one killed"},
 	{"victim-moved", nanbeigeModel + ": came back on another Allocation than the shared one (a move)"},
 	{"victim-two-restarts", nanbeigeModel + ": 2 restart(s) after its kill, of parts [worker-0 worker-0]; want one, at the worker rung"},
@@ -222,6 +224,8 @@ func (d *drySteps) SharedGPU(ctx context.Context, p Plan) (SharedGPUObs, error) 
 		o.Kill.SurvivorNotReady = true
 	case d.fault("victim-not-back"):
 		o.Kill.Back, o.Kill.ServedAgainAt = false, time.Time{}
+	case d.fault("victim-ended"):
+		o.Kill.Back, o.Kill.ServedAgainAt, o.Kill.Ended, o.Kill.EndReason = false, time.Time{}, true, v1alpha1.ReasonRestartLoop
 	case d.fault("victim-new-instance"):
 		o.Kill.BackUID = "00000000-0000-4000-8000-000000000199"
 	case d.fault("victim-moved"):

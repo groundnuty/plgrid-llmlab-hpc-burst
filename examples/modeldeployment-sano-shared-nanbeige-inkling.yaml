@@ -48,7 +48,7 @@ spec:
         imageDigest: sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
       flags:
         - name: max-model-len
-          value: "32768"
+          value: "32768" # measured at this cap by spike 0; unmeasured above 32768 under a cap
         - name: tensor-parallel-size
           value: "1"
         - name: trust-remote-code
@@ -105,7 +105,7 @@ spec:
         imageDigest: sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
       flags:
         - name: max-model-len
-          value: "32768"
+          value: "32768" # measured at this cap by spike 0; unmeasured above 32768 under a cap
         - name: tensor-parallel-size
           value: "1"
         - name: enable-auto-tool-choice

@@ -277,13 +277,17 @@ func (r *liveRun) sharedKill(ctx context.Context, p Plan, victim, survivor *shar
 	body := stack.ChatBody(survivor.fc.Model, 1, 0, false, "")
 	r.waitFor(r.tm.StartTimeout+5*time.Minute, "the victim back and answering, the survivor answering throughout", func() bool {
 		now, ok := r.lookup(vin)
-		if !ok {
+		if !ok || workerRestartFailure(now, false) != "" {
+			// The victim's Instance is gone or ended: it did not restart at its worker rung, and it does not come back here. A move places it on
+			// another Allocation, a second GPU job, which this one-job row must not make: the end is recorded for the verdict and the post, and the
+			// row goes on to its end, so that its record and its text are written.
 			last := r.whyGone(ctx, vin, k.Killed)
-			t.Fatalf("the kill: %s", workerRestartFailure(last, true))
-		}
-		if msg := workerRestartFailure(now, false); msg != "" {
-			r.whyGone(ctx, vin, k.Killed)
-			t.Fatalf("the kill: %s", msg)
+			if ok {
+				last = now
+			}
+			k.Ended, k.EndReason = true, last.Status.EndReason
+			t.Logf("the kill: %s", workerRestartFailure(last, !ok))
+			return true
 		}
 		down := now.Status.Phase != v1alpha1.InstanceReady || len(now.Status.Restarts) <= k.RestartsBefore
 		c := SurvivorChat{At: time.Now(), VictimDown: down}
@@ -316,7 +320,7 @@ func (r *liveRun) sharedKill(ctx context.Context, p Plan, victim, survivor *shar
 	// The victim's verification for its restart (a worker restart's checks run again: internal/lifecycle, health.go) is read once it is written, or
 	// after the API's deadline, whatever the record says then: a record still the start's is the verdict's to fail, never a failed step.
 	deadline, _ := stack.BoundedDeadline(t, stack.WaitDeadline)
-	for {
+	for k.Back {
 		if k.Record = r.capRecordOf(r.current(vin)); k.Record.Restart == "worker" || !time.Now().Before(deadline) {
 			break
 		}
@@ -327,10 +331,18 @@ func (r *liveRun) sharedKill(ctx context.Context, p Plan, victim, survivor *shar
 	if err := r.syncWatch(ctx, stack.KindInstances, "the survivor's versions across the kill"); err != nil {
 		t.Errorf("%v", err)
 	}
-	for _, ob := range r.watch.Between(sin.UID, k.Killed, k.ServedAgainAt) {
+	until := k.ServedAgainAt
+	if until.IsZero() {
+		until = time.Now()
+	}
+	for _, ob := range r.watch.Between(sin.UID, k.Killed, until) {
 		if ob.Phase != v1alpha1.InstanceReady {
 			k.SurvivorNotReady = true
 		}
+	}
+	if k.Ended {
+		p.Logf("%s: the kill: the victim's Instance ended (reason %q) instead of restarting at its worker rung; %d chats to the survivor on %s", p.Row.Name, k.EndReason, len(k.Chats), alloc)
+		return k
 	}
 	p.Logf("%s: the kill: the victim back %s after it; %d chats to the survivor on %s", p.Row.Name, k.ServedAgainAt.Sub(k.Killed).Round(time.Second), len(k.Chats), alloc)
 	return k

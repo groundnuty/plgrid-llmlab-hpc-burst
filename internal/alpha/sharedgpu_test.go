@@ -97,3 +97,23 @@ func TestAReportedCapIsComparedAsANumber(t *testing.T) {
 		}
 	}
 }
+
+// The row runs in its own port block, 28680-28699 (IMPL-COMMON), and keeps the dial-home listener the settings name; the other rows' blocks stay
+// theirs.
+func TestTheSharedRowRunsInItsOwnPortBlock(t *testing.T) {
+	p := portsFor(SanoSharedGPUName, livePorts("192.0.2.10:29999"))
+	if p.Base != 28680 || p.ClientAddr != "127.0.0.1:28693" || p.DialHomeListen != "192.0.2.10:29999" {
+		t.Errorf("ports %+v, want base 28680, the client at 127.0.0.1:28693 and the settings' listener", p)
+	}
+	for _, c := range []struct {
+		row  string
+		base int
+	}{{SanoServingWindowName, 28640}, {SanoOperatorCommandsName, 28620}, {SanoModelNanbeigeName, 29700}} {
+		if q := portsFor(c.row, livePorts("x")); q.Base != c.base {
+			t.Errorf("%s's block starts at %d, want %d", c.row, q.Base, c.base)
+		}
+	}
+	if end := p.Base + 19; end != 28699 || p.Base <= 28660+19 {
+		t.Errorf("the block %d-%d is not 28680-28699, clear of the upgrade test's 28660-28679", p.Base, end)
+	}
+}

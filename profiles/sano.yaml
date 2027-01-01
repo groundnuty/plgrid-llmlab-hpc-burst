@@ -44,7 +44,7 @@ spec:
       # gpuMemory is one GPU's memory, against which the shares placed on one device are checked before submission, with a headroom of 5%
       # (HBEP-259, phase 1, Validation by the controller; HBEP-4, Platform profile schema). It is the memory nvidia-smi reports, which the
       # agent registers for the GPU and computes each shared engine's cap from.
-      gpuMemory: 80Gi # facts.gpu_memory (probe 5): nvidia-smi memory.total on both node classes, 80 GiB = 81,920 MiB; HBEP-259's spike 0 read the same 81,920 MiB in a one-A100 job (https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/259#issuecomment-8191919949)
+      gpuMemory: 80Gi # measured 81,920 MiB, the one-GPU probe of 30 Dec 2026 (HBEP-259, phase 1, The agent: Devices: in a one-GPU job nvidia-smi shows one GPU, index 0, of 81,920 MiB, the memory the agent registers); the same as facts.gpu_memory (probe 5 of 18 Nov 2026: nvidia-smi memory.total, 80 GiB, on both node classes) and HBEP-259's spike 0 of 29 Dec 2026 (https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/259#issuecomment-8191919949). 80 GiB = 81,920 MiB
       # The QOS an Allocation runs under, by its GPU count: the first entry whose gpus is at least the
       # count; a count above 8 is refused before any call (HBEP-4, The Slurm dialect, The QOS by GPU count; #745).
       # A Provider on this partition sets no qos of its own: ReadProfile refuses both.
