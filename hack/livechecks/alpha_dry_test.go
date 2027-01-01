@@ -280,7 +280,7 @@ var dryRows = []dryRow{
 		append(append([]string{}, modelServePassing...), modelServeImagePassing...), nil},
 	// The operator-commands row (#834; internal/alpha, opcmd.go): a fault per wrong command result and per forbidden verification; a login with no other
 	// stack's job still passes.
-	{"alpha-sano-operator-commands", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", operatorCommandsFaults, []string{"no-foreign"}, nil},
+	{"alpha-sano-operator-commands", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", operatorCommandsFaults, []string{"no-foreign", "marker-foreign"}, nil},
 	// The serving-window row (#834; internal/alpha, servingwindow.go): a fault per wrong result of the window and per forbidden verification.
 	{"alpha-sano-serving-window", alphaPkg, "HPCBURST_LIVECHECKS_ALPHA_TEST", servingWindowFaults, nil, nil},
 	// The shared-GPU row (HBEP-259, phase 1; internal/alpha, sharedgpu.go): a fault per wrong result and per forbidden verification.
