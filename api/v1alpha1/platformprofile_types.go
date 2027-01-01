@@ -75,8 +75,7 @@ type PartitionProfile struct {
 	// for placing GPU shares before submission: an A100 is 40 GB on one platform and 80 GB on another, and the
 	// accelerator class doesn't say which. Sharing needs it: a share on a partition without it is refused. Like
 	// memPerGpu it carries no admission rule, since a rule on a quantity in a list of 256 partitions exceeds the API
-	// server's cost budget; the lifecycle controller reads it. Nothing reads it in this build, where sharing is not
-	// enabled.
+	// server's cost budget; the lifecycle controller reads it when it places a share.
 	//
 	// +optional
 	GPUMemory *resource.Quantity `json:"gpuMemory,omitempty"`
