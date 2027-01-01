@@ -83,15 +83,28 @@ func (s buildSource) String() string {
 	return "unknown (" + s.why + ")"
 }
 
+// noSource reports whether a version or commit is a placeholder for none, on either side: Go's "(devel)" and
+// "(unknown)", internal/version's "unknown", cmd/hb-agent's "dev", or nothing.
+func noSource(v string) bool {
+	switch v {
+	case "", "dev", version.Devel, version.NoBuildInfo, version.Unknown:
+		return true
+	}
+	return false
+}
+
 // sourceOfInfo is the source internal/version reads from a build's information; its placeholders for what the
 // information lacks are no source.
 func sourceOfInfo(i version.Info) buildSource {
-	s := buildSource{modified: i.Dirty}
-	if i.Tag != "" && i.Tag != version.Devel && i.Tag != version.NoBuildInfo {
+	var s buildSource
+	if !noSource(i.Tag) {
 		s.version = i.Tag
 	}
-	if i.Commit != "" && i.Commit != version.Unknown {
+	if !noSource(i.Commit) {
 		s.revision = i.Commit
+	}
+	if s.known() {
+		s.modified = i.Dirty
 	}
 	return s
 }
@@ -117,13 +130,17 @@ func agentSource(path string) buildSource {
 		return s
 	}
 	stamp, err := versionStamp(path)
+	// A "+dirty" suffix is a modified tree, as internal/version reads it from build information.
+	v, dirty := strings.CutSuffix(stamp, "+dirty")
 	switch {
 	case err != nil:
 		s.why = "its build information names no version or commit, and its main.version cannot be read: " + err.Error()
 	case stamp == "" || stamp == "dev":
 		s.why = fmt.Sprintf("it carries main.version %q: built by hack/build-agents.sh without --version", stamp)
+	case noSource(v):
+		s.why = fmt.Sprintf("it carries main.version %q, which names no version", stamp)
 	default:
-		s.version = stamp
+		s.version, s.modified = v, dirty
 	}
 	return s
 }

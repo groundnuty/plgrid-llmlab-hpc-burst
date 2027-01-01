@@ -121,6 +121,9 @@ func TestAgentSourceIsReadFromTheFileForEitherArchitecture(t *testing.T) {
 		{"amd64-dev", agentLike(t, "amd64", ""), `unknown (it carries main.version "dev": built by hack/build-agents.sh without --version)`, true},
 		{"arm64-dev", agentLike(t, "arm64", ""), `unknown (it carries main.version "dev": built by hack/build-agents.sh without --version)`, true},
 		{"not-go", fakeELF(machX86_64, " an example agent for x86_64\n"), "unknown (it carries no Go build information: ", true},
+		// A placeholder stamped by hand is no source either, and "+dirty" is a modified tree.
+		{"amd64-devel-stamp", agentLike(t, "amd64", "(devel)"), `unknown (it carries main.version "(devel)", which names no version)`, true},
+		{"arm64-dirty-stamp", agentLike(t, "arm64", "v0.1.0-alpha.6+dirty"), "v0.1.0-alpha.6 (modified)", false},
 	} {
 		path := filepath.Join(dir, c.file)
 		if err := os.WriteFile(path, c.body, 0o755); err != nil {
@@ -287,23 +290,26 @@ func TestAnUnknownSourceIsStatedNotGuessed(t *testing.T) {
 			t.Errorf("problems %+v, degraded %q", rep.Problems, rep.Degraded)
 		}
 	})
-	t.Run("an hpcburst with no version or commit", func(t *testing.T) {
-		useHpcburstBuild(t, "(devel)")
-		rep := checkAgentBuilds(1, both, buildsIn(t, stampedBuilds(t, "v0.1.0-alpha.3", "v0.1.0-alpha.3")), testPin)
-		if want := "unknown (this hpcburst carries no version or commit: built with -buildvcs=false, outside a repository, or in a git worktree)"; rep.Hpcburst != want {
-			t.Errorf("this hpcburst's source %q, want %q", rep.Hpcburst, want)
-		}
-		for _, a := range rep.Archs {
-			if !a.Agent.OK || a.Agent.Source != "v0.1.0-alpha.3" || a.Agent.SourceVerdict != SourceUnknown {
-				t.Errorf("%s: %+v, want from v0.1.0-alpha.3, not compared", a.CPUArch, a.Agent)
+	// Go's placeholder, and the other placeholders, which Go never stamps, are no source on this side either.
+	for _, v := range []string{"(devel)", "(unknown)", "dev", "unknown", ""} {
+		t.Run("an hpcburst with no version or commit: "+v, func(t *testing.T) {
+			useHpcburstBuild(t, v)
+			rep := checkAgentBuilds(1, both, buildsIn(t, stampedBuilds(t, "v0.1.0-alpha.3", "v0.1.0-alpha.3")), testPin)
+			if want := "unknown (this hpcburst carries no version or commit: built with -buildvcs=false, outside a repository, or in a git worktree)"; rep.Hpcburst != want {
+				t.Errorf("this hpcburst's source %q, want %q", rep.Hpcburst, want)
 			}
-		}
-		var warnings []string
-		warnOfBuildSources(rep, &warnings, nil)
-		if len(rep.Problems) != 0 || rep.Degraded != "" || len(warnings) != 0 {
-			t.Errorf("problems %+v, degraded %q, warnings %q", rep.Problems, rep.Degraded, warnings)
-		}
-	})
+			for _, a := range rep.Archs {
+				if !a.Agent.OK || a.Agent.Source != "v0.1.0-alpha.3" || a.Agent.SourceVerdict != SourceUnknown {
+					t.Errorf("%s: %+v, want from v0.1.0-alpha.3, not compared", a.CPUArch, a.Agent)
+				}
+			}
+			var warnings []string
+			warnOfBuildSources(rep, &warnings, nil)
+			if len(rep.Problems) != 0 || rep.Degraded != "" || len(warnings) != 0 {
+				t.Errorf("problems %+v, degraded %q, warnings %q", rep.Problems, rep.Degraded, warnings)
+			}
+		})
+	}
 }
 
 // The builds hack/build-agents.sh itself makes, for both architectures: with --version the source is that version,
