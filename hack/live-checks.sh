@@ -1991,7 +1991,7 @@ prepare_cluster() {
 # pre-staging rows, which are conformance runs. prepare_cluster sends these rows to prepare_alpha, and they are the rows a prebuilt set is for
 # (--build-prebuilt and LIVE_ALPHA_PREBUILT), so the two sets are one.
 alpha_row() {
-  [ "${KIND[$1]:-}" = cluster ] || return 1
+  [ -n "$1" ] && [ "${KIND[$1]:-}" = cluster ] || return 1
   case $1 in
     alpha-athena-now-stage|alpha-athena-now-stage-qwen3-vl|alpha-sano-stage) return 1 ;;
     alpha-*|tunnel-hour-*|beta-*) return 0 ;;
@@ -2169,7 +2169,7 @@ check_prebuilt() {
   head=$(git -C "$ROOT" rev-parse --verify -q HEAD 2>/dev/null) || head=""
   [ -n "$head" ] || { PB_WHY="this checkout's commit could not be read"; return 1; }
   [ "$PB_COMMIT" = "$head" ] || { PB_WHY="it was built from commit $PB_COMMIT, and this checkout is at $head"; return 1; }
-  st=$(git -C "$ROOT" status --porcelain 2>/dev/null) || { PB_WHY="this checkout's state could not be read"; return 1; }
+  st=$(git -C "$ROOT" status --porcelain --untracked-files=normal 2>/dev/null) || { PB_WHY="this checkout's state could not be read"; return 1; }
   [ -z "$st" ] || { PB_WHY="this checkout has changes (git status --porcelain), so it is not the commit the set was built from"; return 1; }
   p=$(find "$d" -mindepth 1 ! -type f ! -type d -printf '%P\n' 2>/dev/null) || { PB_WHY="its files could not be listed"; return 1; }
   [ -z "$p" ] || { printf 'not a regular file or a directory: %s\n' "$p" >&2; PB_WHY="it holds a link or a special file"; return 1; }
@@ -2219,16 +2219,21 @@ use_alpha_prebuilt() {
 # build_prebuilt <name> <dir>: --build-prebuilt: alpha_build for the row into <dir>, then its MANIFEST (above), written last, so that a set with a
 # MANIFEST is whole. It refuses (exit 3) a checkout with any change, untracked files too, since the MANIFEST names the commit and an untracked source
 # file would be built in, and a checkout that changed during the build; it takes only a row that prepare_alpha builds for, by its own name, and a
-# <dir> that is new or empty, so that the set holds nothing else. It reads no settings and asks nothing of a cluster. Exit 1 when a build fails.
+# <dir> that is new or empty, outside the checkout, so that the set holds nothing else. It reads no settings and asks nothing of a cluster. Its own
+# lines name no path, but the build tools' output, which it passes through as they run, names the set's paths: it is a build's output, not a
+# text to post. Exit 1 when a build fails.
 build_prebuilt() {
-  local n=$1 d=$2 head st gov re files p s count=0
+  local n=$1 d=$2 head st gov re files p s count=0 entries
   alpha_row "$n" && [ "${STATUS[$n]}" = ready ] || { say "live-checks: --build-prebuilt takes an alpha or beta row that runs the stack, by its own name (see --list)"; return 2; }
-  case $d in /*) ;; *) d=$PWD/$d ;; esac
+  [ -n "$d" ] && d=$(realpath -m -- "$d" 2>/dev/null) && [ -n "$d" ] || { say "live-checks: --build-prebuilt needs the directory to build into"; return 2; }
+  # Outside the checkout: a set inside it would be an untracked change to the commit it names, found only once the build had run.
+  case $d/ in "$ROOT"/*) say "live-checks: --build-prebuilt builds into a directory outside this checkout"; return 2 ;; esac
   if [ -e "$d" ] || [ -L "$d" ]; then
-    [ -d "$d" ] && [ ! -L "$d" ] && [ -z "$(ls -A "$d" 2>/dev/null)" ] || { say "live-checks: --build-prebuilt builds into a new or empty directory, so that the set holds nothing but its own files"; return 2; }
+    [ -d "$d" ] && [ ! -L "$d" ] && entries=$(ls -A -- "$d" 2>/dev/null) && [ -z "$entries" ] ||
+      { say "live-checks: --build-prebuilt builds into a new or empty directory, so that the set holds nothing but its own files"; return 2; }
   fi
   head=$(git -C "$ROOT" rev-parse --verify -q HEAD 2>/dev/null) || { refuse "$n: this checkout's commit could not be read"; return 3; }
-  st=$(git -C "$ROOT" status --porcelain 2>/dev/null) || { refuse "$n: this checkout's state could not be read"; return 3; }
+  st=$(git -C "$ROOT" status --porcelain --untracked-files=normal 2>/dev/null) || { refuse "$n: this checkout's state could not be read"; return 3; }
   [ -z "$st" ] || { refuse "$n: this checkout has changes (git status --porcelain): a set names the commit it was built from, so it is built from a clean one"; return 3; }
   gov=$(cd "$ROOT" && go version 2>/dev/null) || gov=""
   re="^$PREBUILT_GO\$"
@@ -2236,7 +2241,7 @@ build_prebuilt() {
   mkdir -p "$d" && mkdir "$d/bin" "$d/agent-builds" || { say "live-checks: the set's directory could not be made"; return 1; }
   say "$n: building the prebuilt set at commit $head ($gov)"
   alpha_build "$n" "$d/$n.test" "$d" || { say "$n: a build step failed (its output is above); no MANIFEST was written"; return 1; }
-  [ "$(git -C "$ROOT" rev-parse --verify -q HEAD 2>/dev/null)" = "$head" ] && st=$(git -C "$ROOT" status --porcelain 2>/dev/null) && [ -z "$st" ] ||
+  [ "$(git -C "$ROOT" rev-parse --verify -q HEAD 2>/dev/null)" = "$head" ] && st=$(git -C "$ROOT" status --porcelain --untracked-files=normal 2>/dev/null) && [ -z "$st" ] ||
     { refuse "$n: this checkout moved or changed during the build; no MANIFEST was written"; return 3; }
   p=$(find "$d" -mindepth 1 ! -type f ! -type d -printf '%P\n') && [ -z "$p" ] || { say "$n: the build left a link or a special file in the set; no MANIFEST was written"; return 1; }
   files=$(prebuilt_files "$d") || { say "$n: the set's files could not be listed; no MANIFEST was written"; return 1; }

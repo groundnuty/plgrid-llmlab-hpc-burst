@@ -5,7 +5,7 @@
 #   hack/build-alpha-prebuilt.sh <row> <dir>
 #
 # <row> is a row that runs the stack (alpha-*, beta-* and tunnel-hour-*, less the pre-staging rows), by its own name, not an alias. <dir> is a
-# new or empty directory. It receives <row>.test, bin/ (hpcburst, hpcburst-controller, hpcburst-front), agent-builds/ (hb-agent and frpc for
+# new or empty directory outside the checkout. It receives <row>.test, bin/ (hpcburst, hpcburst-controller, hpcburst-front), agent-builds/ (hb-agent and frpc for
 # each cpuArch, and Envoy's builds for the router rows) and, for the bulk row, test-shim/, and last a MANIFEST of the commit, the row, the Go
 # that built it and the sha256 of every file. Build on a host of the running host's kind (the same OS, architecture and C library: the
 # host binaries and the test binary run there), in a clean checkout of the commit to run (any change, an untracked file too, is refused, exit
@@ -14,6 +14,8 @@
 # "Running a row from a prebuilt set").
 #
 # It is hack/live-checks.sh --build-prebuilt, which holds the one build that both it and a live run make (alpha_build), so the two
-# cannot drift, and the check the live run makes of the set (check_prebuilt). Exit: 0 built; 1 a build failed; 2 usage; 3 refused.
+# cannot drift, and the check the live run makes of the set (check_prebuilt). Its own lines name no path; the build tools' output, which it
+# passes through as they run, names the set's paths: it is a build's output, not a text to post. Exit: 0 built; 1 a build failed; 2 usage;
+# 3 refused.
 set -u
 exec "$(dirname "${BASH_SOURCE[0]}")/live-checks.sh" --build-prebuilt "$@"

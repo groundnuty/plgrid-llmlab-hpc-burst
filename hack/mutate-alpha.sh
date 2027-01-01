@@ -1342,6 +1342,11 @@ beta-athena-now-router|LIVE_OWNER_GO_ATHENA_NOW|60@@beta-athena-now-router|LIVE_
   'hack/live-checks.sh@@  [ -z "$st" ] || { refuse@@  true || { refuse'
   'hack/live-checks.sh@@    alpha_row "$name" || { say@@    true || { say'
   'hack/live-checks.sh@@  [ "$#" -eq 1 ] || { say "live-checks: LIVE_ALPHA_PREBUILT@@  true || { say "live-checks: LIVE_ALPHA_PREBUILT'
+  # Carbon's review of the prebuilt sets: a checkout's status.showUntrackedFiles=no hides no untracked file from either check, and a set is built outside
+  # the checkout.
+  'hack/live-checks.sh@@status --porcelain --untracked-files=normal 2>/dev/null) || { PB_WHY=@@status --porcelain 2>/dev/null) || { PB_WHY='
+  'hack/live-checks.sh@@status --porcelain --untracked-files=normal 2>/dev/null) || { refuse@@status --porcelain 2>/dev/null) || { refuse'
+  'hack/live-checks.sh@@  case $d/ in "$ROOT"/*) say@@  case $d/ in "$ROOT"/nowhere/*) say'
 )
 # The mutants of a test of this script: a file with one mutant per line, in place of the list above.
 [ -z "${MUTATE_ALPHA_MUTANTS:-}" ] || mapfile -t mutants < "$MUTATE_ALPHA_MUTANTS"

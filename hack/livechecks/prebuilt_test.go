@@ -54,7 +54,9 @@ exec '`+alphaGo+`' "$@"
 	return w
 }
 
-// buildPrebuilt runs the fixture's hack/build-alpha-prebuilt.sh for the row into dir. Its screen is held to the script's rules too.
+// buildPrebuilt runs the fixture's hack/build-alpha-prebuilt.sh for the row into dir. The script's own lines on its screen are held to the
+// screen rules (no path, no seed); the fixture's build stubs print nothing, so this says nothing of the real build tools' output, which the
+// builder passes through and which names the set's paths (a build's output, not a text to post: the script's header).
 func (w *world) buildPrebuilt(row, dir string) result {
 	w.t.Helper()
 	cmd := exec.Command(filepath.Join(w.repo, "hack", "build-alpha-prebuilt.sh"), row, dir)
@@ -442,6 +444,11 @@ func TestAPrebuiltSetIsRefusedInADirtyCheckoutAndIsNotBuiltFromOne(t *testing.T)
 		{"an untracked file", func(w *world) {
 			write(w.t, filepath.Join(w.repo, "internal", "alpha", "extra.go"), "package alpha\n", 0o644)
 		}},
+		// A checkout's own configuration that hides untracked files from git status must not hide them from the check.
+		{"an untracked file git is told not to show", func(w *world) {
+			git(w.t, w.repo, "config", "status.showUntrackedFiles", "no")
+			write(w.t, filepath.Join(w.repo, "internal", "alpha", "extra.go"), "package alpha\n", 0o644)
+		}},
 	} {
 		t.Run("the run, "+c.name, func(t *testing.T) {
 			w := newPrebuiltWorld(t)
@@ -470,7 +477,8 @@ func TestAPrebuiltSetIsRefusedInADirtyCheckoutAndIsNotBuiltFromOne(t *testing.T)
 }
 
 // LIVE_ALPHA_PREBUILT is one alpha row's set: a run of a row that takes none, a run of two rows, and a path that is not absolute are refused
-// (exit 3) before anything is built or asked of a cluster. The builder takes an alpha row by its own name, into a new or empty directory.
+// (exit 3) before anything is built or asked of a cluster. The builder takes an alpha row by its own name, into a new or empty directory outside
+// the checkout.
 func TestThePrebuiltSettingIsRefusedForAnyRunButOneAlphaRow(t *testing.T) {
 	for _, c := range []struct {
 		name, set string
@@ -504,6 +512,9 @@ func TestThePrebuiltSettingIsRefusedForAnyRunButOneAlphaRow(t *testing.T) {
 			{"alpha-sano-stage", filepath.Join(w.dir, "b"), "--build-prebuilt takes an alpha or beta row that runs the stack"},
 			{"tunnel-hour", filepath.Join(w.dir, "c"), "--build-prebuilt takes an alpha or beta row that runs the stack"},
 			{prebuiltRow, full, "--build-prebuilt builds into a new or empty directory"},
+			{"", filepath.Join(w.dir, "d"), "--build-prebuilt takes an alpha or beta row that runs the stack"},
+			{prebuiltRow, "", "--build-prebuilt needs the directory to build into"},
+			{prebuiltRow, filepath.Join(w.repo, "set"), "--build-prebuilt builds into a directory outside this checkout"},
 		} {
 			res := w.buildPrebuilt(c.row, c.dir)
 			if res.code != 2 || !strings.Contains(res.out, c.want) {
