@@ -148,6 +148,11 @@ func agentSource(path string) buildSource {
 	return s
 }
 
+// AgentBuildSource is the source of the agent build at path as status prints it, read without running the file:
+// its version, its commit, or "unknown (<why>)". cmd/hpcburst's TestUpAndStatusCheckTheAgentBuilds reads
+// hack/build-agents.sh's real builds through it.
+func AgentBuildSource(path string) string { return agentSource(path).String() }
+
 // versionStamp reads the string variable main.version of an ELF build without running it: the string's header, a
 // pointer and a length in the build's word size and byte order, at the symbol's address, then the bytes the pointer
 // names, each read from the file through the loadable segment that holds it. It is the value -ldflags "-X

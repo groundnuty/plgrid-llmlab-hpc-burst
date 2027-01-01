@@ -1,8 +1,9 @@
 package launcher
 
 // Tests of each agent build's source beside the running hpcburst's (agentsource.go). The agent builds are real Go
-// programs compiled here for both architectures with the flags hack/build-agents.sh gives the go command, and one
-// test runs the script itself; none is ever run, and the aarch64 one could not be. The running hpcburst's build
+// programs compiled here for both architectures with the flags hack/build-agents.sh gives the go command; the script's
+// own builds are read in cmd/hpcburst's TestUpAndStatusCheckTheAgentBuilds. None is ever run, and the aarch64 one
+// could not be. The running hpcburst's build
 // information is written by hand (version.ReadBuildInfo), and so is every source the tests expect: nothing expected
 // is read back from the code under test.
 
@@ -12,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -345,39 +345,16 @@ func TestAnAgentBuildWithNoSource(t *testing.T) {
 	}
 }
 
-// The builds hack/build-agents.sh itself makes, cross-built for both architectures, pin the reader to Go's real
-// binary layout: with --version each reads exactly that version, and without it exactly "dev", no source. The read
-// fails safe: the same real build with its main.version symbol renamed, or cut short, is unknown with the reason,
-// never a guess, and beside a release hpcburst a build whose stamp cannot be read is degraded, not passed.
-func TestAgentSourceOfHackBuildAgents(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("hack/build-agents.sh needs a GNU userland")
-	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Fatalf("hack/build-agents.sh needs the go command: %v", err)
-	}
-	stamped, plain := t.TempDir(), t.TempDir()
-	for _, args := range [][]string{{"--version", "v0.1.0-alpha.9", stamped}, {plain}} {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
-		out, err := exec.CommandContext(ctx, "bash", append([]string{filepath.Join("..", "..", "hack", "build-agents.sh")}, args...)...).CombinedOutput()
-		cancel()
-		if err != nil {
-			t.Fatalf("hack/build-agents.sh %v: %v\n%s", args, err, out)
-		}
-	}
+// The read fails safe: an agent build with its main.version symbol renamed, or cut short, is unknown with the reason,
+// never a guess, and beside a release hpcburst a build whose stamp cannot be read is degraded, not passed. Here on the
+// agent-like builds of both architectures; the same holds on hack/build-agents.sh's own real builds, with and without
+// --version, in cmd/hpcburst's TestUpAndStatusCheckTheAgentBuilds, which cross-builds them already (the launcher-k3s job):
+// a second cross-build of cmd/hb-agent here took 82 to 84 s of CI's package run, beside hack/livechecks.
+func TestAnUnreadableStampIsUnknownNeverAGuess(t *testing.T) {
 	unreadable := map[string][]byte{"frpc-x86_64": frpcX86, "frpc-aarch64": frpcArm}
-	for _, arch := range []string{"x86_64", "aarch64"} {
-		name := "hb-agent-" + arch
-		if got := agentSource(filepath.Join(stamped, name)); got.String() != "v0.1.0-alpha.9" || got.revision != "" || got.modified {
-			t.Errorf("%s built with --version v0.1.0-alpha.9: source %q", name, got)
-		}
-		if got, want := agentSource(filepath.Join(plain, name)).String(), `unknown (it carries main.version "dev": built by hack/build-agents.sh without --version)`; got != want {
-			t.Errorf("%s built without --version: source %q, want %q", name, got, want)
-		}
-		real, err := os.ReadFile(filepath.Join(stamped, name))
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, c := range []struct{ arch, goarch string }{{"x86_64", "amd64"}, {"aarch64", "arm64"}} {
+		name := "hb-agent-" + c.arch
+		real := agentLike(t, c.goarch, "v0.1.0-alpha.9")
 		// Every "main.version" name in the file renamed: the symbol is no longer found.
 		renamed := bytes.ReplaceAll(real, []byte("main.version\x00"), []byte("main.versioN\x00"))
 		if bytes.Equal(renamed, real) {
@@ -385,12 +362,15 @@ func TestAgentSourceOfHackBuildAgents(t *testing.T) {
 		}
 		unreadable[name] = renamed
 		dir := t.TempDir()
-		for file, b := range map[string][]byte{"renamed": renamed, "cut": real[:len(real)/2]} {
+		for file, b := range map[string][]byte{"stamped": real, "renamed": renamed, "cut": real[:len(real)/2]} {
 			if err := os.WriteFile(filepath.Join(dir, file), b, 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if got, want := agentSource(filepath.Join(dir, "renamed")).String(), "unknown (its build information names no version or commit, and its main.version cannot be read: it has no main.version symbol)"; got != want {
+		if got := AgentBuildSource(filepath.Join(dir, "stamped")); got != "v0.1.0-alpha.9" {
+			t.Fatalf("%s stamped v0.1.0-alpha.9: source %q", name, got)
+		}
+		if got, want := AgentBuildSource(filepath.Join(dir, "renamed")), "unknown (its build information names no version or commit, and its main.version cannot be read: it has no main.version symbol)"; got != want {
 			t.Errorf("%s with its main.version symbol renamed: source %q, want %q", name, got, want)
 		}
 		if got := agentSource(filepath.Join(dir, "cut")); got.known() || !strings.HasPrefix(got.String(), "unknown (") {
@@ -400,6 +380,6 @@ func TestAgentSourceOfHackBuildAgents(t *testing.T) {
 	releaseHpcburst(t, "v0.1.0-alpha.9")
 	rep := checkAgentBuilds(1, both, buildsIn(t, unreadable), testPin)
 	if want := "agent builds have no source (hb-agent-aarch64, hb-agent-x86_64); this hpcburst is v0.1.0-alpha.9 (commit " + hostCommit + ")"; len(rep.Problems) != 0 || rep.Degraded != want {
-		t.Errorf("real builds whose stamp cannot be read, beside a release hpcburst: problems %+v, degraded %q; want none, and %q", rep.Problems, rep.Degraded, want)
+		t.Errorf("builds whose stamp cannot be read, beside a release hpcburst: problems %+v, degraded %q; want none, and %q", rep.Problems, rep.Degraded, want)
 	}
 }

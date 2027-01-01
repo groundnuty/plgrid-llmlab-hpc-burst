@@ -5,10 +5,11 @@ package main
 // host's own cpuArch only would pass whatever the builds for the other were. The digests the test
 // expects are read from internal/launcher/frp-pins.txt and computed from bytes the test chose, not
 // asked of the launcher; the agent builds are the real ones, made by hack/build-agents.sh, the
-// command up names in its fix.
+// command up names in its fix, and they pin the reader of each build's source (#944).
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
+	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/launcher"
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/internal/testenv"
 )
 
@@ -162,6 +164,44 @@ func TestUpAndStatusCheckTheAgentBuilds(t *testing.T) {
 	for _, p := range s.AgentBuilds.Problems {
 		if !strings.Contains(p.What, "frpc-"+p.CPUArch+" is missing") {
 			t.Errorf("a problem is left that is not a missing frpc: %+v", p)
+		}
+	}
+
+	// ---- the source each real build says, read without running it (#944): without --version main.version "dev", no
+	// source; the same builds with --version (relinked only: their compile is the one above) exactly that version;
+	// and a copy with its main.version symbol renamed, or cut short, unknown, never a guess ----
+	stamped := t.TempDir()
+	if out, err := exec.Command("bash", filepath.Join("..", "..", "hack", "build-agents.sh"), "--version", "v0.1.0-alpha.9", stamped).CombinedOutput(); err != nil {
+		t.Fatalf("hack/build-agents.sh --version v0.1.0-alpha.9: %v\n%s", err, out)
+	}
+	for _, arch := range []string{"x86_64", "aarch64"} {
+		name := "hb-agent-" + arch
+		if got, want := launcher.AgentBuildSource(filepath.Join(buildsDir, name)), `unknown (it carries main.version "dev": built by hack/build-agents.sh without --version)`; got != want {
+			t.Errorf("%s built without --version: source %q, want %q", name, got, want)
+		}
+		if got := launcher.AgentBuildSource(filepath.Join(stamped, name)); got != "v0.1.0-alpha.9" {
+			t.Errorf("%s built with --version v0.1.0-alpha.9: source %q", name, got)
+		}
+		real, err := os.ReadFile(filepath.Join(stamped, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Every "main.version" name in the file renamed: the symbol is no longer found.
+		renamed := bytes.ReplaceAll(real, []byte("main.version\x00"), []byte("main.versioN\x00"))
+		if bytes.Equal(renamed, real) {
+			t.Fatalf("%s holds no main.version name to rename", name)
+		}
+		dir := t.TempDir()
+		for file, b := range map[string][]byte{"renamed": renamed, "cut": real[:len(real)/2]} {
+			if err := os.WriteFile(filepath.Join(dir, file), b, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, want := launcher.AgentBuildSource(filepath.Join(dir, "renamed")), "unknown (its build information names no version or commit, and its main.version cannot be read: it has no main.version symbol)"; got != want {
+			t.Errorf("%s with its main.version symbol renamed: source %q, want %q", name, got, want)
+		}
+		if got := launcher.AgentBuildSource(filepath.Join(dir, "cut")); !strings.HasPrefix(got, "unknown (") {
+			t.Errorf("%s cut short: source %q, want unknown", name, got)
 		}
 	}
 
