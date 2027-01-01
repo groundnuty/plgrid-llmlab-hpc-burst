@@ -159,6 +159,12 @@ func (b *liveBaseline) LoggedKV(ctx context.Context) (int64, bool) { return b.r.
 // logged once, after the engine's warm-up rather than before it, so this read comes after the Instance is ready; and N is the same quantity as the
 // kv_cache_size_tokens label of the engine's metrics (kv_cache_utils.py:1212), which the agent reports as the Instance's status.kvCacheTokens.
 func (r *liveRun) loggedKV(ctx context.Context, in v1alpha1.Instance) (int64, bool) {
+	return r.loggedKVIn(ctx, in, "")
+}
+
+// loggedKVIn is loggedKV for an engine whose log is in dir, a directory of the Allocation's ending in a slash, or in the Allocation's directory itself
+// for "": a listed Instance's engine logs under its UID's (HBEP-259, phase 1, The agent: Its own namespace; sharedgpu_flow_test.go).
+func (r *liveRun) loggedKVIn(ctx context.Context, in v1alpha1.Instance, dir string) (int64, bool) {
 	tag := r.tagOf(in)
 	if !tagRE.MatchString(tag) {
 		return 0, false
@@ -168,7 +174,7 @@ func (r *liveRun) loggedKV(ctx context.Context, in v1alpha1.Instance) (int64, bo
 		r.t.Logf("the staging directory could not be read for the engine's log: %v", err)
 		return 0, false
 	}
-	path := paths.Staging + "/" + agentapi.AllocationDir(tag) + "/" + engineLogName
+	path := paths.Staging + "/" + agentapi.AllocationDir(tag) + "/" + dir + engineLogName
 	if !safePath.MatchString(path) {
 		return 0, false
 	}

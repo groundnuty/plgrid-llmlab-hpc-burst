@@ -432,6 +432,8 @@ var rows = []Row{
 	SanoOperatorCommandsRow(),
 	// The serving-window row (servingwindow.go; #834): a ten-minute spec.servingWindow on Sano, its end where the window puts it and final.
 	SanoServingWindowRow(),
+	// The shared-GPU row (sharedgpu.go; HBEP-259, phase 1): two deployments on one Sano A100, each capped and serving, one engine killed while the other serves.
+	SanoSharedGPURow(),
 	// The baseline row of HBEP-764's item 4 (baseline.go): Qwen3-VL-8B on Sano with LLMLab attached as HBEP-5's overflow, on today's code with no Workload.
 	BaselineRow(),
 	// Its Athena twin (baseline.go): the same flow on plgrid-now under profiles/athena-now.yaml, at the Athena cap.

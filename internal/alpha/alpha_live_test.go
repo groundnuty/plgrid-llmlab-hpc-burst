@@ -232,6 +232,19 @@ func TestAlphaSanoServingWindow(t *testing.T) {
 	runRow(t, "servingwindow", SanoServingWindowName)
 }
 
+// TestAlphaSanoSharedGPU is HBEP-259's live row (sharedgpu.go; HBEP-259, Test plan, "Live, Sano", and Graduation criteria, "Phase 1, beta") on Sano's
+// gpu partition under profiles/sano.yaml: the two deployments of examples/modeldeployment-sano-shared-nanbeige-inkling.yaml on ONE A100 job, each
+// capped at its share (the verification record's reported cap equal to the injected one), each passing the model rows' modelserve checks through the
+// front, both on one shareable Allocation whose share record holds their two confirmed claims; then Nanbeige's engine killed by its PID while every
+// chat to Inkling through the front is answered by Inkling's Instance, and Nanbeige back on the same Instance and Allocation after one worker-rung
+// restart, its cap verified again. It starts warm from the Provider's staging, where the two model rows staged both checkpoints and the engine, or is
+// NOT RUN when its job does not start in time.
+//
+//livecheck:alpha-sano-shared-gpu
+func TestAlphaSanoSharedGPU(t *testing.T) {
+	runRow(t, "sharedgpu", SanoSharedGPUName)
+}
+
 // TestBetaSanoLLMLabBaseline is HBEP-764's baseline row (issue #764, item 4; baseline.go) on Sano's gpu partition under profiles/sano.yaml: Qwen3-VL-8B on
 // one A100 and on LLMLab, LLMLab attached by a managed Provider as HBEP-5's overflow, on today's code with no Workload. P0 (one request answered by LLMLab
 // before the GPU job), the gate, P1 (N = the cap, none to LLMLab), P1-long (24k to 28k contexts, the engine's KV use and preemptions at the cap), P2 (N = the

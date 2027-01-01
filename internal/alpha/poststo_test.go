@@ -31,10 +31,11 @@ func TestTheRowsThatNamedIssue93PostToTheAlphaListAlone(t *testing.T) {
 // #522, beta's tracker, which the beta rows post to (#521); and, since 18 Nov 2026, #735, Sano as a Provider, which the Sano rows post to
 // as checklist ticks (the science agent's plan there: "post the results here as checklist ticks"); and, since 18 Nov 2026, #764, HBEP-764's end-to-end
 // test, which the baseline row posts to (its item 4); and, since 28 Dec 2026, #834, beta's operator commands, which the operator-commands row posts to
-// (alpha.5's gate). No closed issue is
+// (alpha.5's gate); and, since 1 Jan 2027, #259, HBEP-259's shared Allocations, which the shared-GPU row posts to (its Graduation criteria's live
+// row). No closed issue is
 // on it, and no row has an exception: the reach and host-dialed rows post to #145 and name their closed origin issue in the
 // text (Row.Origin; the science agent's ruling of 12 Nov 2026 on #145).
-var openPostTargets = []string{"#145", "#376", "#94", "#522", "#735", "#764", "#834"}
+var openPostTargets = []string{"#145", "#376", "#94", "#522", "#735", "#764", "#834", "#259"}
 
 var issueRef = regexp.MustCompile(`#[0-9]+`)
 

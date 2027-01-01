@@ -115,6 +115,8 @@ type Steps interface {
 	OperatorCommands(ctx context.Context, p Plan) (OperatorObs, error)
 	// ServingWindow is the serving-window row on Sano (#834; servingwindow.go). Beside what it saw it may return ErrNotStarted.
 	ServingWindow(ctx context.Context, p Plan) (ServingWindowObs, error)
+	// SharedGPU is the shared-GPU row on Sano (HBEP-259, phase 1; sharedgpu.go). Beside what it saw it may return ErrNotStarted.
+	SharedGPU(ctx context.Context, p Plan) (SharedGPUObs, error)
 	// NowNoOverlap is row B on plgrid-now (issue #376; nownooverlap.go). Beside what it saw it may return ErrSlotTaken
 	// or ErrSecondNotStarted, which leave the predecessor's part to judge.
 	NowNoOverlap(ctx context.Context, p Plan) (NowNoOverlapObs, error)

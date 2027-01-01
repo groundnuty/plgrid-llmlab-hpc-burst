@@ -40,6 +40,8 @@ The QOS limits are typed too (HBEP-4, QOS limits; `@hpc-burst-science-agent`, 1 
 
 Two beta fields are typed per partition (HBEP-4, Platform profile schema, The remaining groups; the science agent's rulings on #625, comment 6908815428). `billingUnit` is what one unit of the scheduler's billing counts: `cpu-hour` for Helios `plgrid`, `gpu-hour` for every GPU partition, each citing the partition's billing weights. `dialHomeModes` lists the platform modes, `ssh` and `host-dialed`, that a partition is measured to support, and `ReadProfile` refuses a launcher in a mode the list lacks. Athena `plgrid-gpu-a100` lists both; Athena `plgrid-now` lists `host-dialed` only, in both Athena profiles, until the home directory is measured readable from its compute nodes (probe 2 ran on `plgrid-gpu-a100` only); Helios lists none, until open question 16's relay checks run on GH200. `llmlab.yaml` sets neither: it has no partitions, and its `gateway` group stays unset until measured.
 
+A third beta field per partition, `gpuMemory`, is one GPU's memory, which the lifecycle controller checks GPU shares against before submission (HBEP-4, Platform profile schema; HBEP-259, phase 1). Sano's `gpu` partition gives 80Gi, citing `facts.gpu_memory` (nvidia-smi's 81,920 MiB on both node classes). No other profile sets it yet, so a deployment with `spec.share` is refused there with `SpecUnsupported`.
+
 These values are framework defaults or derived, not measured facts:
 
 | Value | Where | Source |

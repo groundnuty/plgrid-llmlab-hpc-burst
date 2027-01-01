@@ -81,6 +81,10 @@ func TestEachStackRowsWorstCaseIsItsWaitsAddedUp(t *testing.T) {
 		// before the drain start), then the 15-minute drain window, the 2-minute idle limit and 5 for the job to end, a can-submit of up to 10, the reopen's
 		// ten passes in up to 10 and a can-submit of up to 10, two catch-ups and 6 + 5 to close. Its run's deadline is its wait and its budget, 205.
 		{"the serving-window row on Sano, 30", rowOf(SanoServingWindowName), 30, 11 + 30 + 106 + 15 + 2 + 5 + 10 + 10 + 10 + 2 + 6 + 5, 30 + 205, 11 + 15 + 2 + 5 + 10 + 10 + 10 + 2 + 6 + 5},
+		// The shared-GPU row on Sano (HBEP-259, phase 1; sharedgpu.go): the wait in the queue, the 106-minute lease (both members' flows, the kill and the
+		// victim's return are before the drain start), then 5 for the job to end, three catch-ups and 6 + 5 to close. Its run's deadline is its wait and
+		// its budget, 150.
+		{"the shared-GPU row on Sano, 30", rowOf(SanoSharedGPUName), 30, 11 + 30 + 106 + 5 + 3 + 6 + 5, 30 + 150, 11 + 5 + 3 + 6 + 5},
 		// Row B on plgrid-now (issue #376): its start wait of 10, the predecessor's 21-minute lease and 5 for its job to be seen
 		// gone from the slot, 3 for the successor's Allocation and the successor's own start wait of 10, then 12 and 5 for it to
 		// be ready, 1 for the guard's last looks, the 7-minute drain window and 5 for the jobs to end once the deployment goes,
@@ -268,7 +272,7 @@ var liveWaits = map[string]string{
 	"opEditEndTime: r.syncWatch(stack.KindAllocations | stack.KindInstances)":                     "term: stack.CatchUpWorstCase",
 	"opEditEndTime: r.waitFor(OperatorPassesWait)":                                                "term: OperatorPassesWait",
 	"startStack: r.waitFor(stack.WaitDeadline)":                                                   "startup",
-	"endAt: context.WithTimeout(stack.APICallTimeout)":                                            "a call",
+	"endAtOf: context.WithTimeout(stack.APICallTimeout)":                                          "a call",
 	"firstJobStarted: time.Sleep(time.Second)":                                                    "pacing",
 	"firstReady: r.waitFor(stack.WaitDeadline)":                                                   "the lease",
 	"firstReady: r.waitFor(r.readyWait())":                                                        "the lease",
@@ -293,8 +297,8 @@ var liveWaits = map[string]string{
 	"workerRestart: r.syncWatch(stack.KindInstances)":                                             "term: stack.CatchUpWorstCase",
 	"Handover: r.syncWatch(stack.KindInstances | stack.KindAllocations)":                          "term: stack.CatchUpWorstCase",
 	"NoOverlap: r.syncWatch(stack.KindInstances | stack.KindAllocations | stack.KindDeployments)": "term: stack.CatchUpWorstCase",
-	"endDeployment: r.syncWatch(stack.KindAllocations)":                                           "term: stack.CatchUpWorstCase",
-	"endDeployment: r.waitState(r.dw + EndMargin)":                                                "term: the drain window and EndMargin",
+	"endDeployments: r.syncWatch(stack.KindAllocations)":                                          "term: stack.CatchUpWorstCase",
+	"endDeployments: r.waitState(r.dw + EndMargin)":                                               "term: the drain window and EndMargin",
 	"wait: time.After(r.fc.RequestTimeout() + time.Minute)":                                       "term: the streams' MaxRequestDuration; a stream past it fails the run",
 	"startSampler: time.After(every)":                                                             "a goroutine",
 	"startSampler: context.WithTimeout(10 * time.Second)":                                         "a call",
@@ -331,8 +335,17 @@ var liveWaits = map[string]string{
 	"drainTransfer: context.WithTimeout(stack.WaitDeadline)": "the lease",
 	// The model rows (sanomodel_flow_test.go): the requests are bounded by the client's request timeout, and the KV read waits a minute at most for the
 	// Instance's status, all before the drain start, which the lease covers.
-	"KVCacheTokens: stack.BoundedDeadline(modelKVWait)": "the lease",
-	"KVCacheTokens: time.Sleep(time.Second)":            "pacing",
+	"kvCacheTokensOf: stack.BoundedDeadline(modelKVWait)": "the lease",
+	"kvCacheTokensOf: time.Sleep(time.Second)":            "pacing",
+	// The shared-GPU row (sharedgpu_flow_test.go): the members' readiness, their flows, the kill and the victim's return, and the read of its record
+	// for that restart are steps before the drain start, which the lease covers; its two catch-ups and the group's end (endDeployments) are terms.
+	"groupReady: r.waitFor(stack.WaitDeadline)":                           "the lease",
+	"groupReady: r.waitFor(r.readyWait())":                                "the lease",
+	"sharedKill: r.waitFor(r.tm.StartTimeout + 5*time.Minute)":            "the lease",
+	"sharedKill: stack.BoundedDeadline(stack.WaitDeadline)":               "the lease",
+	"sharedKill: time.Sleep(time.Second)":                                 "pacing",
+	"sharedKill: r.syncWatch(stack.KindInstances)":                        "term: stack.CatchUpWorstCase",
+	"SharedGPU: r.syncWatch(stack.KindAllocations | stack.KindInstances)": "term: stack.CatchUpWorstCase",
 	// Row B (now_nooverlap_flows_test.go).
 	"NowNoOverlap: r.syncWatch(stack.KindInstances | stack.KindAllocations | stack.KindDeployments)": "term: stack.CatchUpWorstCase",
 	"nowNoOverlapSteps: r.untilBefore(lead)":                                                         "the lease",
@@ -376,7 +389,7 @@ func waitOf(fset *token.FileSet, fn string, call *ast.CallExpr) string {
 func TestTheLiveStepsWaitOnWhatTheSumsCount(t *testing.T) {
 	fset := token.NewFileSet()
 	found := map[string]int{}
-	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go", "sanomodel_flow_test.go", "opcmd_flow_test.go"} {
+	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go", "sanomodel_flow_test.go", "opcmd_flow_test.go", "sharedgpu_flow_test.go"} {
 		f, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
 			t.Fatal(err)

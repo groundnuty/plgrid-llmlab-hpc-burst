@@ -420,9 +420,10 @@ type ModelDeploymentSpec struct {
 	// GPUs, exactly as before. A deployment with a share sets resources with both values, no cap flag
 	// (gpu-memory-utilization or kv-cache-memory-bytes), one GPU per Instance, workersPerInstance 1, instances 0 or 1,
 	// overAllocation 0 and hedgeWidth 1 written, no servingWindow and no releaseWhenUnusable, on a served source. Its
-	// presence is fixed at creation: an update can't add or remove it, only change its values. Sharing is not enabled
-	// in this build: the lifecycle controller refuses a deployment with a share, with Degraded
-	// reason SpecUnsupported, and provisions nothing for it. It is not a deployment-ID input.
+	// presence is fixed at creation: an update can't add or remove it, only change its values. Deployments that name
+	// each other in their with lists share one Allocation, each engine capped at its share; the lifecycle controller refuses a
+	// share that doesn't fit its partition's gpuMemory, with Degraded reason SpecUnsupported. It is not a
+	// deployment-ID input.
 	//
 	// +optional
 	Share *GPUShare `json:"share,omitempty"`

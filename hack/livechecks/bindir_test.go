@@ -15,9 +15,9 @@ import (
 )
 
 // stackRowCount is how many rows of alphaShapes start the stack, written out: the handover, the two no-overlaps, the two tunnel
-// hours, row A, the router, keeper and bulk rows (issue #521), the Helios router row (issue #566), the Sano serve and handover rows and the two model rows (issue #735), the operator-commands row and the serving-window row (#834) and the baseline row (issue #764). A row added later must be added to
+// hours, row A, the router, keeper and bulk rows (issue #521), the Helios router row (issue #566), the Sano serve and handover rows and the two model rows (issue #735), the operator-commands row and the serving-window row (#834), the shared-GPU row (#259) and the baseline row (issue #764). A row added later must be added to
 // this check, not left out of it.
-const stackRowCount = 18
+const stackRowCount = 19
 
 func stackRows(t *testing.T) []alphaShape {
 	t.Helper()

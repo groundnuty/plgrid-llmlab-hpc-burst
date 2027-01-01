@@ -71,6 +71,9 @@ type world struct {
 	provider, cluster, qos string
 	// md is the served deployment before the row's plan is applied.
 	md *v1alpha1.ModelDeployment
+	// group is the shared-GPU row's deployments, each document of its example in order, before the row's plan is applied (sharedgpu.go); md is
+	// then the first. Nil for every other row.
+	group []*v1alpha1.ModelDeployment
 	// profile is the platform profile's spec, for the drain window.
 	profile v1alpha1.PlatformProfileSpec
 	// controlDir and hostLock are the run's own ssh transport's.
@@ -134,6 +137,13 @@ func portsFor(name string, p stack.Ports) stack.Ports {
 		p.Base, p.ClientAddr = 28640, "127.0.0.1:28653"
 		return p
 	}
+	// The shared-GPU row runs in its own block, 28680-28699 (IMPL-COMMON's for HBEP-259's live row; the science agent's go on #259, comment
+	// 8270172084), so a leftover of another row stays out of its way: up's block from 28680, the client listener at base+13, the dial-home listener
+	// the settings name.
+	if name == SanoSharedGPUName {
+		p.Base, p.ClientAddr = 28680, "127.0.0.1:28693"
+		return p
+	}
 	if name == BetaBulkName {
 		p.ClientAddr = "127.0.0.1:29716"
 		if p.DialHomeListen != "" {
@@ -173,14 +183,24 @@ func liveWorld(cfg Config) (world, error) {
 		return world{}, fmt.Errorf("the row's platform profile %s: %w", cfg.Profile, err)
 	}
 	var md v1alpha1.ModelDeployment
+	var group []*v1alpha1.ModelDeployment
 	b, err = os.ReadFile(filepath.Join(repo, "examples", cfg.Row.DeploymentFile()))
-	if err == nil {
+	switch {
+	case err != nil:
+	case IsSanoSharedGPU(cfg.Row.Name):
+		// The group's example is read whole, each document strictly, and keeps its names, which its members' share.with name (sharedgpu.go).
+		if group, err = groupOf(b); err == nil {
+			md = *group[0]
+		}
+	default:
 		err = yaml.UnmarshalStrict(b, &md)
 	}
 	if err != nil {
 		return world{}, fmt.Errorf("%w: %v", ErrNoDeployment, err)
 	}
-	md.Name, md.Namespace = "alpha", "default"
+	if group == nil {
+		md.Name, md.Namespace = "alpha", "default"
+	}
 	// The rows' Allocation counts are their assertions: over-allocation's extra (k defaults to 1, #616 PR 4) would be one more
 	// GPU job where an end time admits it. Beta's over-allocation live criterion is a row of its own.
 	noExtra := int32(0)
@@ -249,8 +269,47 @@ func liveWorld(cfg Config) (world, error) {
 		ports: portsFor(cfg.Row.Name, livePorts(cfg.DialHomeListen)), env: stack.CleanEnv(),
 		objects: objects, managed: managed, provider: r.Cluster, cluster: r.Cluster, qos: r.QOS, md: &md, profile: pp.Spec,
 		controlDir: cfg.ControlDir, hostLock: cfg.HostLock, matchEngine: matchEngine, gpuModel: gpuModel, notReported: notReported,
-		hostOpts: hostOpts, cpuArch: cpuArch, shim: shim, double: double,
+		hostOpts: hostOpts, cpuArch: cpuArch, shim: shim, double: double, group: group,
 	}, nil
+}
+
+// groupOf reads the shared-GPU row's example: each of its documents a ModelDeployment, decoded strictly, in the file's order, with the rows' extra
+// turned off as liveWorld turns it off for one (a share's admission asks for overAllocation 0 anyway). It takes exactly the row's members, by name.
+func groupOf(b []byte) ([]*v1alpha1.ModelDeployment, error) {
+	var out []*v1alpha1.ModelDeployment
+	for _, doc := range strings.Split("\n"+string(b), "\n---\n") {
+		if strings.TrimSpace(stripComments(doc)) == "" {
+			continue
+		}
+		var md v1alpha1.ModelDeployment
+		if err := yaml.UnmarshalStrict([]byte(doc), &md); err != nil {
+			return nil, err
+		}
+		noExtra := int32(0)
+		md.Spec.OverAllocation = &noExtra
+		out = append(out, &md)
+	}
+	want := SanoSharedMembers()
+	if len(out) != len(want) {
+		return nil, fmt.Errorf("the group's example holds %d deployments, want %d", len(out), len(want))
+	}
+	for i, m := range want {
+		if out[i].Name != m.Name || out[i].Spec.Model != m.Model || out[i].Spec.Share == nil {
+			return nil, fmt.Errorf("the group's example's deployment %d is %q of model %q, want %s of %s with a share", i, out[i].Name, out[i].Spec.Model, m.Name, m.Model)
+		}
+	}
+	return out, nil
+}
+
+// stripComments is a YAML document without its comment lines, so that a file's leading comment block is no document of its own.
+func stripComments(doc string) string {
+	var keep []string
+	for _, l := range strings.Split(doc, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(l), "#") {
+			keep = append(keep, l)
+		}
+	}
+	return strings.Join(keep, "\n")
 }
 
 // liveProvider is the row's Provider on the real cluster: the row's shipped profile, the run's account and credentials, the row's own QOS (empty
@@ -322,6 +381,10 @@ func (f failedSteps) OperatorCommands(context.Context, Plan) (OperatorObs, error
 
 func (f failedSteps) ServingWindow(context.Context, Plan) (ServingWindowObs, error) {
 	return ServingWindowObs{}, f.err
+}
+
+func (f failedSteps) SharedGPU(context.Context, Plan) (SharedGPUObs, error) {
+	return SharedGPUObs{}, f.err
 }
 func (f failedSteps) Ledger() Ledger              { return &BatchLedger{} }
 func (f failedSteps) Close(context.Context) error { return nil }
@@ -448,6 +511,14 @@ func newLiveRun(t *testing.T, cfg Config, w world) *liveRun {
 		objs = append(objs, o)
 	}
 	w.md, w.objects, w.provider = md, objs, name
+	// The shared-GPU row's members keep the example's names, which their share.with name; the stack is the run's own, so they meet nothing else.
+	group := make([]*v1alpha1.ModelDeployment, len(w.group))
+	for i, g := range w.group {
+		group[i] = g.DeepCopy()
+	}
+	if w.group != nil {
+		w.group = group
+	}
 	return &liveRun{t: t, cfg: cfg, w: w, tm: cfg.Row.Clock(), prefix: TagPrefix(cfg.RunID), guardFail: make(chan struct{})}
 }
 
@@ -999,12 +1070,15 @@ func (r *liveRun) oneJob(in v1alpha1.Instance) time.Time {
 // endAt sets the run's deployment's end to t, and returns the end the API
 // then holds, which must be t: a write the API did not keep is an error. It
 // never fails the test itself: the guard calls it from its goroutine.
-func (r *liveRun) endAt(t time.Time) (time.Time, error) {
+func (r *liveRun) endAt(t time.Time) (time.Time, error) { return r.endAtOf(r.w.md.Name, t) }
+
+// endAtOf is endAt for the run's deployment of that name: the shared-GPU row has two (sharedgpu.go).
+func (r *liveRun) endAtOf(name string, t time.Time) (time.Time, error) {
 	end := metav1.NewTime(t.Truncate(time.Second))
 	var md v1alpha1.ModelDeployment
 	ctx, cancel := context.WithTimeout(context.Background(), stack.APICallTimeout)
 	defer cancel()
-	if err := r.c.Get(ctx, client.ObjectKey{Name: r.w.md.Name, Namespace: r.w.md.Namespace}, &md); err != nil {
+	if err := r.c.Get(ctx, client.ObjectKey{Name: name, Namespace: r.w.md.Namespace}, &md); err != nil {
 		return time.Time{}, fmt.Errorf("the run's deployment: %w", err)
 	}
 	if md.Spec.EndTime != nil && md.Spec.EndTime.Equal(&end) {

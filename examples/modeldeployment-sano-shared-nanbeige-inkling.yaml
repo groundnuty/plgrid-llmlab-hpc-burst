@@ -1,0 +1,141 @@
+# A group of two served ModelDeployments sharing one A100 80 GB of Sano's gpu partition (HBEP-259, phase 1, fixed
+# sharing; beta): Nanbeige4.3-3B and Inkling-2-Mini, HBEP-259's own pair. Apply the file whole, both documents at once,
+# so that the second joins the Allocation the first creates before its job starts; a member applied after the job
+# started runs alone, capped at its share, and joins its group at its next placement.
+#
+# Each declares spec.share: the GPU memory its Instance needs (its weights plus the smallest KV cache it accepts) and,
+# in share.with, the other one's name. Deployments that name each other form a group and share one Allocation of
+# one GPU. The engine's cap is the framework's: the agent starts each engine with
+# --gpu-memory-utilization = share / the GPU's registered memory, rounded down to four decimals. On Sano's A100,
+# registered with 81,920 MiB, 24Gi gives 0.3 and 48Gi gives 0.6. So neither deployment may set
+# gpu-memory-utilization (or kv-cache-memory-bytes) in its flags, or CUDA_VISIBLE_DEVICES in its env: admission
+# refuses both. The two shares, 72Gi, fit the partition's gpuMemory (profiles/sano.yaml, 80Gi) less its 5% headroom,
+# 76Gi.
+#
+# A deployment with a share also sets spec.resources, the CPUs and memory its Instance needs inside the job, both
+# values. The job is still submitted with the profile's request for its one GPU, 4 CPUs and 64 GiB on Sano, and the
+# members' spec.resources must add up to no more: 2 CPUs and 32Gi each here.
+#
+# The checkpoints and the engine are the ones the two unshared Sano examples pin
+# (modeldeployment-sano-nanbeige43-3b.yaml and modeldeployment-sano-inkling-2-mini.yaml), so a Provider that staged
+# them for those stages nothing new. max-model-len is 32768 for both: the two engines ran on one Sano A100 at these
+# caps with that context (HBEP-259's spike 0, #259 comment 8191919949), and the unshared examples' 131072 and 262144
+# are unmeasured under a cap. The workload is the unshared examples', whose longest context and output fit 32768.
+#
+# Admission also asks, of a deployment with a share: instances at most 1, overAllocation: 0 and hedgeWidth: 1
+# written out (their schema defaults would otherwise apply before the check), one GPU per Instance
+# (tensor-parallel-size 1), no servingWindow and no retentionPolicy.releaseWhenUnusable. A share's presence is fixed
+# at creation: to stop sharing, create new ModelDeployments without spec.share and spec.resources
+# (docs/operations.md, Sharing a GPU).
+#
+# No expected-performance entry is keyed by these shares and this co-tenancy, so the throughput gate records only.
+apiVersion: hpcburst.groundnuty.github.io/v1alpha1
+kind: ModelDeployment
+metadata:
+  name: sano-shared-nanbeige43-3b
+  namespace: default
+spec:
+  model: Nanbeige/Nanbeige4.3-3B
+  source:
+    served:
+      checkpoint:
+        repository: Nanbeige/Nanbeige4.3-3B
+        revision: 2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12
+      engine:
+        name: vllm
+        version: 0.35.0
+        image: docker.io/vllm/vllm-openai
+        imageDigest: sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+      flags:
+        - name: max-model-len
+          value: "32768" # measured at this cap by spike 0; unmeasured above 32768 under a cap
+        - name: tensor-parallel-size
+          value: "1"
+        - name: trust-remote-code
+          value: "true"
+        - name: enable-auto-tool-choice
+          value: "true"
+        - name: tool-call-parser
+          value: qwen3_coder
+        - name: reasoning-parser
+          value: qwen3
+  share:
+    gpuMemory: 24Gi
+    with:
+      - sano-shared-inkling-2-mini
+  resources:
+    cpusPerGpu: 2
+    memPerGpu: 32Gi
+  instances: 1
+  overAllocation: 0
+  hedgeWidth: 1
+  providers:
+    names:
+      - sano-a100
+  # The shared Allocation is released at the latest of its members' release times, and never kept after a failure.
+  retentionPolicy:
+    mode: ReleaseWhenIdle
+    idleLimit: 30m
+  workload:
+    contextTokens:
+      short: 256
+      typical: 1024
+      longest: 28672
+    outputTokens:
+      typical: 128
+      longest: 1024
+    targetSessions: 8
+---
+apiVersion: hpcburst.groundnuty.github.io/v1alpha1
+kind: ModelDeployment
+metadata:
+  name: sano-shared-inkling-2-mini
+  namespace: default
+spec:
+  model: thinkingmachines/Inkling-2-Mini
+  source:
+    served:
+      checkpoint:
+        repository: thinkingmachines/Inkling-2-Mini
+        revision: 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c
+      engine:
+        name: vllm
+        version: 0.35.0
+        image: docker.io/vllm/vllm-openai
+        imageDigest: sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+      flags:
+        - name: max-model-len
+          value: "32768" # measured at this cap by spike 0; unmeasured above 32768 under a cap
+        - name: tensor-parallel-size
+          value: "1"
+        - name: enable-auto-tool-choice
+          value: "true"
+        - name: tool-call-parser
+          value: inkling
+        - name: reasoning-parser
+          value: inkling
+  share:
+    gpuMemory: 48Gi
+    with:
+      - sano-shared-nanbeige43-3b
+  resources:
+    cpusPerGpu: 2
+    memPerGpu: 32Gi
+  instances: 1
+  overAllocation: 0
+  hedgeWidth: 1
+  providers:
+    names:
+      - sano-a100
+  retentionPolicy:
+    mode: ReleaseWhenIdle
+    idleLimit: 30m
+  workload:
+    contextTokens:
+      short: 256
+      typical: 1024
+      longest: 28672
+    outputTokens:
+      typical: 128
+      longest: 1024
+    targetSessions: 8
