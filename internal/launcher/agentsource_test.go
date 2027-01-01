@@ -224,11 +224,10 @@ func TestAStaleAgentBuildIsDegradedNotAProblem(t *testing.T) {
 		dir := buildsDirOf(t, s.fakeHost)
 		place(t, dir, files)
 		up := &UpReport{}
-		if err := checkBuildsAtUp(context.Background(), s.l, s.st.Ports, up); err != nil || up.AgentBuilds == nil || up.AgentBuilds.Degraded != wantDegraded {
+		var log bytes.Buffer
+		if err := checkBuildsAtUpAndWarn(context.Background(), s.l, s.st.Ports, up, &log); err != nil || up.AgentBuilds == nil || up.AgentBuilds.Degraded != wantDegraded {
 			t.Fatalf("%v, %+v", err, up.AgentBuilds)
 		}
-		var log bytes.Buffer
-		warnOfBuildSources(up.AgentBuilds, &up.Warnings, &log)
 		want := "warning: " + wantDegraded + "; the host runs, and its Allocations are staged with those builds: put this release's agent builds in " +
 			ShellQuote(dir) + " (the release archive's agent-builds/, or hack/build-agents.sh --version <the release's version>), then run hpcburst status"
 		if !slices.Equal(up.Warnings, []string{want}) || log.String() != want+"\n" {

@@ -584,9 +584,7 @@ func Up(ctx context.Context, o UpOptions) (*UpReport, error) {
 	if ctrlBin != "" {
 		// Last, with the host and its controllers up: a problem with the builds is not a failed
 		// start. The host keeps running, so the operator can place the builds and run status.
-		err := checkBuildsAtUp(ctx, l, ports, rep)
-		// An agent build from another source than this hpcburst's is warned about, never refused (agentsource.go).
-		warnOfBuildSources(rep.AgentBuilds, &rep.Warnings, o.Log)
+		err := checkBuildsAtUpAndWarn(ctx, l, ports, rep, o.Log)
 		// The copy of the agent builds that ran follows the check: refreshed when it passed, for the next upgrade's
 		// backup, and removed when it failed (ranbuilds.go; HBEP-11, amended 2026-12-29).
 		if w := l.ranBuildsAfterCheck(err, o.Log); w != "" {
@@ -679,6 +677,14 @@ func startControllers(ctx context.Context, l layout, ports Ports, o UpOptions, s
 func checkBuildsAtUp(ctx context.Context, l layout, ports Ports, rep *UpReport) error {
 	var err error
 	rep.AgentBuilds, err = checkBuilds(ctx, l, ports)
+	return err
+}
+
+// checkBuildsAtUpAndWarn is checkBuildsAtUp, and then up's warning when an agent build's source differs from this
+// hpcburst's, added to rep.Warnings and logged: up warns and goes on, never refuses (agentsource.go).
+func checkBuildsAtUpAndWarn(ctx context.Context, l layout, ports Ports, rep *UpReport, log io.Writer) error {
+	err := checkBuildsAtUp(ctx, l, ports, rep)
+	warnOfBuildSources(rep.AgentBuilds, &rep.Warnings, log)
 	return err
 }
 
