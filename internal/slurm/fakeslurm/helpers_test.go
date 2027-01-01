@@ -85,14 +85,16 @@ func (r *rig) sbatchAs(s *Session, args ...string) int {
 
 func (r *rig) sbatch(args ...string) int { r.t.Helper(); return r.sbatchAs(r.s, args...) }
 
+// squeue and sacct name the platform's own version, --json=<v>, as the plugin's reads name the profile's (HBEP-4, The
+// Slurm dialect; amended 2027-01-01).
 func (r *rig) squeue(args ...string) map[string]any {
 	r.t.Helper()
-	return decode(r.t, r.must(strings.Join(append([]string{"squeue", "--me", "--json"}, args...), " ")))
+	return decode(r.t, r.must(strings.Join(append([]string{"squeue", "--me", "--json=" + r.p.cfg.DataParser}, args...), " ")))
 }
 
 func (r *rig) sacct(args ...string) map[string]any {
 	r.t.Helper()
-	return decode(r.t, r.must(strings.Join(append([]string{"sacct", "--json"}, args...), " ")))
+	return decode(r.t, r.must(strings.Join(append([]string{"sacct", "--json=" + r.p.cfg.DataParser}, args...), " ")))
 }
 
 // squeueJob is the squeue record of job id, or fails.

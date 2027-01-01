@@ -81,7 +81,8 @@ type squeueResp struct {
 	Warnings     []any       `json:"warnings"`
 }
 
-// squeue lists jobs as JSON, or as a text table without --json.
+// squeue lists jobs as JSON, or as a text table without --json. --json names
+// the version bare or as --json=<v> (replyDataParser).
 func (sh *shell) squeue(args []string) int {
 	p, err := parseOpts(args, squeueDefs)
 	if err == nil && len(p.rest) > 0 {
@@ -92,6 +93,10 @@ func (sh *shell) squeue(args []string) int {
 		if v, ok := p.get("jobs"); ok {
 			ids, err = parseJobIDs(v)
 		}
+	}
+	var dataParser string
+	if err == nil && p.has("json") {
+		dataParser, err = sh.p.replyDataParser(p)
 	}
 	if err != nil {
 		return sh.fail(1, "squeue: error: %v", err)
@@ -120,7 +125,7 @@ func (sh *shell) squeue(args []string) int {
 	resp := squeueResp{
 		Jobs:         []squeueJob{},
 		LastBackfill: nv(sh.now.Unix()), LastUpdate: nv(sh.now.Unix()),
-		Meta: sh.p.newMeta(sh.s.user, "squeue"), Errors: []any{}, Warnings: []any{},
+		Meta: sh.p.newMeta(sh.s.user, "squeue", dataParser), Errors: []any{}, Warnings: []any{},
 	}
 	for _, j := range rows {
 		resp.Jobs = append(resp.Jobs, squeueJobOf(j, sh.p.minute()))

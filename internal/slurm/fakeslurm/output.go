@@ -99,21 +99,45 @@ type metaVersion struct {
 	Minor string `json:"minor"`
 }
 
-// newMeta is the meta block of a reply to user's command. The data_parser
-// value is the platform's version, or the ReplyDataParser override. The Slurm
-// release follows the version: v0.0.40 is 23.11 (Athena, Sano), v0.0.42 is
-// 24.11 (Helios), as in S7.
-func (p *Platform) newMeta(user, command string) meta {
-	version := p.cfg.DataParser
+// bareDataParser is the version a bare --json answers in: data_parser v0.0.45,
+// the default of Slurm 26.05 (team-lead's read-only check of 1 Jan 2027),
+// newer than either version the plugin reads.
+const bareDataParser = "v0.0.45"
+
+// replyDataParser is meta.plugin.data_parser of the reply to a command whose
+// options are o. A bare --json names bareDataParser with the "data_parser/"
+// prefix. --json=<v> names v, which must be the platform's DataParser, since the
+// fake answers in that shape only: with the prefix, as Slurm 26.05 does, or
+// without it when NamedWithoutPrefix is set, as Slurm 23.11 does.
+// ReplyDataParser, when set, replaces the version in either form.
+func (p *Platform) replyDataParser(o parsed) (string, error) {
+	version, prefix := bareDataParser, "data_parser/"
+	if v, named := o.get("json"); named {
+		if v != p.cfg.DataParser {
+			return "", fmt.Errorf("--json=%s: this cluster answers in data_parser %s only", v, p.cfg.DataParser)
+		}
+		version = v
+		if p.cfg.NamedWithoutPrefix {
+			prefix = ""
+		}
+	}
 	if p.cfg.ReplyDataParser != "" {
 		version = strings.TrimPrefix(p.cfg.ReplyDataParser, "data_parser/")
 	}
+	return prefix + version, nil
+}
+
+// newMeta is the meta block of a reply to user's command; dataParser is its
+// meta.plugin.data_parser (replyDataParser). The Slurm release follows the
+// platform's version: v0.0.40 is 23.11 (Athena, Sano), v0.0.42 is 24.11
+// (Helios), as in S7.
+func (p *Platform) newMeta(user, command, dataParser string) meta {
 	v := metaVersion{Major: "24", Minor: "11", Micro: "5"}
 	if p.cfg.DataParser == "v0.0.40" {
 		v = metaVersion{Major: "23", Minor: "11", Micro: "7"}
 	}
 	return meta{
-		Plugin:  metaPlugin{DataParser: "data_parser/" + version, AccountingStorage: "accounting_storage/slurmdbd"},
+		Plugin:  metaPlugin{DataParser: dataParser, AccountingStorage: "accounting_storage/slurmdbd"},
 		Client:  metaClient{User: user},
 		Command: []string{command, "--json"},
 		Slurm: metaSlurm{

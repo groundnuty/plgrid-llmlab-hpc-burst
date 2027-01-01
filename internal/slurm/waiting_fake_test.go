@@ -100,7 +100,7 @@ func TestReadWaitingCountsOnlyAnotherLoginsGPUJobsInThePartition(t *testing.T) {
 	}
 	calls := r.plat.Calls()
 	last := strings.Join(calls[len(calls)-1].Words, " ")
-	if last != "squeue --json --states=PENDING --partition="+fakePart {
+	if last != "squeue --json=v0.0.42 --states=PENDING --partition="+fakePart {
 		t.Errorf("the read ran %q", last)
 	}
 }

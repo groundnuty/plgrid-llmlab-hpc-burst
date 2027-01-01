@@ -76,7 +76,8 @@ type sacctResp struct {
 	Warnings []any      `json:"warnings"`
 }
 
-// sacct lists the calling user's jobs as JSON, in the window -S to -E.
+// sacct lists the calling user's jobs as JSON, in the window -S to -E. --json
+// names the version bare or as --json=<v> (replyDataParser).
 func (sh *shell) sacct(args []string) int {
 	p, err := parseOpts(args, sacctDefs)
 	if err == nil && len(p.rest) > 0 {
@@ -84,6 +85,10 @@ func (sh *shell) sacct(args []string) int {
 	}
 	if err == nil && !p.has("json") {
 		err = fmt.Errorf("the fake supports only --json")
+	}
+	var dataParser string
+	if err == nil {
+		dataParser, err = sh.p.replyDataParser(p)
 	}
 	var ids []int
 	if v, ok := p.get("jobs"); err == nil && ok {
@@ -98,7 +103,7 @@ func (sh *shell) sacct(args []string) int {
 	}
 	name, byName := p.get("name")
 	resp := sacctResp{
-		Jobs: []sacctJob{}, Meta: sh.p.newMeta(sh.s.user, "sacct"),
+		Jobs: []sacctJob{}, Meta: sh.p.newMeta(sh.s.user, "sacct", dataParser),
 		Errors: []any{}, Warnings: []any{},
 	}
 	for _, j := range sh.p.jobs {

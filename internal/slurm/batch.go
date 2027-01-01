@@ -252,7 +252,11 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 		return b.cache, nil
 	}
 	profile, _ := b.config()
-	res, err := b.run(ctx, queueLine(), nil)
+	line, err := queueLine(profile.Spec.JSONDataParser)
+	var res Result
+	if err == nil {
+		res, err = b.run(ctx, line, nil)
+	}
 	if err == nil && res.ExitCode != 0 {
 		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
 	}
@@ -284,7 +288,11 @@ func (b *Batch) queue(ctx context.Context) (*listing, error) {
 // a fault of the Provider (HBEP-7, Fair yielding).
 func (b *Batch) ReadWaiting(ctx context.Context) (provider.Waiting, error) {
 	profile, settings := b.config()
-	res, err := b.run(ctx, pendingLine(settings.Partition), nil)
+	line, err := pendingLine(profile.Spec.JSONDataParser, settings.Partition)
+	var res Result
+	if err == nil {
+		res, err = b.run(ctx, line, nil)
+	}
 	if err == nil && res.ExitCode != 0 {
 		err = fmt.Errorf("squeue: exit %d: %s", res.ExitCode, slurmMessage(string(res.Stderr)))
 	}
@@ -401,9 +409,11 @@ func (b *Batch) QueueStates(ctx context.Context) ([]QueueState, error) {
 
 // accounting runs one sacct line and merges its records. A failed read is
 // counted in Health.ReadFailures: the listing can succeed while accounting
-// fails, and then ListingFailed stays false.
-func (b *Batch) accounting(ctx context.Context, line string) ([]provider.Job, error) {
-	jobs, err := b.readAccounting(ctx, line)
+// fails, and then ListingFailed stays false. build makes the line from the
+// profile's jsonDataParser, and the reply is checked against the same
+// profile's version.
+func (b *Batch) accounting(ctx context.Context, build func(v string) (string, error)) ([]provider.Job, error) {
+	jobs, err := b.readAccounting(ctx, build)
 	if err != nil {
 		b.mu.Lock()
 		b.health.ReadFailures++
@@ -412,8 +422,12 @@ func (b *Batch) accounting(ctx context.Context, line string) ([]provider.Job, er
 	return jobs, err
 }
 
-func (b *Batch) readAccounting(ctx context.Context, line string) ([]provider.Job, error) {
+func (b *Batch) readAccounting(ctx context.Context, build func(v string) (string, error)) ([]provider.Job, error) {
 	profile, _ := b.config()
+	line, err := build(profile.Spec.JSONDataParser)
+	if err != nil {
+		return nil, fmt.Errorf("sacct: %w", err)
+	}
 	res, err := b.run(ctx, line, nil)
 	if err != nil {
 		return nil, fmt.Errorf("sacct: %w", err)
@@ -454,7 +468,7 @@ func (b *Batch) FindByTag(ctx context.Context, tag string, since time.Time) ([]p
 		return nil, err
 	}
 	seconds := int64(math.Ceil(b.clock.Now().Sub(since).Seconds()))
-	acct, err := b.accounting(ctx, accountingTagLine(tag, seconds))
+	acct, err := b.accounting(ctx, func(v string) (string, error) { return accountingTagLine(v, tag, seconds) })
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +508,7 @@ func (b *Batch) Observe(ctx context.Context, jobID string) (provider.Job, bool, 
 }
 
 // ReadAccounting reads one job from accounting alone, past the queue listing
-// (sacct --json -X -D -j <id>): the job's record from accounting, with
+// (sacct --json=<v> -X -D -j <id>): the job's record from accounting, with
 // Accounting set from every execution -D returns (HBEP-8, Provider accounting).
 // The controller makes it once for a recorded job after the job is first seen
 // started, to learn what the scheduler allocated (HBEP-4, Poll rate); Observe
@@ -505,7 +519,7 @@ func (b *Batch) ReadAccounting(ctx context.Context, jobID string) (provider.Job,
 	if err := checkJobID(jobID); err != nil {
 		return provider.Job{}, false, err
 	}
-	acct, err := b.accounting(ctx, accountingJobLine(jobID))
+	acct, err := b.accounting(ctx, func(v string) (string, error) { return accountingJobLine(v, jobID) })
 	if err != nil {
 		return provider.Job{}, false, err
 	}
@@ -517,7 +531,7 @@ func (b *Batch) ReadAccounting(ctx context.Context, jobID string) (provider.Job,
 	return provider.Job{}, false, nil
 }
 
-// QueueJob reads one job from the queue with squeue --me --json --jobs=<id>,
+// QueueJob reads one job from the queue with squeue --me --json=<v> --jobs=<id>,
 // past the cache. listed is false for both of Slurm's "not listed" answers: an
 // empty jobs list with exit 0, and exit 1 with "Invalid job id specified"
 // (S7's capture). Any other failure is an error.
@@ -526,7 +540,11 @@ func (b *Batch) QueueJob(ctx context.Context, jobID string) (provider.Job, bool,
 		return provider.Job{}, false, err
 	}
 	profile, _ := b.config()
-	res, err := b.run(ctx, queueJobLine(jobID), nil)
+	line, err := queueJobLine(profile.Spec.JSONDataParser, jobID)
+	if err != nil {
+		return provider.Job{}, false, fmt.Errorf("squeue: %w", err)
+	}
+	res, err := b.run(ctx, line, nil)
 	if err != nil {
 		return provider.Job{}, false, fmt.Errorf("squeue: %w", err)
 	}

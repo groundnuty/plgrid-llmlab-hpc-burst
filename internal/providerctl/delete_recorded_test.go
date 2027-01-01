@@ -139,7 +139,7 @@ func TestDeleteKeepsTheFinalizerWhileTheRecordedJobCannotBeRead(t *testing.T) {
 	if err := sl.End(n, fakeslurm.Completed); err != nil {
 		t.Fatal(err)
 	}
-	f.fail("sacct --json -X -D -j", -1, slurm.ErrTransport)
+	f.fail("sacct --json=v0.0.42 -X -D -j", -1, slurm.ErrTransport)
 	e.del("alloc-a")
 	for i := 0; i < 5; i++ {
 		clock.Advance(10 * time.Second)

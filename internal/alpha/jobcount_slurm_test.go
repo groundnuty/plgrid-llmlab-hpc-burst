@@ -29,11 +29,11 @@ const (
 	rowBDrainWindow  = 7 * time.Minute
 )
 
-// squeueOnly is a login node that answers squeue --me --json with its reply and refuses any other command.
+// squeueOnly is a login node that answers squeue --me --json=v0.0.40 with its reply and refuses any other command.
 type squeueOnly struct{ reply []byte }
 
 func (s squeueOnly) Run(_ context.Context, cmd slurm.Command) (slurm.Result, error) {
-	if cmd.Line != "squeue --me --json" {
+	if cmd.Line != "squeue --me --json=v0.0.40" {
 		return slurm.Result{ExitCode: 127, Stderr: []byte("not the queue listing")}, nil
 	}
 	return slurm.Result{Stdout: s.reply}, nil

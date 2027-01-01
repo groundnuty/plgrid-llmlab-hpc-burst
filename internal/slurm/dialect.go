@@ -185,31 +185,69 @@ func estimateLine(s submission) (string, error) {
 	return Line(words...)
 }
 
-// queueLine lists every job of the calling user (the Provider's cached
-// listing); queueJobLine lists one job.
-func queueLine() string { return "squeue --me --json" }
+// jsonFlag is the --json of every command the dialect reads JSON from, naming the profile's data_parser version,
+// --json=<jsonDataParser> (HBEP-4, The Slurm dialect; amended 2027-01-01): a bare --json answers in the Slurm's own
+// default version, which a newer Slurm raises (Slurm 26.05 answers v0.0.45), so every reply would be refused while
+// the Slurm still carries the profile's version. The version goes into the command line, so it must be exactly one of
+// KnownDataParsers; a missing or other value is refused here, before any command runs.
+func jsonFlag(v string) (string, error) {
+	if !knownDataParser(v) {
+		return "", fmt.Errorf("the profile's jsonDataParser %q is not one the plugin reads %v, so no JSON read is run", v, KnownDataParsers)
+	}
+	return "--json=" + v, nil
+}
 
-func queueJobLine(id string) string { return "squeue --me --json --jobs=" + id }
+// queueLine lists every job of the calling user (the Provider's cached
+// listing); queueJobLine lists one job. v is the profile's jsonDataParser.
+func queueLine(v string) (string, error) {
+	j, err := jsonFlag(v)
+	if err != nil {
+		return "", err
+	}
+	return "squeue --me " + j, nil
+}
+
+func queueJobLine(v, id string) (string, error) {
+	j, err := jsonFlag(v)
+	if err != nil {
+		return "", err
+	}
+	return "squeue --me " + j + " --jobs=" + id, nil
+}
 
 // pendingLine lists the partition's whole pending queue, every user's (HBEP-4, The Slurm dialect, The pending queue):
 // a Provider with a fair-share cap reads it to judge whether another user waits. The partition has passed CheckValue
 // when the settings were validated.
-func pendingLine(partition string) string {
-	return "squeue --json --states=PENDING --partition=" + partition
+func pendingLine(v, partition string) (string, error) {
+	j, err := jsonFlag(v)
+	if err != nil {
+		return "", err
+	}
+	return "squeue " + j + " --states=PENDING --partition=" + partition, nil
 }
 
 // accountingTagLine reads accounting for the tag from seconds ago until now.
 // -S is always given, as a relative time: without it sacct starts at midnight,
 // and the relative form avoids the login session's time zone (S4). -D keeps
 // earlier executions, which show a requeue.
-func accountingTagLine(tag string, seconds int64) string {
+func accountingTagLine(v, tag string, seconds int64) (string, error) {
+	j, err := jsonFlag(v)
+	if err != nil {
+		return "", err
+	}
 	if seconds < 60 {
 		seconds = 60
 	}
-	return "sacct --json -X -D --name=" + tag + " -S now-" + strconv.FormatInt(seconds, 10) + " -E now"
+	return "sacct " + j + " -X -D --name=" + tag + " -S now-" + strconv.FormatInt(seconds, 10) + " -E now", nil
 }
 
-func accountingJobLine(id string) string { return "sacct --json -X -D -j " + id }
+func accountingJobLine(v, id string) (string, error) {
+	j, err := jsonFlag(v)
+	if err != nil {
+		return "", err
+	}
+	return "sacct " + j + " -X -D -j " + id, nil
+}
 
 func cancelLine(id string) string { return "scancel " + id }
 
