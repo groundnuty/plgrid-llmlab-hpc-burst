@@ -169,7 +169,11 @@ func TestCommandsPassTheDirectoriesTheLauncherUses(t *testing.T) {
 			}
 		case "hack/build-agents.sh":
 			seen["build-agents"]++
-			if len(c.words) < 2 || c.words[1] != agentBuilds {
+			args := c.words[1:]
+			if len(args) >= 2 && args[0] == "--version" { // the version the agent carries (#944), then the directory
+				args = args[2:]
+			}
+			if len(args) < 1 || args[0] != agentBuilds {
 				t.Errorf("%q: the controller stages the agent builds from %q", c.line, agentBuilds)
 			}
 		}

@@ -192,7 +192,7 @@ func Upgrade(ctx context.Context, o UpgradeOptions) (*UpgradeReport, error) {
 			if ranErr != nil {
 				why = fmt.Sprintf("the copy of the agent builds that ran can't be used (%v)", ranErr)
 			}
-			agentWarning = "warning: " + why + ", and the agent builds changed since the last successful start, or can't be compared, so this upgrade's backup copies them as they are now: a restore of it puts these builds back, not the ones the running controllers started with; to roll the agent builds back too, put the earlier ones back after the restore (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds)"
+			agentWarning = "warning: " + why + ", and the agent builds changed since the last successful start, or can't be compared, so this upgrade's backup copies them as they are now: a restore of it puts these builds back, not the ones the running controllers started with; to roll the agent builds back too, put the earlier ones back after the restore (hack/build-agents.sh --version <the earlier version>, hack/fetch-frp.sh --agent-builds)"
 		}
 	} else {
 		refresh = !maps.Equal(ran.AgentBuilds, now.AgentBuilds)

@@ -183,7 +183,7 @@ The hint points at the disk; it does not prove the disk is the cause, and its ab
 Once a PlatformProfile is applied, `status` checks `agent-builds/` in the state directory for each CPU architecture its partitions have: `hb-agent-<cpuArch>` and `frpc-<cpuArch>`. Each shows `ok` with its digest, `MISSING`, `UNREADABLE`, `WRONG` (an agent built for another machine) or `MISMATCH` (found against expected digest). Any but `ok` makes the host unhealthy, because the first submission there would be refused, and `up` exits 4 while leaving the host running. Rebuild with the commands of [quickstart step 2](quickstart.md#2-build-and-fetch-the-binaries); the reason line names the one to run:
 
 ```
-hack/build-agents.sh "$STATE/agent-builds"
+hack/build-agents.sh --version <hpcburst-version> "$STATE/agent-builds"
 hack/fetch-frp.sh --agent-builds "$STATE/agent-builds"
 ```
 
@@ -195,7 +195,7 @@ hack/fetch-envoy.sh --agent-builds "$STATE/agent-builds"
 
 The line reads `not checked` with the cause when the API server was not asked (`hpcburst status --no-api`, or an unhealthy host). A Provider whose partition has no build also shows on the deployment, as `ProviderUnavailable`.
 
-Below those lines, `status` shows each agent build's source beside this hpcburst's: the version the release archive, or hack/build-agents.sh given a version, stamps in the agent, read from the file without running it, or the commit of one made by go build in a clone. A build from another source adds `degraded: agent builds from <X>, this hpcburst is <Y>`, which leaves the host healthy and `status` exiting 0, and `up` and `upgrade` warn and go on; a build that carries no version, as the commands above make, shows its source as unknown, which changes nothing. So after restarting a stack on new binaries, replace its agent builds too, with the release archive's `agent-builds/` or hack/build-agents.sh given that release's version.
+Below those lines, `status` shows each agent build's source beside this hpcburst's: the version the release archive, or hack/build-agents.sh given a version, stamps in the agent, read from the file without running it, or the commit of one made by go build in a clone. `<hpcburst-version>` in the commands here is that version for the hpcburst you run, the second field of what hpcburst version prints: the release's tag, or the pseudo-version of the commit you built. A build from another source adds `degraded: agent builds from <X>, this hpcburst is <Y>`, and a build with no source (built without a version, or one whose version can't be read) beside an hpcburst that has one adds `degraded: agent builds have no source (<builds>); this hpcburst is <Y>`. Either leaves the host healthy and `status` exiting 0; `status` and `up` carry it, `up` as a warning, and so does `hpcburst upgrade --manifests config/crd`, while an `upgrade` without `--manifests`, a k3s step on the same build, runs no check of the agent builds. Beside an hpcburst with no version either, as one built in a git worktree, the source shows as unknown, which changes nothing. So after restarting a stack on new binaries, replace its agent builds too, with the release archive's `agent-builds/` or the commands above.
 
 ## Can anything still submit (beta)
 
@@ -982,7 +982,7 @@ To run a new build of the framework, build it in place and run `hpcburst upgrade
 
 ```
 go build -o bin/ ./cmd/hpcburst ./cmd/hpcburst-controller ./cmd/hpcburst-front
-hack/build-agents.sh "$STATE/agent-builds"
+hack/build-agents.sh --version <hpcburst-version> "$STATE/agent-builds"
 bin/hpcburst upgrade --state-dir "$STATE" --bin-dir "$BIN" --manifests config/crd
 bin/hpcburst status --state-dir "$STATE"
 ```
@@ -994,7 +994,7 @@ The backup copies the agent builds that ran, not the ones put in place for the u
 ```
 bin/hpcburst down --state-dir "$STATE"
 go build -o bin/ ./cmd/hpcburst ./cmd/hpcburst-controller ./cmd/hpcburst-front
-hack/build-agents.sh "$STATE/agent-builds"
+hack/build-agents.sh --version <hpcburst-version> "$STATE/agent-builds"
 bin/hpcburst up --state-dir "$STATE" --bin-dir "$BIN" --manifests config/crd \
   --front-config ~/.config/hpcburst/front.json \
   --front-mode ssh --front-addr <front-host> --front-key ~/.config/hpcburst/dial-home-key

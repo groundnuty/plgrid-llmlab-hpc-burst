@@ -42,7 +42,7 @@ type RestoreReport struct {
 }
 
 // noAgentBuildsInBackupWarning is restore's warning for a backup without the agent builds.
-const noAgentBuildsInBackupWarning = "warning: the backup holds no agent builds (an upgrade before they were backed up took it), so the agent builds in %s were left as they are: if they are newer than the restored build's, put its builds back (hack/build-agents.sh, hack/fetch-frp.sh --agent-builds) before the first submission"
+const noAgentBuildsInBackupWarning = "warning: the backup holds no agent builds (an upgrade before they were backed up took it), so the agent builds in %s were left as they are: if they are newer than the restored build's, put its builds back (hack/build-agents.sh --version <its version>, hack/fetch-frp.sh --agent-builds) before the first submission"
 
 // Restore puts a backup's store and server token back in place of the current ones, with the host
 // stopped, and records the backup's release as the store's writer, then puts back the agent builds
