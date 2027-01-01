@@ -60,9 +60,16 @@ type Config struct {
 	// DataParser is "v0.0.40" or "v0.0.42" (default): the shape of the JSON
 	// and the value of meta.plugin.data_parser.
 	DataParser string
-	// ReplyDataParser, when set, replaces the meta value only, for mismatch
-	// tests. It may hold the "data_parser/" prefix or not; the fake adds it.
+	// ReplyDataParser, when set, replaces the version the meta value names,
+	// whatever --json asked, for mismatch tests. It may hold the
+	// "data_parser/" prefix or not; the fake writes it in the reply's form.
 	ReplyDataParser string
+	// NamedWithoutPrefix makes the reply to --json=<v> name v without the
+	// "data_parser/" prefix, as Slurm 23.11 does (Athena, Sano); by default it
+	// is named with the prefix, as Slurm 26.05 does (Helios). A bare --json is
+	// always answered with the prefix (team-lead's read-only check of 1 Jan
+	// 2027; HBEP-4, The Slurm dialect).
+	NamedWithoutPrefix bool
 	// MinJobAge is how long an ended job stays known to slurmctld; default
 	// 10 s.
 	MinJobAge time.Duration

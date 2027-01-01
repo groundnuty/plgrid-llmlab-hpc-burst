@@ -581,12 +581,19 @@ func TestCheckJobID(t *testing.T) {
 // ---- the read, cancel and release lines (HBEP-4, The Slurm dialect) ----
 
 func TestReadLines(t *testing.T) {
+	must := func(l string, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
 	for _, c := range []struct{ name, got, want string }{
-		{"the queue listing", queueLine(), "squeue --me --json"},
-		{"one job from the queue", queueJobLine("4242"), "squeue --me --json --jobs=4242"},
-		{"the partition's pending queue", pendingLine("gpu"), "squeue --json --states=PENDING --partition=gpu"},
-		{"accounting by tag", accountingTagLine("hb-example-0123456789ab", 7200), "sacct --json -X -D --name=hb-example-0123456789ab -S now-7200 -E now"},
-		{"accounting by job", accountingJobLine("4242"), "sacct --json -X -D -j 4242"},
+		{"the queue listing", must(queueLine("v0.0.42")), "squeue --me --json=v0.0.42"},
+		{"one job from the queue", must(queueJobLine("v0.0.42", "4242")), "squeue --me --json=v0.0.42 --jobs=4242"},
+		{"the partition's pending queue", must(pendingLine("v0.0.42", "gpu")), "squeue --json=v0.0.42 --states=PENDING --partition=gpu"},
+		{"accounting by tag", must(accountingTagLine("v0.0.42", "hb-example-0123456789ab", 7200)), "sacct --json=v0.0.42 -X -D --name=hb-example-0123456789ab -S now-7200 -E now"},
+		{"accounting by job", must(accountingJobLine("v0.0.42", "4242")), "sacct --json=v0.0.42 -X -D -j 4242"},
 		{"scancel", cancelLine("4242"), "scancel 4242"},
 		{"scontrol release", releaseLine("4242"), "scontrol release 4242"},
 		{"printenv", printenvLine("HOME"), "printenv HOME"},
@@ -601,9 +608,58 @@ func TestReadLines(t *testing.T) {
 // start is always given, and always relative.
 func TestAccountingTagLineAlwaysHasARelativeStart(t *testing.T) {
 	for _, secs := range []int64{-5, 0, 1, 59, 60, 3600, 90000} {
-		l := accountingTagLine("hb-x-0123456789ab", secs)
-		if !strings.Contains(l, " -S now-") || !strings.HasSuffix(l, " -E now") || strings.Contains(l, "now--") || strings.Contains(l, "now-0 ") {
+		l, err := accountingTagLine("v0.0.42", "hb-x-0123456789ab", secs)
+		if err != nil || !strings.Contains(l, " -S now-") || !strings.HasSuffix(l, " -E now") || strings.Contains(l, "now--") || strings.Contains(l, "now-0 ") {
 			t.Errorf("accountingTagLine(%d) = %q", secs, l)
+		}
+	}
+}
+
+// Every line the dialect reads JSON from names the profile's version, --json=<jsonDataParser> (HBEP-4, The Slurm
+// dialect; amended 2027-01-01): a bare --json answers in the Slurm's own default, v0.0.45 on Slurm 26.05. The lines
+// are written out by hand for both versions the plugin reads. A version that is not exactly one of them is refused,
+// and no line is built: it would go into the remote command line.
+func TestJSONReadLinesNameTheProfilesVersion(t *testing.T) {
+	type build struct {
+		name string
+		fn   func(v string) (string, error)
+	}
+	builds := []build{
+		{"the queue listing", func(v string) (string, error) { return queueLine(v) }},
+		{"one job from the queue", func(v string) (string, error) { return queueJobLine(v, "4242") }},
+		{"the partition's pending queue", func(v string) (string, error) { return pendingLine(v, "gpu") }},
+		{"accounting by tag", func(v string) (string, error) { return accountingTagLine(v, "hb-example-0123456789ab", 7200) }},
+		{"accounting by job", func(v string) (string, error) { return accountingJobLine(v, "4242") }},
+	}
+	want := map[string][]string{
+		"v0.0.40": {
+			"squeue --me --json=v0.0.40",
+			"squeue --me --json=v0.0.40 --jobs=4242",
+			"squeue --json=v0.0.40 --states=PENDING --partition=gpu",
+			"sacct --json=v0.0.40 -X -D --name=hb-example-0123456789ab -S now-7200 -E now",
+			"sacct --json=v0.0.40 -X -D -j 4242",
+		},
+		"v0.0.42": {
+			"squeue --me --json=v0.0.42",
+			"squeue --me --json=v0.0.42 --jobs=4242",
+			"squeue --json=v0.0.42 --states=PENDING --partition=gpu",
+			"sacct --json=v0.0.42 -X -D --name=hb-example-0123456789ab -S now-7200 -E now",
+			"sacct --json=v0.0.42 -X -D -j 4242",
+		},
+	}
+	for v, lines := range want {
+		for i, b := range builds {
+			got, err := b.fn(v)
+			if err != nil || got != lines[i] {
+				t.Errorf("%s for %s: %q, %v; want %q", b.name, v, got, err, lines[i])
+			}
+		}
+	}
+	for _, v := range []string{"", "v0.0.4", "v0.0.45", "v0.0.420", "data_parser/v0.0.42", "V0.0.42", "v0.0.42 ", "v0.0.42;ls"} {
+		for _, b := range builds {
+			if got, err := b.fn(v); err == nil || got != "" {
+				t.Errorf("%s for the profile value %q: %q, %v; want no line and an error", b.name, v, got, err)
+			}
 		}
 	}
 }

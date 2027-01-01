@@ -44,6 +44,14 @@
 //     Count, CountFor and Gate go by that command, so Count("sbatch") counts a
 //     test and a submission alike (CountTestOnly and CountSubmits tell them
 //     apart);
+//   - squeue and sacct take --json bare or as --json=<v> (the value only after
+//     "="). A bare --json answers in data_parser v0.0.45, the default of Slurm
+//     26.05 and newer than either version the plugin reads, so a read that drops
+//     the profile's version is refused as a dialect mismatch, as on Helios.
+//     --json=<v> answers in v, which must be Config.DataParser (exit 1
+//     otherwise, as the fake has no other shape), named with the "data_parser/"
+//     prefix as Slurm 26.05 names it, or without it as 23.11 does when
+//     Config.NamedWithoutPrefix is set;
 //   - commands: sbatch, srun, squeue, sacct, scancel, scontrol release, printenv,
 //     sha256sum, tail -c <n> and head -c <n> (at most 64 KiB), umask, mkdir -p, chmod, mv -f and mv -fT, rm -f, rm -rf and test -f.
 //   - The staging inventory's (builtins_staging.go; HBEP-4, ListStaged and RemoveStaged): find <path> with

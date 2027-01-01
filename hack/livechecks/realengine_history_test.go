@@ -125,8 +125,8 @@ func afterItsCancel(t *testing.T, w *world, reads int) {
 		t.Errorf("sacct --json was asked %d times, want %d", len(argv), reads)
 	}
 	for _, a := range argv {
-		if a != "-j 7001 --json -X -D" {
-			t.Errorf("sacct was asked %q, want the job by its number, as the real capture was made: -j 7001 --json -X -D", a)
+		if a != "-j 7001 --json=v0.0.42 -X -D" {
+			t.Errorf("sacct was asked %q, want the job by its number, as the real capture was made, in the profile's version: -j 7001 --json=v0.0.42 -X -D", a)
 		}
 	}
 }
@@ -423,5 +423,49 @@ func TestRealEngineNotRunAQueueTheCleanupCannotReadIsAFailureThatSaysSo(t *testi
 	}
 	if got := lines(w.stateFile("cancelled")); len(got) == 0 || got[0] != "7001" {
 		t.Errorf("cancelled %v, want the known job", got)
+	}
+}
+
+// The history read names the data_parser version of the row's profile, --json=<v> (HBEP-4, The Slurm dialect; amended
+// 2027-01-01): a bare --json answers in the cluster's own default, v0.0.45 on Slurm 26.05, as the science agent's fold on #943
+// rules. real-engine starts no Provider, so its profile is its host's, profiles/helios.yaml, and the version is read from that
+// file: a tree whose profile names v0.0.40 asks for v0.0.40 (the fixture's names v0.0.42, which afterItsCancel checks). A profile
+// that names no version, names two, or names one of another form fails the row before anything is built or submitted, as a
+// missing python3 does.
+func TestRealEngineHistoryReadNamesTheProfilesVersion(t *testing.T) {
+	t.Run("the version the tree's profile names", func(t *testing.T) {
+		t.Parallel()
+		realReply(t)
+		w := newWorld(t)
+		w.useStubGo()
+		w.commitFile("profiles/helios.yaml", "name: helios\nspec:\n  jsonDataParser: v0.0.40\n")
+		res := w.run(append(w.fakeClock(), "STUB_CLOCK_STEP=3600", "STUB_JOB_FOREVER=PENDING", "LIVE_SACCT_GAP=0"), "--run", "real-engine", "--yes")
+		if res.code != 3 {
+			t.Fatalf("exit %d, want 3 (NOT RUN: the history shows the job never started):\n%s", res.code, res.out)
+		}
+		w.contains(res, reNotRunLine)
+		if argv := lines(w.stateFile("sacct-json-argv")); len(argv) != 1 || argv[0] != "-j 7001 --json=v0.0.40 -X -D" {
+			t.Errorf("sacct was asked %q, want once: -j 7001 --json=v0.0.40 -X -D", argv)
+		}
+	})
+	for _, c := range []struct{ name, profile string }{
+		{"no version", "name: helios\nspec:\n  stagingDir: $SCRATCH/hpcburst\n"},
+		{"two versions", "name: helios\nspec:\n  jsonDataParser: v0.0.42\n  jsonDataParser: v0.0.40\n"},
+		{"a version of another form", "name: helios\nspec:\n  jsonDataParser: data_parser/v0.0.42\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t)
+			w.useStubGo()
+			w.commitFile("profiles/helios.yaml", c.profile)
+			res := w.run(nil, "--run", "real-engine", "--yes")
+			if res.code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", res.code, res.out)
+			}
+			w.contains(res, "real-engine: FAIL (the profile names no data_parser version, jsonDataParser, for the read of a pending job's history)")
+			if ev := w.stateFile("events"); strings.Contains(ev, "sbatch submit") || strings.Contains(ev, "go build") {
+				t.Errorf("a run with no version to read the history with went on to build or submit:\n%s", ev)
+			}
+		})
 	}
 }
