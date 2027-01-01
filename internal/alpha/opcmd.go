@@ -263,7 +263,9 @@ func foreignChecks(o OperatorObs) []string {
 		case !seen[j.Name]:
 			f = append(f, "can-submit listed a job as another stack's that neither read of the queue saw")
 		}
-		if o.Provider != "" && (strings.HasPrefix(j.ProviderPrefix, o.Provider) || strings.HasPrefix(o.Provider, j.ProviderPrefix)) {
+		// A job the stack marker names as another stack's has no provider prefix (can-submit lists it by the marker, whatever its name), and the
+		// marker alone rules it out as the run's own: only a job identified by its name can share a prefix with the run's Provider.
+		if o.Provider != "" && j.ProviderPrefix != "" && (strings.HasPrefix(j.ProviderPrefix, o.Provider) || strings.HasPrefix(o.Provider, j.ProviderPrefix)) {
 			f = append(f, fmt.Sprintf("the run's Provider %s shares a prefix with another stack's (%s…): the row needs a name the other stack's jobs cannot fit", o.Provider, j.ProviderPrefix))
 		}
 	}
