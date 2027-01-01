@@ -189,6 +189,7 @@ func extraUnits(r handoverReads, a unitAsk) []extraUnit {
 	// launch's. A chosen primary skips a Running or ended Allocation (the reserved slots above hold a Running one's); a
 	// member of an unresolved replacement hedge counts whatever its Allocation's phase, since it holds no reserved slot
 	// until it wins.
+	sharedHandover := map[string]bool{} // the shared Allocations (namespace/name) whose one handover unit is counted
 	addMember := func(m *v1alpha1.Instance, v deploymentView, md *v1alpha1.ModelDeployment, key string, primary bool) {
 		if m.Labels[v1alpha1.LabelProvider] != r.provider || (a.exclude != "" && m.UID == a.exclude) {
 			return
@@ -213,6 +214,15 @@ func extraUnits(r handoverReads, a unitAsk) []extraUnit {
 		}
 		if !holdsSlotOnceRunning(md, m, judged, *r.profile, time.Time{}) {
 			return
+		}
+		// A shared Allocation's members hand over into one joint replacement, which takes its one slot (HBEP-259, phase 1,
+		// Handover: One slot; reservedAndReadsFrom): the first member counts it, the others nothing more.
+		if al != nil && hasShareRecord(al) {
+			k := al.Namespace + "/" + al.Name
+			if sharedHandover[k] {
+				return
+			}
+			sharedHandover[k] = true
 		}
 		// Its replacement does not exist yet: the current spec sizes it.
 		add(extraUnit{uid: m.UID, role: roleHandover, deployment: key, size: a.future(md), gpus: futureGPUs(md, m)})

@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -198,7 +199,9 @@ func reservedAndReadsFrom(ctx context.Context, r client.Reader, snap slotSnapsho
 		if joinedElsewhere(in, a) {
 			a, made = nil, false
 		}
-		if countable(in) && !made && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
+		// A joined Instance never has an Allocation made under its name (The joined mark: it ends instead), so a joined
+		// replacement whose Allocation is gone holds no slot for one: none is ever submitted for it.
+		if countable(in) && !made && joinedOf(in) == "" && in.Annotations[v1alpha1.AnnotationPredecessor] != "" {
 			out = append(out, reservedSlot{key: allocKey, deployment: deploymentKey(in), kind: slotForOwnAllocation, created: in.CreationTimestamp.Time, uid: string(in.UID), gpus: launchGPUs(in)})
 			continue
 		}
@@ -237,6 +240,12 @@ func reservedAndReadsFrom(ctx context.Context, r client.Reader, snap slotSnapsho
 		}
 		ds, err := v1alpha1.DrainStart(leaseEnd.Time, *profile, md.Spec.Routing)
 		if err != nil || !servesPast(md, ds) {
+			continue
+		}
+		// A shared Allocation reserves one replacement slot while at least one of its members would reserve one, never
+		// more (HBEP-259, phase 1, Handover: One slot; HBEP-7, Per-user limits): its members' one joint replacement takes
+		// it. The first member in the Instances' order holds it.
+		if hasShareRecord(a) && slices.ContainsFunc(out, func(s reservedSlot) bool { return s.kind == slotForReplacement && s.key == allocKey }) {
 			continue
 		}
 		out = append(out, reservedSlot{key: allocKey, deployment: md.Namespace + "/" + md.Name, kind: slotForReplacement, uid: string(in.UID), winner: viaWin, gpus: futureGPUs(md, in)})

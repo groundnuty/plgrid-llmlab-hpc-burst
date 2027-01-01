@@ -151,6 +151,15 @@ func (p *pass) decideOverlap(in *v1alpha1.Instance) (overlapCheck, error) {
 	if slotFree && capWhy == "" {
 		return overlapCheck{beside: true}, nil
 	}
+	// A member of a share group with a seat on a group Allocation whose job hasn't started (its claim there, the joint
+	// replacement's, or room for one) places its replacement there with no new submission, so it needs neither a slot
+	// nor room under the caps (HBEP-259, phase 1, Handover: each member "creates its replacement Instance under its
+	// claim"; groupSeat). Nothing is read for any other deployment.
+	if seat, err := p.groupSeat(); err != nil {
+		return overlapCheck{}, err
+	} else if seat {
+		return overlapCheck{beside: true}, nil
+	}
 	// A retained warm Allocation of this deployment takes the replacement
 	// without a new submission, so it needs neither a slot nor room under the
 	// caps: both jobs already run (HBEP-7, Provisioning, open question 14).

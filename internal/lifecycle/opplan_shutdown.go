@@ -144,15 +144,29 @@ func failureOfAllocation(a *v1alpha1.Allocation) (reason string, ok bool) {
 // addShutdownFate adds the Allocation target for what retention does with an Allocation the shutdown leaves:
 // released at once, by allocationNeeds' rule; or kept. A kept one on which the plan takes no Instance
 // (instanceTaken false) needs approval when its retention then releases it before its hard end
-// (shutdownKeepNeeds); one on which it takes an Instance is asked through that Instance's target.
+// (shutdownKeepNeeds); one on which it takes an Instance is asked through that Instance's target. An Allocation with
+// a share record is kept while another deployment's Instance lives on it, and otherwise follows every one of its
+// deployments' retention (opplan_shared.go).
 func (b *planBuilder) addShutdownFate(a *v1alpha1.Allocation, base fateView, endsNow, instanceTaken bool) {
 	v := b.view(a, base)
 	effect, until := allocationFate(a, v, b.req.at)
+	members := b.sharedPlanMembers(a, v)
+	if members != nil {
+		if in := b.liveCoTenant(a); in != nil {
+			b.addAllocation(a, v1alpha1.PlanEffectKeep, false, ruleKeep+", while Instance "+in.Name+" of another deployment lives on it")
+			return
+		}
+		effect, until = sharedFate(members, b.req.at)
+	}
 	needs, rule := allocationNeeds(effect)
 	if effect == v1alpha1.PlanEffectKeep {
 		rule = ruleKeep + ", until " + keepDate(until)
 		if !instanceTaken {
-			needs, rule = shutdownKeepNeeds(a, v, endsNow, until)
+			if members != nil {
+				needs, rule = sharedKeepNeeds(members, endsNow, until)
+			} else {
+				needs, rule = shutdownKeepNeeds(a, v, endsNow, until)
+			}
 		}
 	}
 	b.addAllocation(a, effect, needs, rule)

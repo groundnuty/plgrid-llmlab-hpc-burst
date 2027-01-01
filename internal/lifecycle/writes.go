@@ -139,7 +139,11 @@ func endCause(in *v1alpha1.Instance, reason, msg string) string {
 // once that write succeeded: a failed write leaves the Allocation in place, and
 // the next pass tries again, so no Allocation goes without its cause. The UID
 // precondition makes sure a recreated object of the same name is not hit.
-func (p *pass) deleteAllocation(a *v1alpha1.Allocation, why string) error {
+//
+// beforeDelete, when given, runs once the cause is written and before the delete: the release is decided then (a cause
+// refuses every claim and every confirm), so what it records names a release that is made (tombstone's
+// released-by-failure mark, HBEP-259, phase 1, The failure that released it).
+func (p *pass) deleteAllocation(a *v1alpha1.Allocation, why string, beforeDelete ...func() error) error {
 	if !a.DeletionTimestamp.IsZero() {
 		return nil
 	}
@@ -167,6 +171,11 @@ func (p *pass) deleteAllocation(a *v1alpha1.Allocation, why string) error {
 			return fmt.Errorf("write the release cause of Allocation %s (%s): %w", a.Name, cause, err)
 		}
 		*a = *next
+	}
+	for _, f := range beforeDelete {
+		if err := f(); err != nil {
+			return err
+		}
 	}
 	uid := a.UID
 	err := p.r.Client.Delete(p.ctx, a, client.Preconditions{UID: &uid})

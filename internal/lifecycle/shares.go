@@ -20,9 +20,8 @@ import (
 // Instances of every deployment on it, and its release waits until none lives. An Allocation without a record is decided
 // exactly as before: nothing here writes more or decides otherwise while no Allocation carries one, and the only read it
 // adds then is one Get by name of an Allocation an Instance of this deployment is on that is not this deployment's, whose
-// failure, like a NotFound, leaves that Instance read as before (its Allocation lost). Only placement behind the
-// test-only switch writes a claim in this build (placeshare.go; sharing is refused by the controller until the switch
-// and the refusal go together), so in production only a record written by hand reaches these paths.
+// failure, like a NotFound, leaves that Instance read as before (its Allocation lost). Only the placement of a
+// deployment that declares a share writes a claim (placeshare.go).
 
 // shareView is the pass's view of one Allocation that carries a share record.
 type shareView struct {
@@ -311,6 +310,15 @@ func (p *pass) endAlone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error
 			return err
 		}
 	}
+	// A device that overflowed keeps its judgement once this claim has left (recordOverflow): its refusal record first;
+	// with the job's agent not registered with this controller, the claim stays until it is (a mark written above stays,
+	// and the next pass resumes, as for a pass cut short between the two writes).
+	if dropsConfirmed(entries, kept) {
+		removable, err := p.recordOverflow(alloc, entries, kept, p.instsOn(alloc.Name))
+		if err != nil || !removable {
+			return err
+		}
+	}
 	v, err := v1alpha1.EncodeShares(kept)
 	if err != nil {
 		return err
@@ -325,6 +333,30 @@ func (p *pass) endAlone(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error
 	}
 	*alloc = *next
 	return nil
+}
+
+// annotationReleasedByFailure, on an Instance marked ended-alone, is the UID of the shared Allocation whose owed release
+// its failure made (HBEP-259, phase 1, Failures and release: The failure that released it). The lifecycle controller
+// writes it once, on its own Instance, after the release's cause and just before the delete (markReleasedByFailure);
+// nothing removes it. Once the Allocation is gone a marked Instance owes nothing (owesRelease), so this is what lets an
+// Operation's outcome still name the failure that released its target first (failureOn). An Instance of an Allocation
+// without a share record never carries it.
+const annotationReleasedByFailure = v1alpha1.Group + "/released-by-failure"
+
+// markReleasedByFailure writes annotationReleasedByFailure, the Allocation's UID, on a marked Instance whose owed
+// release is being made (tombstone, through deleteAllocation, between the cause and the delete). An Instance without
+// the ended-alone mark is left as it is: it owes its release whether or not the Allocation exists, so the outcome names
+// it as before.
+func (p *pass) markReleasedByFailure(in *v1alpha1.Instance, alloc *v1alpha1.Allocation) error {
+	if in.Annotations[annotationEndedAlone] == "" || !hasShareRecord(alloc) || in.Annotations[annotationReleasedByFailure] == string(alloc.UID) {
+		return nil
+	}
+	return p.setMeta(in, func(n *v1alpha1.Instance) {
+		if n.Annotations == nil {
+			n.Annotations = map[string]string{}
+		}
+		n.Annotations[annotationReleasedByFailure] = string(alloc.UID)
+	})
 }
 
 // owesRelease reports whether an ended Instance's Allocation must be released for it (releaseRequired), unless the
@@ -389,20 +421,8 @@ func (p *pass) neverBack(a *v1alpha1.Allocation) bool {
 // policy the Allocation was created with. The cause is the deployments' one cause when they agree (a job's end, a
 // deletion of them all), else each deployment's by name, the creator first.
 func (p *pass) releaseEmptyShared(a *v1alpha1.Allocation, sv *shareView) (bool, string, error) {
-	type member struct {
-		name string
-		a    *v1alpha1.Allocation
-		v    fateView
-	}
 	base := p.retentionView(a)
-	members := []member{{name: p.key.Name, a: a, v: base}}
-	for _, name := range orderedKeys(sv.mds) {
-		md := sv.mds[name]
-		c := *a
-		c.Spec.RetentionPolicy = nil
-		if md != nil {
-			c.Spec.RetentionPolicy = md.Spec.RetentionPolicy
-		}
+	members := p.sharedMembers(a, sv, base, func(md *v1alpha1.ModelDeployment) fateView {
 		v := base
 		v.deleted = md == nil || !md.DeletionTimestamp.IsZero()
 		v.heldByKeptWarm = false
@@ -413,8 +433,8 @@ func (p *pass) releaseEmptyShared(a *v1alpha1.Allocation, sv *shareView) (bool, 
 			need := warmLeaseNeed(pv, md)
 			v.unusableNeed = &need
 		}
-		members = append(members, member{name: name, a: &c, v: v})
-	}
+		return v
+	})
 	var idle *time.Time
 	all := true
 	var named []string
@@ -448,6 +468,31 @@ func (p *pass) releaseEmptyShared(a *v1alpha1.Allocation, sv *shareView) (bool, 
 		}
 	}
 	return true, strings.Join(named, "; "), nil
+}
+
+// sharedMember is one deployment of an Allocation with a share record as retention decides for it (releaseEmptyShared):
+// its name, the Allocation with that deployment's retention policy, and its view.
+type sharedMember struct {
+	name string
+	a    *v1alpha1.Allocation
+	v    fateView
+}
+
+// sharedMembers are an Allocation's deployments, as the pass read them with its share record (sv), each with its own
+// retention: this deployment first, by own, then every other one by name, its policy in a copy of the Allocation and its
+// view given by viewOf (nil for one that is gone). releaseEmptyShared and an Operation's plan (planFate) read them so.
+func (p *pass) sharedMembers(a *v1alpha1.Allocation, sv *shareView, own fateView, viewOf func(*v1alpha1.ModelDeployment) fateView) []sharedMember {
+	members := []sharedMember{{name: p.key.Name, a: a, v: own}}
+	for _, name := range orderedKeys(sv.mds) {
+		md := sv.mds[name]
+		c := *a
+		c.Spec.RetentionPolicy = nil
+		if md != nil {
+			c.Spec.RetentionPolicy = md.Spec.RetentionPolicy
+		}
+		members = append(members, sharedMember{name: name, a: &c, v: viewOf(md)})
+	}
+	return members
 }
 
 // memberEndTime is another deployment's end time for its retention: its recorded end while one is recorded, else

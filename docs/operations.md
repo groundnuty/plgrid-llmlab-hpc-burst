@@ -698,6 +698,10 @@ hbk patch modeldeployment <name> --type=merge -p '{"spec":{"resources":{"cpusPer
   - when the Provider hosting one of its Instances stops fitting while another still fits, the deployment gets a `HostShareNarrowed` event naming the Provider and both values, and its next Allocations go to the one that fits;
   - when none fits, it is `Degraded` `SpecUnsupported` at once, naming the values, while its running Allocations keep serving until they drain. It gets no new Allocation, replacements included, until you lower `spec.resources` or a profile is raised again. Fix it before the next handover is due.
 
+### Sharing a GPU (beta)
+
+Deployments that declare a GPU share, `spec.share`, and name each other in its `with` place their Instances on one Allocation's GPU before its job starts, each engine capped at its share ([HBEP-259](../hbep/0259-shared-allocations/README.md), phase 1). Sharing is opt-in per deployment, so not declaring `spec.share` is the off switch: a deployment without it runs alone on whole GPUs, exactly as before.
+
 ### The bulk path (beta)
 
 On one frp session a large non-streamed reply holds an Instance's token streams back for about frp's 6 MiB stream window over the path rate: spike S15 measured a gap p99 of 137 ms in `direct` mode and 206 ms in `host-dialed` mode, against 52 ms. The bulk path gives each Instance's non-streamed replies a tunnel of their own ([HBEP-6](../hbep/0006-instance-reachability/README.md), The bulk path; [issue 448](https://github.com/groundnuty/plgrid-llmlab-hpc-burst/issues/448)). It is off unless you ask for it, and works in `direct` and `host-dialed` mode only.

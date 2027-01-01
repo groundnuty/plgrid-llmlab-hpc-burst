@@ -6,7 +6,9 @@ package lifecycle
 // with a share"). Nothing in this build writes a claim, so each row seeds its Allocation's share record by hand, as JSON
 // written here with every field under the annotation's literal key (shKey), once its Instance exists and before its
 // agent first reports (rig.onAgent): never through the codec or the code under test. The claims of the co-tenants name
-// deployments that don't exist and Instances that are never created; nothing in this build removes such a claim.
+// deployments that exist and want an Instance, but are never placed (their one Provider doesn't exist), and Instances
+// that are never created: the every-pass cleanup keeps a claim whose deployment wants its Instance (HBEP-259, phase 1,
+// An entry goes).
 //
 // Every expected value is written out. The rig's agent registers one GPU, index 0, of 97,871 MiB (afake.NewAgent). The
 // fixture's share is 24 GiB, 24,576 MiB, so its cap is 24,576 ÷ 97,871 = 0.251106..., which is 0.2511 rounded down to
@@ -37,10 +39,13 @@ func svClaim(md, inst string, gpu int, gpuMemory string) string {
 }
 
 // svCoTenants is the fixture's record for the Instance named inst of deployment "md": its own claim of 24Gi on GPU 0,
-// a co-tenant's of 24Gi on GPU 0, and a third deployment's of 40Gi on GPU 1. Its device's co-tenancy is 2; the record
-// holds 3 claims.
+// a co-tenant's of 24Gi on GPU 0, and a third deployment's of 40Gi on GPU 1, the co-tenants' claims confirmed (an
+// unconfirmed claim on a started job is dead, and no co-tenant: HBEP-259, phase 1, The throughput gate, as amended
+// 2026-12-31). Its device's co-tenancy is 2; the record holds 3 claims.
 func svCoTenants(inst string) string {
-	return shRecord(svClaim("md", inst, 0, "24Gi"), svClaim("md-b", "md-b-0001", 0, "24Gi"), svClaim("md-c", "md-c-0001", 1, "40Gi"))
+	confirmed := func(claim, uid string) string { return strings.TrimSuffix(claim, "}") + `,"uid":"` + uid + `"}` }
+	return shRecord(svClaim("md", inst, 0, "24Gi"), confirmed(svClaim("md-b", "md-b-0001", 0, "24Gi"), "uid-md-b-0001"),
+		confirmed(svClaim("md-c", "md-c-0001", 1, "40Gi"), "uid-md-c-0001"))
 }
 
 // svSeed seeds the share record record(inst) on the Allocation of each new agent, inst being the deployment's Instance
@@ -57,6 +62,7 @@ func svSeed(rg *rig, record func(inst string) string) {
 		if inst == "" {
 			rg.t.Fatalf("no Instance of md on Allocation %s when its agent starts: the claim can't name it", ra.alloc)
 		}
+		svCoTenantDeployments(rg)
 		var a v1alpha1.Allocation
 		if err := rg.c.Get(rg.ctx, client.ObjectKey{Namespace: rigNS, Name: ra.alloc}, &a); err != nil {
 			rg.t.Fatal(err)
@@ -68,6 +74,21 @@ func svSeed(rg *rig, record func(inst string) string) {
 		if err := rg.c.Update(rg.ctx, &a); err != nil {
 			rg.t.Fatal(err)
 		}
+	}
+}
+
+// svCoTenantDeployments creates md-b and md-c, the deployments the co-tenants' claims name (svCoTenants), once: each
+// wants an Instance, and its one Provider doesn't exist, so it is never placed.
+func svCoTenantDeployments(rg *rig) {
+	rg.t.Helper()
+	for _, name := range []string{"md-b", "md-c"} {
+		var md v1alpha1.ModelDeployment
+		if err := rg.c.Get(rg.ctx, client.ObjectKey{Namespace: rigNS, Name: name}, &md); err == nil {
+			continue
+		}
+		co := mdSpec(name)
+		co.Spec.Providers.Names = []string{"example-absent-provider"}
+		rg.create(co)
 	}
 }
 

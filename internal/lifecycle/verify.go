@@ -109,9 +109,19 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 			return nil
 		}
 		// A listed Instance's warm-up ran at its share, at most, and is judged, and keyed by the gate, at it (warmUpShare;
-		// HBEP-259, phase 1, The agent: Several Instances): the qualification above judged its full targetSessions.
+		// HBEP-259, phase 1, The agent: Several Instances): the qualification above judged its full targetSessions. The
+		// share is the one its verification record keeps, the one the Backend sent (warmUpSessions).
 		warm := sh
-		warm.targetSessions = warmUpShare(sh.targetSessions, alloc)
+		if shareable(alloc) {
+			d, found, err := p.r.readVerification(p.ctx, in.Namespace, in.Status.VerificationRecord)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return nil // the record its Verified condition names is read again by a later pass
+			}
+			warm.targetSessions = warmUpSessions(d, sh.targetSessions, alloc)
+		}
 		state, msg, tp := judgeWarmUp(c.WarmUp, warm.targetSessions)
 		switch state {
 		case warmUpFailed:
@@ -342,6 +352,16 @@ func (p *pass) verified(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, v *ag
 		var wait bool
 		if data, wait, err = p.shareVerification(in, alloc, data, v); err != nil || wait {
 			return err
+		}
+		// The warm-up this verification's Instance asks and is judged at, kept with it (warmUpSessions), and its device's
+		// co-tenancy, which the gate keys it at (keyShare).
+		if shareable(alloc) {
+			data.WarmUpSessions = warmUpShare(sh.targetSessions, alloc)
+			if s, found, err := shareOf(in, alloc); err != nil {
+				return err
+			} else if found {
+				data.CoTenancy = s.coTenancy
+			}
 		}
 		data.Instance, data.DeploymentID, data.Generation = in.Name, string(in.Spec.DeploymentID), gen
 		data.Restart = restartKind(in)

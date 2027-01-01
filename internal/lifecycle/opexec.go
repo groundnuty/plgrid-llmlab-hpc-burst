@@ -926,13 +926,15 @@ func (p *pass) committedReleaseCause(a *v1alpha1.Allocation) (string, bool) {
 
 // failureOn returns the reason, and the Instance's name, of an Instance on the named Allocation of that UID (onNamed;
 // a joined Instance only when its mark names that UID, so one of an earlier Allocation of the name isn't named once the
-// Allocation is gone: HBEP-259, phase 1, The joined mark) that ended with a failure (releaseRequired).
+// Allocation is gone: HBEP-259, phase 1, The joined mark) that ended with a failure (releaseRequired): one that owes its
+// release, or a marked one whose owed release of that Allocation was made (annotationReleasedByFailure, its UID), which
+// owes nothing once the Allocation is gone (HBEP-259, phase 1, The failure that released it).
 func (p *pass) failureOn(alloc string, uid types.UID) (reason, instance string, ok bool) {
 	for _, in := range p.insts {
 		if u := joinedOf(in); u != "" && u != uid {
 			continue
 		}
-		if p.onNamed(in, alloc) && p.owesRelease(in, p.allocNamed(alloc)) {
+		if p.onNamed(in, alloc) && (p.owesRelease(in, p.allocNamed(alloc)) || (uid != "" && types.UID(in.Annotations[annotationReleasedByFailure]) == uid)) {
 			return in.Status.EndReason, in.Name, true
 		}
 	}

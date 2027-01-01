@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/groundnuty/plgrid-llmlab-hpc-burst/api/v1alpha1"
@@ -262,7 +263,9 @@ func (p *pass) outcomes(op *v1alpha1.Operation, failed map[types.UID]error, dele
 			if done {
 				o.State = v1alpha1.TargetStateDone
 				if t.Kind == v1alpha1.TargetKindAllocation && releasingEffect(t.Effect) {
-					o.Message = p.releasedByMessage(t, was)
+					if o.Message, err = p.releasedByMessage(t, was); err != nil {
+						return nil, err
+					}
 				}
 			} else if reason, msg, bad, err = p.targetFailure(t, failed[t.UID], deleting); err != nil {
 				return nil, err
@@ -285,15 +288,43 @@ func (p *pass) outcomes(op *v1alpha1.Operation, failed map[types.UID]error, dele
 // Instance on it ended with a failure reason: a gate miss, RestartLoop, an Allocation failed or lost), the report names
 // that failure, and never says the Operation released it (HBEP-10, The report, as amended by the science agent's ruling on
 // #664, 17 Nov 2026). Once said, it is kept while the Instance's tombstone goes. It is empty when the Operation, or the
-// controller's own scale-down or retention, released it.
-func (p *pass) releasedByMessage(t v1alpha1.CommittedTarget, was *v1alpha1.TargetOutcome) string {
-	if reason, instance, ok := p.failureOn(t.Name, t.UID); ok {
-		return eventNote(fmt.Sprintf("released by %s: Instance %s failed, and its failure released the Allocation before the Operation did, so the release cause is the failure's", reason, instance))
+// controller's own scale-down or retention, released it. For a deployment that declares a share, the failure may be
+// another deployment's: a co-tenant's marked Instance whose owed release of the shared Allocation was made, which
+// carries released-by-failure, the Allocation's UID (HBEP-259, phase 1, The failure that released it; failureElsewhere).
+func (p *pass) releasedByMessage(t v1alpha1.CommittedTarget, was *v1alpha1.TargetOutcome) (string, error) {
+	reason, instance, ok := p.failureOn(t.Name, t.UID)
+	if !ok && p.declaresShare() {
+		var err error
+		if reason, instance, ok, err = p.failureElsewhere(t.Name, t.UID); err != nil {
+			return "", err
+		}
+	}
+	if ok {
+		return eventNote(fmt.Sprintf("released by %s: Instance %s failed, and its failure released the Allocation before the Operation did, so the release cause is the failure's", reason, instance)), nil
 	}
 	if was != nil && strings.HasPrefix(was.Message, "released by ") {
-		return was.Message // said while it was going (failedAllocationMessage), kept once it is gone
+		return was.Message, nil // said while it was going (failedAllocationMessage), kept once it is gone
 	}
-	return ""
+	return "", nil
+}
+
+// failureElsewhere is failureOn for another deployment's Instance: one on the named Allocation that carries
+// released-by-failure with that UID (annotationReleasedByFailure), read from the namespace's Instances.
+func (p *pass) failureElsewhere(alloc string, uid types.UID) (reason, instance string, ok bool, err error) {
+	if uid == "" {
+		return "", "", false, nil
+	}
+	var il v1alpha1.InstanceList
+	if err := p.r.Reader.List(p.ctx, &il, client.InNamespace(p.key.Namespace)); err != nil {
+		return "", "", false, fmt.Errorf("list the Instances that may have released Allocation %s: %w", alloc, err)
+	}
+	for i := range il.Items {
+		in := &il.Items[i]
+		if in.Spec.AllocationRef.Name == alloc && types.UID(in.Annotations[annotationReleasedByFailure]) == uid {
+			return in.Status.EndReason, in.Name, true, nil
+		}
+	}
+	return "", "", false, nil
 }
 
 // failedAllocationMessage is the message of a releasing Allocation target whose job failed or was lost, and that is not gone
