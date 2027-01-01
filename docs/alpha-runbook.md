@@ -234,7 +234,7 @@ Alpha's host runs the stack rows in `host-dialed` mode, because compute nodes ca
 
 ## Running a row from a prebuilt set
 
-A row that runs the stack (`alpha-*`, `beta-*` and `tunnel-hour-*`, less the pre-staging rows) builds its test binary, the three host binaries, the agent and frpc builds, Envoy's builds for the router rows and the test shim for the bulk row before it takes the slot: on 1 Jan 2027 one such build needed about 2.3 GB of scratch, where the set it makes is about 415 MB. On a host without the room, build the set on another host and run the row from the copy.
+A row that runs the stack (`alpha-*`, `beta-*` and `tunnel-hour-*`, less the pre-staging rows) builds its test binary, the three host binaries, the agent and frpc builds, Envoy's builds for the router rows and the test shim for the bulk row before it takes the slot, which takes gigabytes of scratch (Go's build cache as well as the binaries); a run from a prebuilt set needs only the set's own room. On a host without the room for the build, build the set on another host and run the row from the copy.
 
 1. **Build the set** on a host of the running host's kind, with the same OS, architecture and C library, since the host binaries and the test binary run there. Use a clean checkout of the commit to run, and a network that reaches the frp and Envoy releases. Any change in the checkout, an untracked file too, is refused with exit 3, since the set names the commit and an untracked source file would be built in:
 
