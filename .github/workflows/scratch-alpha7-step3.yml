@@ -1,0 +1,259 @@
+# DO NOT MERGE: a throwaway for #145. It runs v0.1.0-alpha.7's release step 3 logic at the freeze commit
+# (HBEP-15, Releases, How it's made, step 3, with the upgrade leg of its 2026-12-30 rider; the science agent's
+# ruling on #145, comment 8283381712, item 5, Q9).
+#
+# From a checkout of the freeze (not this pull request's merge ref), it
+#   1. builds the draft archive and its SHA256SUMS with hack/release-archive.sh, and keeps both as an artifact,
+#      for the local pre-tag run that the ruling has run "from that throwaway's archive";
+#   2. downloads v0.1.0-alpha.6's published archive and SHA256SUMS from the public release URLs (no token), unpacks
+#      them with hack/release-unpack.sh as CI's upgrade-from-release job does, and removes alpha.6's tarball;
+#   3. runs ONE hack/rehearsal.sh invocation from the draft archive, with the combined REHEARSAL_RUN: step 3's
+#      three modes (the script's default set, as alpha.6's step 3 ran them) plus TestUpgradeFromTheLatestRelease.
+# It prints the disk use on / before, at the sampled peak, and after, as information. It uploads no log.
+name: scratch-alpha7-step3
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/scratch-alpha7-step3.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-alpha7-step3-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # As in ci.yml: the pinned Go only, and the module's origin when the proxy fails.
+  GOTOOLCHAIN: local
+  GOPROXY: "https://proxy.golang.org|direct"
+  FREEZE: 128a18b8344c8bf2bc695a4d86e0e8902b286578
+  PREV_TAG: v0.1.0-alpha.6
+  # The local run's own paths (step3-command.md), here on the runner's /.
+  RUN_DIR: /tmp/s3l-run
+
+defaults:
+  run:
+    # bash with -e and -o pipefail, so that a failing command in front of "| tee" fails.
+    shell: bash
+
+jobs:
+  step3:
+    name: alpha.7 step 3 logic at the freeze
+    runs-on: ubuntu-24.04
+    # A from-scratch archive build (release.yml allows 60 minutes), the test's compile, and a run whose
+    # -test.timeout is 30 minutes.
+    timeout-minutes: 100
+    steps:
+      # The whole history, so that Go finds alpha.6's tag as the pseudo-version's base, as release.yml checks out.
+      - name: Check out the freeze commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.FREEZE }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The checkout is the freeze, and clean
+        run: |
+          head=$(git rev-parse HEAD)
+          echo "HEAD $head"
+          [ "$head" = "$FREEZE" ] || { echo "::error::the checkout is $head, not the freeze $FREEZE"; exit 1; }
+          [ -z "$(git status --porcelain)" ] || { echo "::error::the checkout is not clean"; exit 1; }
+          git describe --tags --always
+
+      - name: Read the Go version from go.mod
+        id: goversion
+        run: |
+          version=$(bash hack/fetch-go.sh --version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cached Go archive
+        id: goarchive
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-download
+          key: go-toolchain-${{ steps.goversion.outputs.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('hack/fetch-go.sh', 'hack/go-pins.txt') }}
+
+      - name: Install the pinned Go toolchain
+        run: |
+          bash hack/fetch-go.sh "$RUNNER_TEMP/go-download" "$RUNNER_TEMP/go-toolchain"
+          echo "$RUNNER_TEMP/go-toolchain/go/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$RUNNER_TEMP/go-toolchain/go" >> "$GITHUB_ENV"
+
+      - name: Check the Go on PATH is the pinned toolchain
+        id: gocheck
+        run: bash hack/fetch-go.sh --check "$RUNNER_TEMP/go-toolchain"
+
+      - name: Download and verify the Go modules
+        run: bash hack/go-mod-download.sh
+
+      # As ci.yml's rehearsal job: the fake login node and the ssh dial-home run OpenSSH's sshd as this user.
+      - name: Provide OpenSSH's sshd for the login node
+        run: |
+          if ! test -x /usr/sbin/sshd; then
+            printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d > /dev/null
+            sudo chmod 755 /usr/sbin/policy-rc.d
+            sudo apt-get update -q
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q openssh-server
+            sudo rm -f /usr/sbin/policy-rc.d
+          fi
+          sudo systemctl disable --now ssh.socket ssh.service 2> /dev/null || true
+          /usr/sbin/sshd -V 2>&1 | head -1
+          echo "HPCBURST_SSHD=/usr/sbin/sshd" >> "$GITHUB_ENV"
+
+      # As ci.yml's rehearsal job: hack/rehearsal.sh runs the test in a systemd user scope it can stop.
+      - name: Start a systemd user manager for this user
+        run: |
+          if ! dpkg -s dbus-user-session > /dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q dbus-user-session
+          fi
+          sudo loginctl enable-linger "$(id -un)"
+          rt="/run/user/$(id -u)"
+          timeout 60 sh -c "until test -S '$rt/systemd/private' && test -S '$rt/bus'; do sleep 1; done"
+          echo "XDG_RUNTIME_DIR=$rt" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$rt/bus" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" systemd-run --user --scope -q true
+
+      - name: Disk before the archive build
+        run: |
+          df -B1M / | sed 's/^/disk(MiB) before the archive build: /'
+          echo "GOCACHE $(go env GOCACHE): $(du -sb "$(go env GOCACHE)" 2> /dev/null | cut -f1) bytes"
+
+      # Outside the checkout: a file in it would make the tree dirty, and every binary +dirty.
+      - name: Build the draft archive with hack/release-archive.sh
+        run: |
+          bash hack/release-archive.sh "$RUNNER_TEMP/release"
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP"/release/hpcburst-*-linux-amd64.tar.gz)
+          [ "${#archives[@]}" -eq 1 ] || { echo "::error::expected one archive, found ${#archives[@]}"; exit 1; }
+          echo "DRAFT=${archives[0]}" >> "$GITHUB_ENV"
+          echo "draft archive: $(basename "${archives[0]}"), $(stat -c %s "${archives[0]}") bytes, sha256 $(sha256sum "${archives[0]}" | cut -d' ' -f1)"
+          echo "SHA256SUMS: $(wc -l < "$RUNNER_TEMP/release/SHA256SUMS") lines; its first line:"
+          head -1 "$RUNNER_TEMP/release/SHA256SUMS"
+          df -B1M / | sed 's/^/disk(MiB) after the archive build: /'
+          echo "GOCACHE after the archive build: $(du -sb "$(go env GOCACHE)" 2> /dev/null | cut -f1) bytes"
+
+      # The archive and its SHA256SUMS, nothing else: the local pre-tag run's <draft archive>.
+      - name: Keep the draft archive for the local pre-tag run
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: alpha7-step3-draft-archive
+          path: |
+            ${{ runner.temp }}/release/hpcburst-*-linux-amd64.tar.gz
+            ${{ runner.temp }}/release/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: alpha.6 unpacked, then the one hack/rehearsal.sh invocation from the draft archive
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          run="$RUN_DIR"
+          [ ! -e "$run" ] || { echo "::error::$run exists already; the run needs fresh directories"; exit 1; }
+          mkdir -p "$run/prev-dl" "$run/tmp"
+          log="$RUNNER_TEMP/rehearsal.log"
+          samples="$RUNNER_TEMP/disk-samples.txt"
+          gocache=$(go env GOCACHE)
+          avail() { df -B1 --output=avail / | tail -1 | tr -d ' '; }
+
+          # ---- the disk baseline, and a sampler every 2 s: free bytes on /, and the bytes under RUN_DIR
+          # (alpha.6's download and unpack, REHEARSAL_OUT and the test's TMPDIR, which takes its scratch and
+          # go test -c's work directory). RUN_DIR is what lands on the VM's / in the local run.
+          base=$(avail)
+          gc0=$(du -sb "$gocache" 2> /dev/null | cut -f1)
+          ( while :; do printf '%s %s %s\n' "$(date -u +%H:%M:%S)" "$(avail)" "$(du -sb "$run" 2> /dev/null | cut -f1)"; sleep 2; done ) > "$samples" &
+          spid=$!
+          trap 'kill "$spid" 2> /dev/null || true' EXIT
+
+          # ---- alpha.6's published archive, checked against its SHA256SUMS by the unpack, then its tarball removed
+          url="https://github.com/$REPO/releases/download/$PREV_TAG"
+          curl -fsSL --retry 3 -o "$run/prev-dl/hpcburst-$PREV_TAG-linux-amd64.tar.gz" "$url/hpcburst-$PREV_TAG-linux-amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$run/prev-dl/SHA256SUMS" "$url/SHA256SUMS"
+          test -s "$run/prev-dl/SHA256SUMS" && test -s "$run/prev-dl/hpcburst-$PREV_TAG-linux-amd64.tar.gz"
+          bash hack/release-unpack.sh "$run/prev-dl/hpcburst-$PREV_TAG-linux-amd64.tar.gz" "$run/prev" "$run/prev/frp"
+          rm "$run/prev-dl/hpcburst-$PREV_TAG-linux-amd64.tar.gz"
+          unpacked=$(avail)
+
+          # ---- the one invocation, with the local run's env (step3-command.md)
+          start=$(date -u +%H:%M:%S)
+          rc=0
+          env -u HPCBURST_BIN_DIR -u HPCBURST_FRP_DIR -u REHEARSAL_PREBUILT -u GOTMPDIR \
+            TMPDIR="$run/tmp" \
+            REHEARSAL_ARCHIVE="$DRAFT" \
+            REHEARSAL_OUT="$run/out" \
+            HPCBURST_PREV_RELEASE_DIR="$run/prev" \
+            HPCBURST_PREV_RELEASE_TAG="$PREV_TAG" \
+            REHEARSAL_RUN='^(TestRehearsal(Direct|SSH|HostDialed)|TestUpgradeFromTheLatestRelease)$' \
+            REHEARSAL_TIMEOUT=30m \
+            bash hack/rehearsal.sh 2>&1 | tee "$log" || rc=$?
+          finish=$(date -u +%H:%M:%S)
+          sleep 3
+          kill "$spid" 2> /dev/null || true
+          wait "$spid" 2> /dev/null || true
+          trap - EXIT
+          after=$(avail)
+          gc1=$(du -sb "$gocache" 2> /dev/null | cut -f1)
+
+          # ---- the verdict: exit 0 is not a pass (rehearsal.sh exits 0 on a skip, or a regex matching nothing)
+          ok=1
+          [ "$rc" -eq 0 ] || { echo "::error::hack/rehearsal.sh exited $rc"; ok=0; }
+          for t in TestRehearsalHostDialed TestRehearsalDirect TestRehearsalSSH TestUpgradeFromTheLatestRelease; do
+            grep -qE "^--- PASS: $t " "$log" || { echo "::error::$t did not pass"; ok=0; }
+          done
+          if grep -qE '^\s*--- SKIP' "$log"; then echo "::error::a test skipped: a skip is not a pass"; ok=0; fi
+          grep -qF "running the binaries of $DRAFT in $run/out" "$log" || { echo "::error::no archive-mode line"; ok=0; }
+          ver=$(basename "$DRAFT"); ver=${ver#hpcburst-}; ver=${ver%-linux-amd64.tar.gz}
+          grep -F "upgrading from $PREV_TAG ($run/prev) to this build, $ver ($run/out)" "$log" > /dev/null ||
+            { echo "::error::the leg's line does not name $PREV_TAG and the draft's version $ver"; ok=0; }
+
+          # ---- the disk figures (information: the runner's disk is not the VM's)
+          mib() { if [ -n "${1:-}" ]; then echo $(( $1 / 1048576 )); else echo "?"; fi; }
+          minline=$(sort -k2,2n "$samples" | awk 'NF >= 2 { print; exit }')
+          mintime=${minline%% *}
+          minfree=$(echo "$minline" | awk '{ print $2 }')
+          maxline=$(sort -k3,3n "$samples" | awk 'NF >= 3 { l = $0 } END { print l }')
+          maxtime=${maxline%% *}
+          maxrun=$(echo "$maxline" | awk '{ print $3 }')
+          peak=; [ -z "$minfree" ] || peak=$(( base - minfree ))
+          gcgrow=; [ -z "$gc0" ] || [ -z "$gc1" ] || gcgrow=$(( gc1 - gc0 ))
+          draftbytes=$(( $(stat -c %s "$DRAFT") + $(stat -c %s "$(dirname "$DRAFT")/SHA256SUMS") ))
+          {
+            echo "### alpha.7 step 3 logic at the freeze: $([ "$ok" = 1 ] && echo PASS || echo FAIL) (rehearsal.sh exit $rc)"
+            echo "the one invocation ran $start to $finish UTC; draft archive $(basename "$DRAFT") ($(stat -c %s "$DRAFT") bytes)"
+            echo '```'
+            grep -E '^\s*--- (PASS|FAIL|SKIP)' "$log" || echo "no result line: the run did not finish"
+            echo '```'
+            echo "#### disk on the runner's / (MiB; information)"
+            echo '```'
+            echo "free before alpha.6's download (the baseline):       $(mib "$base")"
+            echo "free after alpha.6's unpack and tarball removal:     $(mib "$unpacked")"
+            echo "free at the sampled minimum (${mintime:-?}):              $(mib "$minfree")"
+            echo "free after the invocation:                           $(mib "$after")"
+            echo "peak use above the baseline, all of /:               $(mib "$peak")"
+            echo "  of which GOCACHE growth (go test -c; /home on the VM): $(mib "$gcgrow")"
+            echo "peak bytes under RUN_DIR (${maxtime:-?}):                 $(mib "$maxrun")"
+            echo "the draft archive + SHA256SUMS (outside RUN_DIR):    $(mib "$draftbytes")"
+            echo "samples: $(wc -l < "$samples"), every 2 s"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "at the end, under RUN_DIR (bytes):"
+          du -sb "$run/prev-dl" "$run/prev" "$run/out" "$run/tmp" 2> /dev/null || true
+          echo "the sampler's 8 highest RUN_DIR readings (time, free bytes on /, bytes under RUN_DIR):"
+          sort -k3,3n "$samples" | tail -8
+
+          # ---- the lines the report quotes
+          echo "---- key lines"
+          grep -E '^(ok |unpacked |HPCBURST_(BIN|FRP)_DIR=|running the binaries|the test runs in|--- |PASS$|FAIL$|the rehearsal.s tests took|FINDING|rehearsal: |rehearsal.sh: )|upgrading from|hpcburst upgrade --to|hpcburst restore --backup|hpcburst up after the restore:|after the (upgrade|rollback): [0-9]+ of' "$log" | cut -c1-300 || true
+
+          # ---- a short failure dump (no log is uploaded from a public run)
+          if [ "$ok" != 1 ]; then
+            echo "---- failure dump: the failing lines"
+            grep -nE -- '--- FAIL|_test\.go:[0-9]+: .*(fail|FAIL|want|refus|error|Error|not )' "$log" | cut -c1-400 | tail -40 || true
+            echo "---- the log's last 40 lines"
+            tail -40 "$log" | cut -c1-400
+            df -B1M /
+            exit 1
+          fi
