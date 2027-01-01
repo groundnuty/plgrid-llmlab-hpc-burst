@@ -406,20 +406,8 @@ func (m *sharedMember) Record(context.Context) modelcheck.RecordObs {
 	return modelcheck.RecordOf(rec.Data.Raw)
 }
 
-// KVCacheTokens is the Instance's status.kvCacheTokens, waited for up to modelKVWait.
-func (m *sharedMember) KVCacheTokens(context.Context) *int64 {
-	r := m.r
-	deadline, _ := stack.BoundedDeadline(r.t, modelKVWait)
-	for {
-		if kv := r.current(m.in).Status.KVCacheTokens; kv != nil {
-			return kv
-		}
-		if !time.Now().Before(deadline) {
-			return nil
-		}
-		time.Sleep(time.Second)
-	}
-}
+// KVCacheTokens is the Instance's status.kvCacheTokens, waited for up to modelKVWait (kvCacheTokensOf, the model rows' read).
+func (m *sharedMember) KVCacheTokens(context.Context) *int64 { return m.r.kvCacheTokensOf(m.in) }
 
 // LoggedKV reads the engine's logged KV cache size from its log in its own directory: a listed Instance's engine logs under the Allocation directory's
 // <instance UID>/ (HBEP-259, phase 1, The agent: Its own namespace).

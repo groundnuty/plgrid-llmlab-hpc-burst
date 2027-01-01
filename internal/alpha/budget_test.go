@@ -335,8 +335,17 @@ var liveWaits = map[string]string{
 	"drainTransfer: context.WithTimeout(stack.WaitDeadline)": "the lease",
 	// The model rows (sanomodel_flow_test.go): the requests are bounded by the client's request timeout, and the KV read waits a minute at most for the
 	// Instance's status, all before the drain start, which the lease covers.
-	"KVCacheTokens: stack.BoundedDeadline(modelKVWait)": "the lease",
-	"KVCacheTokens: time.Sleep(time.Second)":            "pacing",
+	"kvCacheTokensOf: stack.BoundedDeadline(modelKVWait)": "the lease",
+	"kvCacheTokensOf: time.Sleep(time.Second)":            "pacing",
+	// The shared-GPU row (sharedgpu_flow_test.go): the members' readiness, their flows, the kill and the victim's return, and the read of its record
+	// for that restart are steps before the drain start, which the lease covers; its two catch-ups and the group's end (endDeployments) are terms.
+	"groupReady: r.waitFor(stack.WaitDeadline)":                           "the lease",
+	"groupReady: r.waitFor(r.readyWait())":                                "the lease",
+	"sharedKill: r.waitFor(r.tm.StartTimeout + 5*time.Minute)":            "the lease",
+	"sharedKill: stack.BoundedDeadline(stack.WaitDeadline)":               "the lease",
+	"sharedKill: time.Sleep(time.Second)":                                 "pacing",
+	"sharedKill: r.syncWatch(stack.KindInstances)":                        "term: stack.CatchUpWorstCase",
+	"SharedGPU: r.syncWatch(stack.KindAllocations | stack.KindInstances)": "term: stack.CatchUpWorstCase",
 	// Row B (now_nooverlap_flows_test.go).
 	"NowNoOverlap: r.syncWatch(stack.KindInstances | stack.KindAllocations | stack.KindDeployments)": "term: stack.CatchUpWorstCase",
 	"nowNoOverlapSteps: r.untilBefore(lead)":                                                         "the lease",
@@ -380,7 +389,7 @@ func waitOf(fset *token.FileSet, fn string, call *ast.CallExpr) string {
 func TestTheLiveStepsWaitOnWhatTheSumsCount(t *testing.T) {
 	fset := token.NewFileSet()
 	found := map[string]int{}
-	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go", "sanomodel_flow_test.go", "opcmd_flow_test.go"} {
+	for _, file := range []string{"steps_live_test.go", "live_flows_test.go", "guard_live_test.go", "now_flows_test.go", "now_nooverlap_flows_test.go", "betarouter_flow_test.go", "betakeeper_flow_test.go", "betabulk_flow_test.go", "bulkshim_live_test.go", "sanomodel_flow_test.go", "opcmd_flow_test.go", "sharedgpu_flow_test.go"} {
 		f, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
 			t.Fatal(err)

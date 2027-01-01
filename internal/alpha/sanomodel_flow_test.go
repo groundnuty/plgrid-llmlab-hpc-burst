@@ -121,11 +121,14 @@ func (b *liveModel) Record(context.Context) modelcheck.RecordObs {
 }
 
 // KVCacheTokens is the Instance's status.kvCacheTokens, waited for up to modelKVWait: it is set once the agent has reported it with the worker's health.
-func (b *liveModel) KVCacheTokens(context.Context) *int64 {
-	r := b.r
+func (b *liveModel) KVCacheTokens(context.Context) *int64 { return b.r.kvCacheTokensOf(b.in) }
+
+// kvCacheTokensOf is an Instance's status.kvCacheTokens, waited for up to modelKVWait; nil when it is still unset then. The model rows and the
+// shared-GPU row's members read it alike (sharedgpu_flow_test.go).
+func (r *liveRun) kvCacheTokensOf(in v1alpha1.Instance) *int64 {
 	deadline, _ := stack.BoundedDeadline(r.t, modelKVWait)
 	for {
-		if kv := r.current(b.in).Status.KVCacheTokens; kv != nil {
+		if kv := r.current(in).Status.KVCacheTokens; kv != nil {
 			return kv
 		}
 		if !time.Now().Before(deadline) {
