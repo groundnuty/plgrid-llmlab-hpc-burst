@@ -887,7 +887,7 @@ A Provider may set `fairShare`, a courtesy cap on a shared cluster: while anothe
 
 On a scarce cluster, where a new job can wait a day or more, a Provider may set `keepOnFailure`: an Instance that fails while its job still runs leaves its Allocation kept for a retry on it, instead of released ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Keep on failure). Absent, a failed Instance's Allocation is released at once.
 
-- **Recommended when bringing up a new model on a new cluster:** a failed first start then keeps its job running, so its engine's log and the node stay there to read, instead of leaving with a released Allocation. An operator found a new model's start failure that way in minutes. Remove it once the model serves.
+- **Recommended when bringing up a new model on a new cluster:** a failed first start then keeps its job running, so its engine's log and the node stay there to read, instead of leaving with a released Allocation. An operator found a new model's start failure that way in minutes. That failed first start also holds the deployment ID ([`CrashLoopHeld`](#crashloopheld)): to try the same spec again, lift the hold with the `hpcburst.groundnuty.github.io/lift-crash-loop-hold=<record>` annotation, and the retry goes on the kept Allocation, within its `idleLimit`, instead of queueing for a new job (an operator's retry took 3 minutes that way, instead of a 35-minute queue). Remove it once the model serves.
 - **Turn it on** on the Provider. `idleLimit` is 1 h and `maxRetries` 1 when unset:
 
   ```
