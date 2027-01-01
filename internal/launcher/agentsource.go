@@ -22,9 +22,12 @@ package launcher
 // commit cannot be told apart, so that comparison is unknown too.
 //
 // What follows. A build whose source differs is degraded, never a problem: the host stays healthy, status exits 0,
-// and up and upgrade warn and go on (the ask: degraded, not unhealthy; warn, not refuse). An unknown source is
-// stated as unknown and changes nothing, as status states an open-files reading it could not make: it says nothing
-// of whether the build is stale.
+// and up and upgrade warn and go on (the ask: degraded, not unhealthy; warn, not refuse). A build with no source,
+// main.version "dev" or another placeholder, or a stamp that cannot be read, is degraded too when this hpcburst
+// carries a version, since its release's builds carry it (the science agent's ruling on #944, option B): the read
+// fails safe, never passing a build it could not read. Beside an hpcburst with no version either, nothing can be
+// compared, and the source is stated as unknown and changes nothing, as status states an open-files reading it
+// could not make. The fix commands give hack/build-agents.sh this hpcburst's version, when it has one.
 //
 // Provenance: new code; the standard library's debug/buildinfo and debug/elf, and internal/version.
 
@@ -243,49 +246,69 @@ func compareSources(agent, host buildSource) string {
 }
 
 // judgeAgentSources sets the Source and SourceVerdict of each agent build of rep that is OK, and rep.Hpcburst and
-// rep.Degraded. It adds no problem: a build from another source is degraded, and one whose source is unknown is
-// stated as unknown.
-func judgeAgentSources(rep *AgentBuilds, dir string) {
-	var host *buildSource
-	var differ []string // each differing source, in the order of rep.Archs
+// rep.Degraded, against host, the running hpcburst's source. It adds no problem. A build from another source is
+// degraded; so is one with no source beside an hpcburst that carries a version (the science agent's ruling on #944,
+// option B), since the builds of that hpcburst's release carry it, and a stamp that cannot be read is no source,
+// never a guess. Beside an hpcburst with no version either, a build with no source is unknown and changes nothing.
+func judgeAgentSources(rep *AgentBuilds, dir string, host buildSource) {
+	rep.hpcburstVersion = host.version
+	var differ, none []string // each differing source, in the order of rep.Archs; the builds with no source
 	by := map[string][]string{}
 	for i := range rep.Archs {
 		a := &rep.Archs[i].Agent
 		if !a.OK {
 			continue
 		}
-		if host == nil {
-			h := hpcburstSource()
-			host = &h
-			rep.Hpcburst = h.String()
-		}
+		rep.Hpcburst = host.String()
 		src := agentSource(filepath.Join(dir, a.Name))
-		a.Source, a.SourceVerdict = src.String(), compareSources(src, *host)
-		if a.SourceVerdict == SourceDiffers {
+		a.Source, a.SourceVerdict = src.String(), compareSources(src, host)
+		switch {
+		case a.SourceVerdict == SourceDiffers:
 			if _, seen := by[a.Source]; !seen {
 				differ = append(differ, a.Source)
 			}
 			by[a.Source] = append(by[a.Source], a.Name)
+		case !src.known() && host.version != "":
+			none = append(none, a.Name)
 		}
 	}
-	if len(differ) == 0 {
-		return
+	var says []string
+	if len(differ) > 0 {
+		parts := make([]string, len(differ))
+		for i, s := range differ {
+			parts[i] = s + " (" + strings.Join(by[s], ", ") + ")"
+		}
+		says = append(says, "agent builds from "+strings.Join(parts, " and ")+", this hpcburst is "+rep.Hpcburst)
 	}
-	parts := make([]string, len(differ))
-	for i, s := range differ {
-		parts[i] = s + " (" + strings.Join(by[s], ", ") + ")"
+	if len(none) > 0 {
+		says = append(says, "agent builds have no source ("+strings.Join(none, ", ")+"); this hpcburst is "+rep.Hpcburst)
 	}
-	rep.Degraded = "agent builds from " + strings.Join(parts, " and ") + ", this hpcburst is " + rep.Hpcburst
+	rep.Degraded = strings.Join(says, "; ")
 }
 
-// buildSourceWarning is up's and upgrade's warning when an agent build's source differs from this hpcburst's: they
-// warn and go on, never refuse. "" when none differs.
+// buildAgentsFix is the command that builds the agent for cpuArch into dir ("" builds every cpuArch), given this
+// hpcburst's version when it carries one, so that the build carries it and status finds it from this hpcburst's
+// source.
+func buildAgentsFix(dir, cpuArch, hpcburstVersion string) string {
+	cmd := "hack/build-agents.sh "
+	if hpcburstVersion != "" {
+		cmd += "--version " + ShellQuote(hpcburstVersion) + " "
+	}
+	cmd += ShellQuote(dir)
+	if cpuArch != "" {
+		cmd += " " + cpuArch
+	}
+	return cmd
+}
+
+// buildSourceWarning is up's and upgrade's warning when the agent builds are degraded (judgeAgentSources): they warn
+// and go on, never refuse. "" when they are not.
 func buildSourceWarning(ab *AgentBuilds) string {
 	if ab == nil || ab.Degraded == "" {
 		return ""
 	}
-	return "warning: " + ab.Degraded + "; the host runs, and its Allocations are staged with those builds: put this release's agent builds in " +
-		ShellQuote(ab.Dir) + " (the release archive's agent-builds/, or hack/build-agents.sh --version <the release's version>), then run hpcburst status"
+	return "warning: " + ab.Degraded + "; the host runs, and its Allocations are staged with those builds: put this hpcburst's agent builds in " +
+		ShellQuote(ab.Dir) + " (the release archive's agent-builds/, or " + buildAgentsFix(ab.Dir, "", ab.hpcburstVersion) + "), then run hpcburst status"
 }
 
 // warnOfBuildSources adds buildSourceWarning, when there is one, to warnings and logs it.

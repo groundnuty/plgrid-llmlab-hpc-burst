@@ -228,8 +228,8 @@ func TestAStaleAgentBuildIsDegradedNotAProblem(t *testing.T) {
 		if err := checkBuildsAtUpAndWarn(context.Background(), s.l, s.st.Ports, up, &log); err != nil || up.AgentBuilds == nil || up.AgentBuilds.Degraded != wantDegraded {
 			t.Fatalf("%v, %+v", err, up.AgentBuilds)
 		}
-		want := "warning: " + wantDegraded + "; the host runs, and its Allocations are staged with those builds: put this release's agent builds in " +
-			ShellQuote(dir) + " (the release archive's agent-builds/, or hack/build-agents.sh --version <the release's version>), then run hpcburst status"
+		want := "warning: " + wantDegraded + "; the host runs, and its Allocations are staged with those builds: put this hpcburst's agent builds in " +
+			ShellQuote(dir) + " (the release archive's agent-builds/, or hack/build-agents.sh --version v0.1.0-alpha.6 " + ShellQuote(dir) + "), then run hpcburst status"
 		if !slices.Equal(up.Warnings, []string{want}) || log.String() != want+"\n" {
 			t.Errorf("warnings %q, log %q; want %q", up.Warnings, log.String(), want)
 		}
@@ -264,20 +264,32 @@ func (s *stampedUpgrade) checkBuilds(context.Context, layout, Ports) (*AgentBuil
 	return s.builds, nil
 }
 
-// Missing build information is unknown, never guessed: an agent build with no version, one with no Go build
-// information at all, and an hpcburst with no version or commit each leave the build OK and its source unknown,
-// with nothing degraded and nothing to warn of.
-func TestAnUnknownSourceIsStatedNotGuessed(t *testing.T) {
+// An agent build with no source (main.version "dev", or no Go build information at all) beside an hpcburst that
+// carries a version is degraded, naming the builds, and up and upgrade warn (the science agent's ruling on #944,
+// option B); the fix names this hpcburst's version. Beside an hpcburst with no version either, nothing is compared:
+// the source is stated as unknown, nothing is degraded and nothing is warned of. Nothing is ever guessed.
+func TestAnAgentBuildWithNoSource(t *testing.T) {
 	const devWhy = `unknown (it carries main.version "dev": built by hack/build-agents.sh without --version)`
-	t.Run("an agent build made without --version", func(t *testing.T) {
+	wantHost := "v0.1.0-alpha.6 (commit " + hostCommit + ")"
+	t.Run("a release hpcburst beside an agent build made without --version: degraded, with the warning", func(t *testing.T) {
 		releaseHpcburst(t, "v0.1.0-alpha.6")
-		rep := checkAgentBuilds(1, both, buildsIn(t, stampedBuilds(t, "", "v0.1.0-alpha.6")), testPin)
+		dir := buildsIn(t, stampedBuilds(t, "", "v0.1.0-alpha.6"))
+		rep := checkAgentBuilds(1, both, dir, testPin)
 		x := archOf(t, rep, "x86_64").Agent
-		if len(rep.Problems) != 0 || rep.Degraded != "" || !x.OK || x.Source != devWhy || x.SourceVerdict != SourceUnknown {
-			t.Errorf("problems %+v, degraded %q, x86_64 %+v; want its source %q, not compared", rep.Problems, rep.Degraded, x, devWhy)
+		wantDegraded := "agent builds have no source (hb-agent-x86_64); this hpcburst is " + wantHost
+		if len(rep.Problems) != 0 || rep.Degraded != wantDegraded || !x.OK || x.Source != devWhy || x.SourceVerdict != SourceUnknown {
+			t.Fatalf("problems %+v, degraded %q, x86_64 %+v; want no problem, degraded %q, its source %q, not compared", rep.Problems, rep.Degraded, x, wantDegraded, devWhy)
+		}
+		var warnings []string
+		var log bytes.Buffer
+		warnOfBuildSources(rep, &warnings, &log)
+		want := "warning: " + wantDegraded + "; the host runs, and its Allocations are staged with those builds: put this hpcburst's agent builds in " +
+			ShellQuote(dir) + " (the release archive's agent-builds/, or hack/build-agents.sh --version v0.1.0-alpha.6 " + ShellQuote(dir) + "), then run hpcburst status"
+		if !slices.Equal(warnings, []string{want}) || log.String() != want+"\n" {
+			t.Errorf("warnings %q, log %q; want %q", warnings, log.String(), want)
 		}
 	})
-	t.Run("an agent build with no Go build information", func(t *testing.T) {
+	t.Run("a release hpcburst beside agent builds with no Go build information: degraded", func(t *testing.T) {
 		releaseHpcburst(t, "v0.1.0-alpha.6")
 		rep := checkAgentBuilds(1, both, buildsIn(t, allBuilds), testPin)
 		for _, a := range rep.Archs {
@@ -285,8 +297,30 @@ func TestAnUnknownSourceIsStatedNotGuessed(t *testing.T) {
 				t.Errorf("%s: %+v", a.CPUArch, a.Agent)
 			}
 		}
-		if len(rep.Problems) != 0 || rep.Degraded != "" {
-			t.Errorf("problems %+v, degraded %q", rep.Problems, rep.Degraded)
+		if want := "agent builds have no source (hb-agent-aarch64, hb-agent-x86_64); this hpcburst is " + wantHost; len(rep.Problems) != 0 || rep.Degraded != want {
+			t.Errorf("problems %+v, degraded %q; want none, and %q", rep.Problems, rep.Degraded, want)
+		}
+	})
+	t.Run("a release hpcburst's fix names its version", func(t *testing.T) {
+		releaseHpcburst(t, "v0.1.0-alpha.6")
+		dir := buildsIn(t, map[string][]byte{"hb-agent-x86_64": agentLike(t, "amd64", "v0.1.0-alpha.6"), "frpc-x86_64": frpcX86, "frpc-aarch64": frpcArm})
+		ps := problemOf(t, checkAgentBuilds(1, both, dir, testPin), "aarch64")
+		if want := "hack/build-agents.sh --version v0.1.0-alpha.6 " + ShellQuote(dir) + " aarch64"; len(ps) != 1 || ps[0].Fix != want {
+			t.Errorf("the aarch64 problems %+v, want one with the fix %q", ps, want)
+		}
+	})
+	t.Run("a dev hpcburst beside a dev agent build: unknown, not degraded", func(t *testing.T) {
+		useHpcburstBuild(t, "(devel)")
+		rep := checkAgentBuilds(1, both, buildsIn(t, stampedBuilds(t, "", "")), testPin)
+		for _, a := range rep.Archs {
+			if !a.Agent.OK || a.Agent.Source != devWhy || a.Agent.SourceVerdict != SourceUnknown {
+				t.Errorf("%s: %+v, want its source %q, not compared", a.CPUArch, a.Agent, devWhy)
+			}
+		}
+		var warnings []string
+		warnOfBuildSources(rep, &warnings, nil)
+		if len(rep.Problems) != 0 || rep.Degraded != "" || len(warnings) != 0 {
+			t.Errorf("problems %+v, degraded %q, warnings %q; want none", rep.Problems, rep.Degraded, warnings)
 		}
 	})
 	// Go's placeholder, and the other placeholders, which Go never stamps, are no source on this side either.
@@ -311,8 +345,10 @@ func TestAnUnknownSourceIsStatedNotGuessed(t *testing.T) {
 	}
 }
 
-// The builds hack/build-agents.sh itself makes, for both architectures: with --version the source is that version,
-// without it unknown. The reader follows the script, whatever the agent-like builds above say.
+// The builds hack/build-agents.sh itself makes, cross-built for both architectures, pin the reader to Go's real
+// binary layout: with --version each reads exactly that version, and without it exactly "dev", no source. The read
+// fails safe: the same real build with its main.version symbol renamed, or cut short, is unknown with the reason,
+// never a guess, and beside a release hpcburst a build whose stamp cannot be read is degraded, not passed.
 func TestAgentSourceOfHackBuildAgents(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("hack/build-agents.sh needs a GNU userland")
@@ -329,12 +365,41 @@ func TestAgentSourceOfHackBuildAgents(t *testing.T) {
 			t.Fatalf("hack/build-agents.sh %v: %v\n%s", args, err, out)
 		}
 	}
+	unreadable := map[string][]byte{"frpc-x86_64": frpcX86, "frpc-aarch64": frpcArm}
 	for _, arch := range []string{"x86_64", "aarch64"} {
-		if got := agentSource(filepath.Join(stamped, "hb-agent-"+arch)); got.String() != "v0.1.0-alpha.9" {
-			t.Errorf("hb-agent-%s built with --version v0.1.0-alpha.9: source %q", arch, got)
+		name := "hb-agent-" + arch
+		if got := agentSource(filepath.Join(stamped, name)); got.String() != "v0.1.0-alpha.9" || got.revision != "" || got.modified {
+			t.Errorf("%s built with --version v0.1.0-alpha.9: source %q", name, got)
 		}
-		if got, want := agentSource(filepath.Join(plain, "hb-agent-"+arch)).String(), `unknown (it carries main.version "dev": built by hack/build-agents.sh without --version)`; got != want {
-			t.Errorf("hb-agent-%s built without --version: source %q, want %q", arch, got, want)
+		if got, want := agentSource(filepath.Join(plain, name)).String(), `unknown (it carries main.version "dev": built by hack/build-agents.sh without --version)`; got != want {
+			t.Errorf("%s built without --version: source %q, want %q", name, got, want)
 		}
+		real, err := os.ReadFile(filepath.Join(stamped, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Every "main.version" name in the file renamed: the symbol is no longer found.
+		renamed := bytes.ReplaceAll(real, []byte("main.version\x00"), []byte("main.versioN\x00"))
+		if bytes.Equal(renamed, real) {
+			t.Fatalf("%s holds no main.version name to rename", name)
+		}
+		unreadable[name] = renamed
+		dir := t.TempDir()
+		for file, b := range map[string][]byte{"renamed": renamed, "cut": real[:len(real)/2]} {
+			if err := os.WriteFile(filepath.Join(dir, file), b, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, want := agentSource(filepath.Join(dir, "renamed")).String(), "unknown (its build information names no version or commit, and its main.version cannot be read: it has no main.version symbol)"; got != want {
+			t.Errorf("%s with its main.version symbol renamed: source %q, want %q", name, got, want)
+		}
+		if got := agentSource(filepath.Join(dir, "cut")); got.known() || !strings.HasPrefix(got.String(), "unknown (") {
+			t.Errorf("%s cut short: source %q, want unknown", name, got)
+		}
+	}
+	releaseHpcburst(t, "v0.1.0-alpha.9")
+	rep := checkAgentBuilds(1, both, buildsIn(t, unreadable), testPin)
+	if want := "agent builds have no source (hb-agent-aarch64, hb-agent-x86_64); this hpcburst is v0.1.0-alpha.9 (commit " + hostCommit + ")"; len(rep.Problems) != 0 || rep.Degraded != want {
+		t.Errorf("real builds whose stamp cannot be read, beside a release hpcburst: problems %+v, degraded %q; want none, and %q", rep.Problems, rep.Degraded, want)
 	}
 }
