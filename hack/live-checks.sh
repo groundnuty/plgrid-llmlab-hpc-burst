@@ -760,15 +760,7 @@ check_settings() {
   if [ -n "${S[LIVE_BUILD_LOCK]:-}" ]; then
     case ${S[LIVE_BUILD_LOCK]} in /*) ;; *) say "live-checks: LIVE_BUILD_LOCK must be an absolute path"; bad=1 ;; esac
   fi
-  # A prebuilt set is one alpha row's builds (prepare_alpha): another row would build here after all, with nothing said, and a second row would be
-  # refused by the set's MANIFEST only after the first had run. So both are refused here, before anything is built or asked of a cluster.
-  if [ -n "${S[LIVE_ALPHA_PREBUILT]:-}" ]; then
-    case ${S[LIVE_ALPHA_PREBUILT]} in /*) ;; *) say "live-checks: LIVE_ALPHA_PREBUILT must be an absolute path"; bad=1 ;; esac
-    [ "$#" -eq 1 ] || { say "live-checks: LIVE_ALPHA_PREBUILT is one row's prebuilt set: run that row alone with it"; bad=1; }
-    for name in "$@"; do
-      alpha_row "$name" || { say "live-checks: LIVE_ALPHA_PREBUILT is set, and $name takes no prebuilt set (only the alpha and beta rows that run the stack do); unset it to build"; bad=1; }
-    done
-  fi
+  [ -z "${S[LIVE_ALPHA_PREBUILT]:-}" ] || check_prebuilt_setting "$@" || bad=1
   for name in "$@"; do
     case $name in
       llmlab-smoke|llmlab-min-tokens) need LIVE_LLMLAB_CREDENTIALS && { private_file LIVE_LLMLAB_CREDENTIALS "${S[LIVE_LLMLAB_CREDENTIALS]}" || bad=1; } ;;
@@ -801,6 +793,19 @@ check_settings() {
         [ -z "${FRONTLABEL[$name]:-}" ] || check_front_label || bad=1
         check_owner_go "$name" || bad=1 ;;
     esac
+  done
+  return $bad
+}
+
+# check_prebuilt_setting <name>...: LIVE_ALPHA_PREBUILT, when it is set, for the named rows. A prebuilt set is one alpha row's builds (prepare_alpha):
+# another row would build here after all, with nothing said, and a second row would be refused by the set's MANIFEST only after the first had run.
+# So both are refused here, before anything is built or asked of a cluster; the set itself is checked where the build would be (check_prebuilt).
+check_prebuilt_setting() {
+  local bad=0 name
+  case ${S[LIVE_ALPHA_PREBUILT]} in /*) ;; *) say "live-checks: LIVE_ALPHA_PREBUILT must be an absolute path"; bad=1 ;; esac
+  [ "$#" -eq 1 ] || { say "live-checks: LIVE_ALPHA_PREBUILT is one row's prebuilt set: run that row alone with it"; bad=1; }
+  for name in "$@"; do
+    alpha_row "$name" || { say "live-checks: LIVE_ALPHA_PREBUILT is set, and $name takes no prebuilt set (only the alpha and beta rows that run the stack do); unset it to build"; bad=1; }
   done
   return $bad
 }
