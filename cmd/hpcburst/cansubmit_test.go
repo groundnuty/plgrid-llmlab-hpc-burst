@@ -402,10 +402,10 @@ func (w *csWorld) run() csResult {
 }
 
 // onlyQueueListing is the cluster half of the guard: every call the fake logged is the queue listing, squeue --me
-// --json, and nothing else (no sbatch, scancel, scontrol, sacct, cat or srun).
+// --json=v0.0.42 (the profile's version), and nothing else (no sbatch, scancel, scontrol, sacct, cat or srun).
 func onlyQueueListing(calls []fakeslurm.Call) error {
 	for _, c := range calls {
-		if got := strings.Join(c.Words, " "); got != "squeue --me --json" {
+		if got := strings.Join(c.Words, " "); got != "squeue --me --json=v0.0.42" {
 			return fmt.Errorf("a command other than the queue listing ran: %q", got)
 		}
 	}
@@ -509,7 +509,7 @@ func TestCanSubmitBaseIsSafe(t *testing.T) {
 	if len(r.rep.Reasons) != 0 {
 		t.Errorf("a SAFE verdict with reasons: %v", r.rep.Reasons)
 	}
-	if n := len(w.ran[csMain]); n != 1 || strings.Join(w.ran[csMain][0].Words, " ") != "squeue --me --json" {
+	if n := len(w.ran[csMain]); n != 1 || strings.Join(w.ran[csMain][0].Words, " ") != "squeue --me --json=v0.0.42" {
 		t.Errorf("%d calls on the cluster Provider during the command, want exactly one: the queue listing; a SAFE verdict that read nothing proves nothing", n)
 	}
 	p := r.provider(csMain)
@@ -1139,12 +1139,12 @@ func TestCanSubmitWritesNothing(t *testing.T) {
 		t.Errorf("the API guard let a create through: err %v, writes %d", err, w2.writes)
 	}
 	// And the cluster guard names any command that is not the listing.
-	for _, line := range []string{"sbatch --parsable --wrap=true", "scancel 1001", "sacct --json", "squeue --json", "squeue --me"} {
+	for _, line := range []string{"sbatch --parsable --wrap=true", "scancel 1001", "sacct --json", "squeue --json", "squeue --me", "squeue --me --json"} {
 		if err := onlyQueueListing([]fakeslurm.Call{{Words: strings.Fields(line)}}); err == nil {
 			t.Errorf("the cluster guard accepted %q", line)
 		}
 	}
-	if err := onlyQueueListing([]fakeslurm.Call{{Words: []string{"squeue", "--me", "--json"}}}); err != nil {
+	if err := onlyQueueListing([]fakeslurm.Call{{Words: []string{"squeue", "--me", "--json=v0.0.42"}}}); err != nil {
 		t.Errorf("the cluster guard refused the queue listing: %v", err)
 	}
 }

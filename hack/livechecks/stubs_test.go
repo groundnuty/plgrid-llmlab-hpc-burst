@@ -127,7 +127,7 @@ echo "$id;seedcluster"
 // stubSacct is empty for its first STUB_SACCT_EMPTY calls, as sacct can be
 // right after a job leaves squeue.
 //
-// With --json it answers the history read of #297 (hack/live-checks.sh, settle_real_engine_not_run) from a file: the real
+// With --json, bare or as --json=<v>, it answers the history read of #297 (hack/live-checks.sh, settle_real_engine_not_run) from a file: the real
 // GH200 reply of a job cancelled before it started (installStubs puts it in the state directory) unless STUB_SACCT_JSON
 // names another file. Only the job number in it is the queried job's (the stub's jobs are 7001 and the like, the capture's
 // 4311), which is what the real reply holds for whatever job was asked. STUB_SACCT_JSON_EMPTY=N: nothing for the first N
@@ -136,7 +136,7 @@ echo "$id;seedcluster"
 // Every read is an event ("sacct json", with the number of the read), so that a test can say what it came after.
 const stubSacct = `#!/bin/bash
 case " $* " in
-  *" --json "*)
+  *" --json "*|*" --json="*)
     j=""; prev=""
     for a in "$@"; do [ "$prev" = -j ] && j=$a; prev=$a; done
     k=$(( $(cat "$STUB_STATE/sacct-json-calls" 2>/dev/null || echo 0) + 1 )); echo $k > "$STUB_STATE/sacct-json-calls"

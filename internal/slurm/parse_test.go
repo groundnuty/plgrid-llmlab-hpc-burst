@@ -1097,6 +1097,66 @@ func TestDialectCheck(t *testing.T) {
 	}
 }
 
+// The reply names the version with or without its "data_parser/" prefix: Slurm 23.11 drops the prefix when the
+// command names the version (--json=v0.0.40 answers "v0.0.40"), Slurm 26.05 keeps it (--json=v0.0.42 answers
+// "data_parser/v0.0.42"), and a bare --json answers with it on both (team-lead's read-only check of 1 Jan 2027; HBEP-4,
+// The Slurm dialect). Both forms of the profile's version are read, through parseQueue and parseAccounting alike.
+// Anything else is refused and not interpreted: another version in either form, a version that one of the two only
+// begins (v0.0.4 against v0.0.40, v0.0.400 or v0.0.420 against the profile's), and a doubled or other prefix. Every
+// value is written out by hand.
+func TestDialectCheckReadsTheVersionWithOrWithoutItsPrefix(t *testing.T) {
+	cases := map[string]struct{ accepted, refused []string }{
+		"v0.0.40": {
+			accepted: []string{"v0.0.40", "data_parser/v0.0.40"},
+			refused: []string{"data_parser/v0.0.45", "v0.0.45", "v0.0.4", "data_parser/v0.0.4", "v0.0.400", "data_parser/v0.0.400",
+				"v0.0.42", "data_parser/v0.0.42", "", "data_parser/", "data_parser/data_parser/v0.0.40", "DATA_PARSER/v0.0.40",
+				"parser/v0.0.40", "data_parser/v0.0.40 "},
+		},
+		"v0.0.42": {
+			accepted: []string{"v0.0.42", "data_parser/v0.0.42"},
+			refused: []string{"data_parser/v0.0.45", "v0.0.45", "v0.0.4", "data_parser/v0.0.4", "v0.0.420", "data_parser/v0.0.420",
+				"v0.0.40", "data_parser/v0.0.40", "", "data_parser/", "data_parser/data_parser/v0.0.42", "DATA_PARSER/v0.0.42",
+				"parser/v0.0.42", "data_parser/v0.0.42 "},
+		},
+	}
+	for profile, c := range cases {
+		t.Run(profile, func(t *testing.T) {
+			for _, f := range []struct {
+				name string
+				read func(doc []byte) (string, int, error)
+			}{
+				{"squeue-running.json", func(doc []byte) (string, int, error) {
+					recs, got, err := parseQueue(doc, profile)
+					return got, len(recs), err
+				}},
+				{"sacct-completed.json", func(doc []byte) (string, int, error) {
+					recs, got, err := parseAccounting(doc, profile)
+					return got, len(recs), err
+				}},
+			} {
+				named := func(value string) []byte {
+					return editDoc(t, readTestdata(t, profile, f.name), func(top map[string]any) {
+						top["meta"].(map[string]any)["plugin"].(map[string]any)["data_parser"] = value
+					})
+				}
+				for _, value := range c.accepted {
+					got, n, err := f.read(named(value))
+					if err != nil || n != 1 || got != profile {
+						t.Errorf("%s naming %q for a %s profile: version %q, %d records, error %v; want %s, 1 record, no error",
+							f.name, value, profile, got, n, err, profile)
+					}
+				}
+				for _, value := range c.refused {
+					if _, n, err := f.read(named(value)); !errors.Is(err, provider.ErrDialectMismatch) || n != 0 {
+						t.Errorf("%s naming %q for a %s profile: %d records, error %v; want none and ErrDialectMismatch",
+							f.name, value, profile, n, err)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestDialectCheckReplyWithoutOrWithOtherDataParser(t *testing.T) {
 	for _, edit := range []struct {
 		name string

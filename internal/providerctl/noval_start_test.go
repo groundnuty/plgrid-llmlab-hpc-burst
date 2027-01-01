@@ -75,7 +75,7 @@ func neverStartedJob(t *testing.T) (*slurm.Batch, *recordingRunner, provider.Job
 	if !strings.Contains(string(sacct), `"start": 4294967294`) {
 		t.Fatal("precondition: the fixture's time.start is not the bare NO_VAL 4294967294, so the tests below prove nothing")
 	}
-	r := &recordingRunner{fixtureRunner: fixtureRunner{"squeue --me --json": squeue, "sacct --json -X -D -j 4311": sacct}}
+	r := &recordingRunner{fixtureRunner: fixtureRunner{"squeue --me --json=v0.0.42": squeue, "sacct --json=v0.0.42 -X -D -j 4311": sacct}}
 	profile := provider.Profile{Spec: v1alpha1.PlatformProfileSpec{JSONDataParser: "v0.0.42"}}
 	b := slurm.NewBatch(r, profile, provider.Settings{}, slurm.Options{})
 	job, found, err := b.Observe(context.Background(), "4311")

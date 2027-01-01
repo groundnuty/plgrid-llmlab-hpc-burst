@@ -364,6 +364,8 @@ A ModelDeployment with a managed source (an entry LLMLab serves) gets none of th
 
   `Ready` false with `ReadsFailing` means the Provider's controller has read the platform successfully for none of the last 5 minutes. A stopped Provider controller cannot write that, so the lifecycle controller judges readiness by the age of `status.lastSuccessfulStatusRead`, and a stored `Ready` true can be stale. The Provider's other conditions usually say why reads fail: `CredentialsInvalid` (the credentials file or its key is readable by others, or not yours), `PathUnresolved` (HOME or the staging path is unusable on the login node), `DialectMismatch`, or `DialHomeKeyMissing` (in ssh mode, a dial-home key file is missing on the platform, and nothing is submitted). In `host-dialed` mode, `Ready` false with reason `LoginHostInUse` means that another Provider holds the login host, which the message names, and only one host-dialed Provider runs per login host ([Host-dialed relays](#host-dialed-relays)). For a missing build, see [The agent builds](#the-agent-builds).
 
+  After a Slurm upgrade, `ReadsFailing` whose message names --json=vX with squeue's own error means the cluster no longer carries that plugin: set the profile's `jsonDataParser` to a version that both "squeue --json=list" shows and the framework knows (v0.0.40 or v0.0.42).
+
 ### `ReplacementLate`
 
 - **Means:** a replacement's Allocation had not started by its predecessor's drain start minus the class's start-to-ready time, so it cannot be ready before the drain starts. The message names the Instance and its drain start.
@@ -883,6 +885,7 @@ A Provider may set `fairShare`, a courtesy cap on a shared cluster: while anothe
 
 On a scarce cluster, where a new job can wait a day or more, a Provider may set `keepOnFailure`: an Instance that fails while its job still runs leaves its Allocation kept for a retry on it, instead of released ([HBEP-7](../hbep/0007-lifecycle-controller/README.md), Keep on failure). Absent, a failed Instance's Allocation is released at once.
 
+- **Recommended when bringing up a new model on a new cluster:** a failed first start then keeps its job running, so its engine's log and the node stay there to read, instead of leaving with a released Allocation. An operator found a new model's start failure that way in minutes. Remove it once the model serves.
 - **Turn it on** on the Provider. `idleLimit` is 1 h and `maxRetries` 1 when unset:
 
   ```

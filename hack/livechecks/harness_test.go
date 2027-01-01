@@ -57,7 +57,7 @@ func fixtureFiles() map[string]string {
 		"internal/agent/notes.txt":                   "not embedded\n",
 		"unrelated/unrelated.go":                     "package unrelated\n",
 		"docs/notes.md":                              "notes\n",
-		"profiles/helios.yaml":                       "name: helios\n",
+		"profiles/helios.yaml":                       "name: helios\nspec:\n  jsonDataParser: v0.0.42 # a comment, as the real profile has one\n",
 		"profiles/athena.yaml":                       "name: athena\n",
 		"spikes/s94/job.sh":                          "#!/bin/bash\n",
 		"spikes/s94/README.md":                       "readme\n",

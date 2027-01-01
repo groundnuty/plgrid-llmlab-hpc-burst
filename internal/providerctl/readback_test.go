@@ -134,7 +134,7 @@ func TestReadBackComparesAccountingGPUs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := fixtureRunner{"squeue --me --json": squeue, "sacct --json -X -D -j 4501": sacct}
+	r := fixtureRunner{"squeue --me --json=v0.0.40": squeue, "sacct --json=v0.0.40 -X -D -j 4501": sacct}
 	profile := provider.Profile{Spec: v1alpha1.PlatformProfileSpec{JSONDataParser: "v0.0.40"}}
 	b := slurm.NewBatch(r, profile, provider.Settings{}, slurm.Options{})
 	job, found, err := b.Observe(context.Background(), "4501")
