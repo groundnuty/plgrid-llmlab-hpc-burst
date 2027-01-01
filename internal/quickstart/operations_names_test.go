@@ -248,6 +248,8 @@ var notCodeNames = map[string]string{
 	"KiB":                       "a unit hpcburst status prints",
 	"MiB":                       "a unit hpcburst status prints",
 	"P2P":                       "a word of NCCL's variable NCCL_P2P_DISABLE, which the guide gives for multi-GPU workers on Sano; NCCL defines it, not the framework",
+	// The engine's device variable, which admission refuses in a shared deployment's engine env (Sharing a GPU).
+	"CUDA_VISIBLE_DEVICES": "CUDA's variable naming the devices a process sees; CUDA defines it, not the framework",
 }
 
 // degradedRanking is HBEP-7's ranking of the Degraded reasons (Events and conditions, The ranking),
