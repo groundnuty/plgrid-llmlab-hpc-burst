@@ -4,7 +4,7 @@
 
 This HBEP tells the story of several models sharing one Allocation, the Slurm job that holds GPUs. Each model declares how much of a GPU its Instance needs. The framework puts an Instance into an Allocation that has room before it submits a new job, caps each engine at its declared share, and lets another model claim the room a smaller one leaves free. The HBEP names what a deployment declares, what the framework derives, the requirements, and which HBEP will own each. The mechanism comes in amendments after it.
 
-**Phase 1, fixed sharing, is implementable** (amended 2026-12-29): deployments that declare shares and name each other share one Allocation, each engine capped at its share. Claiming free room and repurposing (phases 2 and 3) stay design, not built until a later amendment.
+**Phase 1, fixed sharing, is implemented, at stage beta** (implementable from 2026-12-29; implemented, beta, 2027-01-02): deployments that declare shares and name each other share one Allocation, each engine capped at its share. Claiming free room and repurposing (phases 2 and 3) stay design, not built until a later amendment.
 
 ## Motivation
 
@@ -97,13 +97,13 @@ Decided by the science agent's rulings on the review round (#259, comment 818225
 | S4, S5 | HBEP-7 | freeing a share; handover per Instance |
 
 **Phases:**
-1. **Fixed sharing (implementable, amended 2026-12-29):** deployments that declare shares and name each other share one Allocation. That covers the owner's Nanbeige-plus-Inkling case, and the operator's two small models on one A100 (comment 8178158373), with the smallest change. Its design is the next section.
+1. **Fixed sharing (implemented, beta; implementable from 2026-12-29):** deployments that declare shares and name each other share one Allocation. That covers the owner's Nanbeige-plus-Inkling case, and the operator's two small models on one A100 (comment 8178158373), with the smallest change. Its design is the next section.
 2. **Claiming (proposed; not built until a later amendment):** any opted-in deployment may claim free room in a running Allocation.
 3. **Repurposing (proposed; not built until a later amendment):** HBEP-7's repurposing, already decided, generalised to shares.
 
-Only phase 1 is implementable. Phases 2 and 3, S3 and R6 stay design: no code may be built from them until an amendment makes them implementable.
+Only phase 1 is implemented (stage beta). Phases 2 and 3, S3 and R6 stay design: no code may be built from them until an amendment makes them implementable.
 
-### Phase 1: fixed sharing (implementable)
+### Phase 1: fixed sharing (implemented, beta)
 
 Amended 2026-12-29, by the science agent's rulings on the review round (#259, comment 8182252240). Each rule below reduces to today's behaviour for a deployment that declares no share.
 
