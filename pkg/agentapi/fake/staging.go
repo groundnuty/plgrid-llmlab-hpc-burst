@@ -7,13 +7,20 @@ import (
 )
 
 // staging returns the Instance's staging as of now, from the Engine's settings
-// (Engine.StagingDuration, Engine.StagingError) and the clock alone: inProgress
-// until stageStart plus the duration, then failed when the Engine has an error,
-// else done. Nothing about a worker enters it, because no worker starts before
-// staging is done.
+// (Engine.StagingDuration, Engine.StagingError, Engine.StagingProgress) and the
+// clock alone: inProgress until stageStart plus the duration, with the bytes and
+// message StagingProgress gives for the time since stageStart, then failed when
+// the Engine has an error, else done. Nothing about a worker enters it, because
+// no worker starts before staging is done.
 func (in *instance) staging(e Engine, now time.Time) agentapi.Staging {
 	if now.Before(in.stageStart.Add(e.StagingDuration)) {
-		return agentapi.Staging{Phase: agentapi.StagingInProgress}
+		if e.StagingProgress == nil {
+			return agentapi.Staging{Phase: agentapi.StagingInProgress}
+		}
+		st := e.StagingProgress(now.Sub(in.stageStart))
+		st.Phase = agentapi.StagingInProgress
+		st.Message = agentapi.TruncateUTF8(st.Message, agentapi.MaxMessageBytes)
+		return st
 	}
 	if e.StagingError != "" {
 		return agentapi.Staging{

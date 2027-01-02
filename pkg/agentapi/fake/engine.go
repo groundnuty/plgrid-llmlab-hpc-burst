@@ -49,6 +49,15 @@ type Engine struct {
 	// and finds them whole).
 	StagingError string
 
+	// StagingProgress, when set, gives the in-progress staging's other fields
+	// for the time since the current staging began: its checkpoint bytes
+	// (BytesDone, BytesTotal) and its message, as the real agent reports the
+	// image build and then the download. The Agent keeps the phase its own,
+	// inProgress, and cuts Message to agentapi.MaxMessageBytes
+	// (agentapi.TruncateUTF8). When nil, the in-progress staging is a bare
+	// phase, with no bytes and no message.
+	StagingProgress func(elapsed time.Duration) agentapi.Staging
+
 	// IgnoreTerm makes every worker ignore TERM. On a stop instruction (a
 	// raised restart generation, idle, stop, or a new Instance) such a worker
 	// is reported stopping until the Agent's clock reaches the time of the
