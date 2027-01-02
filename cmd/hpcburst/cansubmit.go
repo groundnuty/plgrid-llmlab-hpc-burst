@@ -68,10 +68,17 @@ Any other name is not the framework's and is not counted.
 Exit codes: 0 SAFE (every deployment shut down, nothing live, every part read), 1 UNSAFE (something can submit
 or is live; it wins over UNKNOWN), 3 UNKNOWN (nothing UNSAFE, but a part could not be read or a tag-shaped live
 job is unmatched; never SAFE), 2 a usage error. --json prints {"schemaVersion": 1, "canSubmit": {...}} with the
-same parts and "verdict": "safe", "unsafe" or "unknown".`
+same parts and "verdict": "safe", "unsafe" or "unknown".
+
+When the ModelDeployments and the Allocations were both read and none exists, a line says that the framework will
+submit nothing new (--json: "nothingWillSubmit": true, left out otherwise). It changes no verdict: a job already
+queued, or a part not read, counts as before, so an empty stack whose queue cannot be read stays UNKNOWN.`
 
 // canSubmitHeading is the first line of the text report.
 const canSubmitHeading = "Can anything of this host's stack still submit a job, or still hold one?"
+
+// canSubmitNothingLine is the text report's line for nothingWillSubmit, just above the verdict.
+const canSubmitNothingLine = "no ModelDeployment or Allocation exists, so the framework will submit nothing new"
 
 // Verdicts of the report; the exit code follows them.
 const (
@@ -289,7 +296,8 @@ func runCanSubmit(ctx context.Context, in canSubmitInput, asJSON bool, stdout io
 }
 
 // canSubmitEnvelope is the --json output: the report under "canSubmit", as docs/agent-cli.md's outputs wrap
-// theirs. There is no boolean: a consumer reads "verdict", and UNKNOWN cannot be taken for safe.
+// theirs. The verdict is no boolean: a consumer reads "verdict", and UNKNOWN cannot be taken for safe. The report's
+// one boolean of its own, nothingWillSubmit, is there only when true and is no verdict (canSubmitReport).
 type canSubmitEnvelope struct {
 	SchemaVersion int              `json:"schemaVersion"`
 	CanSubmit     *canSubmitReport `json:"canSubmit"`
@@ -324,6 +332,13 @@ type canSubmitReport struct {
 	// StackIDError says why it could not be read.
 	StackID      string `json:"stackId,omitempty"`
 	StackIDError string `json:"stackIdError,omitempty"`
+	// NothingWillSubmit is true only when the ModelDeployments and the Allocations were both read, in every namespace,
+	// and neither list holds any: the framework will submit nothing new, since the lifecycle controller makes an
+	// Allocation only for a ModelDeployment and the Provider's controller submits only for an Allocation. It is left out
+	// whenever either list, or the API, was not read: a failed read never claims it. It is no verdict and changes none:
+	// a job already queued, an unmatched job or a part not read still counts, so an empty stack whose queue cannot be
+	// read is UNKNOWN with it.
+	NothingWillSubmit bool `json:"nothingWillSubmit,omitempty"`
 }
 
 // canSubmitRestore is what the restore record says: a job submitted before RestoredAt may be an orphan of a Provider
@@ -577,7 +592,9 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 
 	// Deployments: the lifecycle controller's own test, nothing else.
 	var mds v1alpha1.ModelDeploymentList
+	mdsRead := true
 	if err := c.List(ctx, &mds); err != nil {
+		mdsRead = false
 		notRead("the ModelDeployments were not read: %v", err)
 	}
 	r.Seen.ModelDeployments = len(mds.Items)
@@ -656,6 +673,9 @@ func gatherCanSubmit(ctx context.Context, in canSubmitInput) *canSubmitReport {
 	sort.Slice(r.Allocations, func(i, j int) bool {
 		return key(r.Allocations[i].Namespace, r.Allocations[i].Name) < key(r.Allocations[j].Namespace, r.Allocations[j].Name)
 	})
+	// Nothing new will be submitted only when both lists were read and neither holds any object at all, dead ones
+	// included: a held or ended deployment can be reopened, and a dead Allocation is still the framework's.
+	r.NothingWillSubmit = mdsRead && allocsRead && len(mds.Items) == 0 && len(allocs.Items) == 0
 
 	// Operations: information.
 	var ops v1alpha1.OperationList
@@ -1012,6 +1032,9 @@ func printCanSubmit(w io.Writer, r *canSubmitReport) {
 		for _, o := range r.Operations {
 			fmt.Fprintf(w, "  %s: %s of %s, phase %s\n", key(o.Namespace, o.Name), o.Action, o.ModelDeployment, phaseText(o.Phase))
 		}
+	}
+	if r.NothingWillSubmit {
+		fmt.Fprintln(w, canSubmitNothingLine)
 	}
 	fmt.Fprintf(w, "verdict: %s\n", strings.ToUpper(r.Verdict))
 	for _, reason := range r.Reasons {
