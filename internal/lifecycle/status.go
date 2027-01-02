@@ -144,6 +144,10 @@ func (p *pass) writeStatus() error {
 		if hs := p.hedgeProviders(); len(hs) > 0 {
 			msg += "; " + strings.Join(hs, "; ")
 		}
+		// Each Instance staging, by what its fresh report's bytes show and the time since its start (stagingnote.go).
+		if ss := p.stagingClauses(); len(ss) > 0 {
+			msg += "; " + strings.Join(ss, "; ")
+		}
 		cond(&s.Conditions, v1alpha1.ConditionProgressing, metav1.ConditionTrue, v1alpha1.ReasonProvisioning, msg, gen, now)
 	}
 	s.ObservedGeneration, s.LastReconcileTime = gen, &now

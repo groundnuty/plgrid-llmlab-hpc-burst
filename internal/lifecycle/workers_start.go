@@ -30,6 +30,7 @@ func (p *pass) startingWorkers(in *v1alpha1.Instance, alloc *v1alpha1.Allocation
 	if ir == nil || av.unreachable {
 		return nil
 	}
+	p.noteStaging(in, av, st) // a staging in progress is named on the deployment's Progressing (stagingnote.go)
 	if st2 := ir.Staging; st2 != nil && st2.Phase == agentapi.StagingFailed && ir.Generation == restartGeneration(in, v1alpha1.PartInstance) {
 		return p.restart(in, alloc, signalStaging, v1alpha1.PartInstance, st, stagingFailedNote)
 	}

@@ -56,6 +56,8 @@ func (p *pass) starting(in *v1alpha1.Instance, alloc *v1alpha1.Allocation, av ag
 	if ir == nil || av.unreachable {
 		return nil
 	}
+	// A staging in progress is named on the deployment's Progressing (stagingnote.go).
+	p.noteStaging(in, av, st)
 	// A failed staging is tried again only when the Instance generation rises
 	// (the agent's contract), so it takes the whole-Instance rung at once
 	// rather than waiting for health.startTimeout.

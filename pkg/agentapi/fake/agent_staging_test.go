@@ -71,6 +71,38 @@ func TestTheStagingClockStartsAtTheFirstApplyNotWhenTheStateWasSet(t *testing.T)
 	eq(t, "Staging at the duration", r.lastInstance().Staging, stagingDone)
 }
 
+// TestStagingProgressGivesTheInProgressBytesAndMessageForTheTimeSinceStagingBegan: a test's StagingProgress sets the
+// in-progress staging's bytes and message from the time since the staging began (here the Instance is taken up 5 min
+// after the state was set, so the time counts from the first apply), the phase stays the Agent's own, the message is cut
+// to agentapi.MaxMessageBytes, and the staging is done at its duration as without it. The stock Engine sends a bare phase.
+func TestStagingProgressGivesTheInProgressBytesAndMessageForTheTimeSinceStagingBegan(t *testing.T) {
+	const dur = time.Minute
+	r := newRig(t, fake.Engine{StagingDuration: dur, StagingProgress: func(elapsed time.Duration) agentapi.Staging {
+		if elapsed < 20*time.Second {
+			return agentapi.Staging{Phase: agentapi.StagingFailed, Message: strings.Repeat("€", 3400)}
+		}
+		return agentapi.Staging{BytesDone: int64(elapsed / time.Second), BytesTotal: 60}
+	}})
+	r.set(run(instance()))
+	r.clk.Advance(5 * time.Minute)
+
+	r.step() // the first apply: 0 s into the staging
+	eq(t, "Staging at the first apply", r.lastInstance().Staging,
+		&agentapi.Staging{Phase: agentapi.StagingInProgress, Message: strings.Repeat("€", 85)})
+	r.clk.Advance(30 * time.Second)
+	r.step() // BytesDone is the seconds StagingProgress was given: 30, from the first apply, not 330 from the state's set
+	eq(t, "Staging 30 s in", r.lastInstance().Staging, &agentapi.Staging{Phase: agentapi.StagingInProgress, BytesDone: 30, BytesTotal: 60})
+	noWorkerYet(t, r, "30 s in")
+	r.clk.Advance(30 * time.Second)
+	r.step()
+	eq(t, "Staging at the duration", r.lastInstance().Staging, stagingDone)
+
+	r = newRig(t, fake.Engine{StagingDuration: dur})
+	r.set(run(instance()))
+	r.step()
+	eq(t, "the stock Engine's in-progress Staging", r.lastInstance().Staging, stagingInProgress)
+}
+
 func TestWithoutAStagingDurationStagingIsDoneInTheFirstStepAndTheWorkerStarts(t *testing.T) {
 	r := newRig(t, fake.Engine{})
 	r.set(run(instance()))

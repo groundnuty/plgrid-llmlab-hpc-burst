@@ -197,7 +197,10 @@ type pass struct {
 	// overlapErrs collects the failed no-overlap checks of the replacement
 	// rules (overlapOrDefer); run returns them at the end of the pass.
 	overlapErrs []error
-	next        time.Time
+	// stagingNotes are the notes of the Instances whose fresh report shows staging in progress, by UID, for
+	// Progressing's message (stagingnote.go).
+	stagingNotes map[types.UID]string
+	next         time.Time
 }
 
 // at asks for the next pass no later than t.

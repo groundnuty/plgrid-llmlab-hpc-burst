@@ -29,8 +29,10 @@
 //     stopping, starting or exited, and its results come in the Step the new
 //     process runs.
 //   - Staging takes Engine.StagingDuration from the Instance's first apply and
-//     can fail (Engine.StagingError). No worker starts before it is done, and a
-//     failed staging is tried again only when the Instance generation rises.
+//     can fail (Engine.StagingError). While in progress it carries the bytes and
+//     message Engine.StagingProgress gives, or none. No worker starts before it
+//     is done, and a failed staging is tried again only when the Instance
+//     generation rises.
 //   - An Action the Agent does not know changes nothing, and the Agent keeps
 //     polling and reporting (agentapi's documentation, Versioning).
 //   - Every report is encoded with agentapi.EncodeBody, so one above
