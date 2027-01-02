@@ -1181,6 +1181,11 @@ func TestCanSubmitJSONShape(t *testing.T) {
 		t.Errorf("verdict %s, readAt %s", rep["verdict"], rep["readAt"])
 	}
 	for k, v := range rep {
+		if k == "nothingWillSubmit" {
+			// No verdict, and there only when true (TestCanSubmitSaysWhenNothingWillSubmit); this population has a deployment.
+			t.Errorf("canSubmit.nothingWillSubmit = %s on a population with deployments and Allocations", v)
+			continue
+		}
 		if string(v) == "true" || string(v) == "false" {
 			t.Errorf("canSubmit.%s = %s: the report holds no boolean for a consumer to read UNKNOWN from", k, v)
 		}
@@ -1852,5 +1857,80 @@ func TestCanSubmitJudgesAMarkedJobByItsMarkerFirst(t *testing.T) {
 	r.wantExit(t, 3, verdictUnknown)
 	if p := r.provider(csMain); len(p.Unmatched) != 1 || p.Unmatched[0].Stack != "" {
 		t.Errorf("unmatched %+v, want the job with no stack", p.Unmatched)
+	}
+}
+
+// When the ModelDeployments and the Allocations were both read and none exists, the report says the framework will
+// submit nothing new (nothingWillSubmit in --json, a line in the text; the science agent's ruling on an operator's field
+// report), and the verdict and exit code are what they are without it, written out here from the design: an empty
+// stack whose queue cannot be read stays UNKNOWN (exit 3), since an orphan job can't be ruled out. The claim comes only
+// from two reads that succeeded and two lists that hold nothing, dead objects included; a failed read, of either list or
+// of the API, never makes it.
+func TestCanSubmitSaysWhenNothingWillSubmit(t *testing.T) {
+	const ours = "0123456789ab"
+	down := func(w *csWorld) { w.plats[csMain].FailNext(1, slurm.ErrTransport) }
+	for _, c := range []struct {
+		name string
+		// set is what the case adds to a stack that holds one cluster Provider and nothing else of the framework's.
+		set     func(w *csWorld)
+		exit    int
+		verdict string
+		unsafe  int // unsafe reasons; the unknown ones are counted too
+		unknown int
+		nothing bool
+	}{
+		{"an empty stack whose queue cannot be read", down, 3, verdictUnknown, 0, 1, true},
+		{"an empty stack whose queue is read", func(*csWorld) {}, 0, verdictSafe, 0, 0, true},
+		{"an empty stack with a live job marked as its own", func(w *csWorld) {
+			w.stackID = ours
+			w.submitMarked(csMain, "hb-p-main-zz9zz", v1alpha1.StackMarker(ours), jobRunning)
+		}, 1, verdictUnsafe, 1, 0, true},
+		{"a deployment that can submit", func(w *csWorld) { w.add(csDeployment(csNs1, "md-able", 1, nil)); down(w) }, 1, verdictUnsafe, 1, 1, false},
+		{"a held deployment only", func(w *csWorld) { w.add(csDeployment(csNs1, "md-held", 0, nil)); down(w) }, 3, verdictUnknown, 0, 1, false},
+		{"an ended Allocation only", func(w *csWorld) {
+			w.alloc(csNs1, "alloc-ended", "uid-ended", csMain, "md-gone", v1alpha1.AllocationEnded, false)
+			down(w)
+		}, 3, verdictUnknown, 0, 1, false},
+		{"the Allocations cannot be listed", func(w *csWorld) { w.listFail["AllocationList"] = errors.New("list refused"); down(w) }, 3, verdictUnknown, 0, 2, false},
+		{"the ModelDeployments cannot be listed", func(w *csWorld) { w.listFail["ModelDeploymentList"] = errors.New("list refused"); down(w) }, 3, verdictUnknown, 0, 2, false},
+		{"the API cannot be reached", func(w *csWorld) { w.clientErr = errors.New("read the kubeconfig: no such file") }, 3, verdictUnknown, 0, 1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			world := func() *csWorld {
+				w := newCSWorld(t)
+				w.cluster(csMain)
+				c.set(w)
+				return w
+			}
+			r := world().run()
+			r.wantExit(t, c.exit, c.verdict)
+			if u, k := len(r.reasons(verdictUnsafe)), len(r.reasons(verdictUnknown)); u != c.unsafe || k != c.unknown {
+				t.Errorf("%d unsafe and %d unknown reasons, want %d and %d: %v", u, k, c.unsafe, c.unknown, r.rep.Reasons)
+			}
+			var rep map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(r.raw), &struct {
+				CanSubmit *map[string]json.RawMessage `json:"canSubmit"`
+			}{&rep}); err != nil {
+				t.Fatal(err)
+			}
+			got, present := rep["nothingWillSubmit"]
+			switch {
+			case c.nothing && (!present || string(got) != "true"):
+				t.Errorf("canSubmit.nothingWillSubmit = %s (present %t), want true:\n%s", got, present, r.raw)
+			case !c.nothing && present:
+				t.Errorf("canSubmit.nothingWillSubmit = %s, want it left out:\n%s", got, r.raw)
+			}
+			// The text, from a world of its own (the first run took the queue's one failure): the line, just above the
+			// verdict, or no such line.
+			var out bytes.Buffer
+			if code := runCanSubmit(context.Background(), world().input(), false, &out); code != c.exit {
+				t.Errorf("text mode: exit %d, want %d", code, c.exit)
+			}
+			text := out.String()
+			want := "no ModelDeployment or Allocation exists, so the framework will submit nothing new\nverdict: " + strings.ToUpper(c.verdict) + "\n"
+			if has := strings.Contains(text, "will submit nothing new"); has != c.nothing || (c.nothing && !strings.Contains(text, want)) {
+				t.Errorf("the text says the framework will submit nothing new: %t, want %t, on the line above the verdict:\n%s", has, c.nothing, text)
+			}
+		})
 	}
 }
