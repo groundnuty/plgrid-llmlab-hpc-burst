@@ -14,7 +14,8 @@
 # The archive (no wrapper directory; unpack it into an empty one):
 #   bin/hpcburst, bin/hpcburst-controller, bin/hpcburst-front     built here with the pinned Go (go.mod's
 #                                           go line, as hack/build-agents.sh pins it), CGO_ENABLED=0,
-#                                           -trimpath and VCS stamping on
+#                                           -trimpath and VCS stamping on: hack/host-binaries.sh's build,
+#                                           which hack/live-checks.sh's alpha rows build theirs with too
 #   bin/k3s-1.36.5/k3s                      the pinned k3s, where `hpcburst up --bin-dir bin` looks
 #   bin/frp-0.71.1/frps                     the pinned frps, likewise (its frpc is agent-builds/frpc-x86_64)
 #   agent-builds/hb-agent-x86_64, hb-agent-aarch64     hack/build-agents.sh --version VERSION, so that
@@ -59,12 +60,14 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=hack/cpu-arch.sh
 . "$root/hack/cpu-arch.sh"
+# HOST_BINARIES and HOST_GO_BUILD, the host binaries and their build, which the alpha rows' build shares.
+# shellcheck source=hack/host-binaries.sh
+. "$root/hack/host-binaries.sh"
 
 # What the archive carries. A bump is a change here, in the pins files and in HBEP-15 together.
 K3S_DIR_VERSION=1.36.5           # the directory name hack/fetch-k3s.sh gives it
 K3S_PIN_VERSION=v1.36.5+k3s1     # its line in internal/launcher/k3s-pins.txt
 FRP_VERSION=0.71.1
-HOST_BINARIES=(hpcburst hpcburst-controller hpcburst-front)
 # The commit's own directories the archive carries, each as git archive gives it, and each required.
 COMMIT_DIRS=(config/crd config/systemd profiles examples)
 
@@ -187,8 +190,7 @@ done < <(awk -v v="$FRP_VERSION" '$1 !~ /^#/ && NF && $1 == v { print $2, $6 }' 
 
 # ---- the host binaries, with the build information the release checks -----------------------------
 for b in "${HOST_BINARIES[@]}"; do
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 GOWORK=off GOFLAGS=-mod=readonly \
-    go build -trimpath -buildvcs=true -o "$stage/bin/$b" "./cmd/$b" || die "building cmd/$b failed"
+  "${HOST_GO_BUILD[@]}" -o "$stage/bin/$b" "./cmd/$b" || die "building cmd/$b failed"
   chmod 755 "$stage/bin/$b"
 done
 

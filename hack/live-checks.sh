@@ -2092,12 +2092,16 @@ prepare_alpha() {
 # alpha_build <name> <test binary> <dir>: what an alpha row runs, built: the row's test binary at <test binary>, and in <dir> the three host binaries
 # of the stack (bin/), the agent and frpc builds of the controller's agent-builds directory (agent-builds/; Envoy's too for the router rows) and, for
 # the bulk row, its test shim (test-shim/, build_test_shims). <dir>/bin and <dir>/agent-builds exist. The one build of both prepare_alpha and
-# --build-prebuilt, so that a prebuilt set holds what a build here would have made.
+# --build-prebuilt, so that a prebuilt set holds what a build here would have made. The host binaries are built as the release archive builds
+# them, with hack/host-binaries.sh's build, which hack/release-archive.sh sources too, so that the row runs what a release ships: static, for
+# linux amd64, trimmed and VCS-stamped (the ruling on v0.1.0-alpha.7's gate). The stamp's version is the tag that names the commit in this
+# checkout, else a pseudo-version of it; a git worktree stamps none.
 alpha_build() {
   local n=$1 tb=$2 w=$3
-  ( cd "$ROOT" &&
+  # shellcheck source=hack/host-binaries.sh
+  ( cd "$ROOT" && . "$ROOT/hack/host-binaries.sh" &&
     with_build_lock go test -c -o "$tb" "./${PKG[$n]}" &&
-    with_build_lock go build -o "$w/bin/" ./cmd/hpcburst ./cmd/hpcburst-controller ./cmd/hpcburst-front &&
+    with_build_lock "${HOST_GO_BUILD[@]}" -o "$w/bin/" "${HOST_BINARIES[@]/#/./cmd/}" &&
     with_build_lock hack/build-agents.sh "$w/agent-builds" &&
     hack/fetch-frp.sh --agent-builds "$w/agent-builds" &&
     { case $n in beta-athena-now-router|beta-helios-now-router) hack/fetch-envoy.sh --agent-builds "$w/agent-builds" ;; esac; } &&

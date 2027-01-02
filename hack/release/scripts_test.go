@@ -354,7 +354,7 @@ func newFixtureIn(t *testing.T, base string) *fixture {
 	for name, body := range dataFiles {
 		write(t, filepath.Join(f.dir, name), body, 0o644)
 	}
-	copyScript(t, repoRoot(t), f.dir, "release-archive.sh", "build-agents.sh", "cpu-arch.sh", "fetch-k3s.sh", "fetch-frp.sh")
+	copyScript(t, repoRoot(t), f.dir, "release-archive.sh", "build-agents.sh", "cpu-arch.sh", "host-binaries.sh", "fetch-k3s.sh", "fetch-frp.sh")
 	// The pins files name the sha256 of the stand-ins, computed here.
 	write(t, filepath.Join(f.dir, "internal", "launcher", "k3s-pins.txt"),
 		"# fixture\nv1.36.5+k3s1  amd64  k3s  "+sum(seedFiles["bin/k3s-1.36.5/k3s"])+"\n", 0o644)
