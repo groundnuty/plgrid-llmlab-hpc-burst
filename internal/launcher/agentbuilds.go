@@ -48,6 +48,12 @@ type BuildFile struct {
 	Machine string `json:"machine,omitempty"`
 	Detail  string `json:"detail,omitempty"`
 	OK      bool   `json:"ok"`
+	// Source is where an agent build that is OK was built from, as the file says without being run
+	// (agentsource.go): its version, its commit, or unknown with why. SourceVerdict is how it compares with
+	// the running hpcburst's source, AgentBuilds.Hpcburst: same, differs or unknown. Both are empty for an
+	// frpc or Envoy build and for an agent build that is not OK. Neither makes the build a problem.
+	Source        string `json:"source,omitempty"`
+	SourceVerdict string `json:"source_verdict,omitempty"`
 }
 
 // ArchBuilds is the check of one cpuArch some partition has.
@@ -83,6 +89,16 @@ type AgentBuilds struct {
 	Profiles int            `json:"profiles"`
 	Archs    []ArchBuilds   `json:"archs,omitempty"`
 	Problems []BuildProblem `json:"problems,omitempty"`
+	// Hpcburst is the running hpcburst's source, set once an agent build's source was compared with it.
+	// Degraded is "agent builds from <X>, this hpcburst is <Y>" when an agent build's source differs from it, and
+	// "agent builds have no source (<builds>); this hpcburst is <Y>" when one has none beside an hpcburst with a
+	// version (agentsource.go); empty otherwise. It is not a problem: the host stays healthy, status exits 0, and
+	// up and upgrade warn and go on.
+	Hpcburst string `json:"hpcburst_source,omitempty"`
+	Degraded string `json:"degraded,omitempty"`
+	// hpcburstVersion is the running hpcburst's version, "" for none: the version the fix commands give
+	// hack/build-agents.sh.
+	hpcburstVersion string
 }
 
 // AgentBuildsError is the error of an up that left the host running while its agent builds are
@@ -206,6 +222,7 @@ func checkAgentBuilds(profiles int, refs []partitionArch, dir string, pins map[s
 		rep.Detail = "no partition in any PlatformProfile: nothing to build for"
 		return rep
 	}
+	host := hpcburstSource()
 	known := CPUArchs()
 	var unknown []string
 	for arch := range byArch {
@@ -227,7 +244,7 @@ func checkAgentBuilds(profiles int, refs []partitionArch, dir string, pins map[s
 			rep.Problems = append(rep.Problems, BuildProblem{CPUArch: arch, Partitions: parts, What: what, Fix: fix})
 		}
 		if !a.Agent.OK {
-			problem(a.Agent.problem(dir), "hack/build-agents.sh "+ShellQuote(dir)+" "+arch)
+			problem(a.Agent.problem(dir), buildAgentsFix(dir, arch, host.version))
 		}
 		switch {
 		case pins[arch] == "":
@@ -245,6 +262,7 @@ func checkAgentBuilds(profiles int, refs []partitionArch, dir string, pins map[s
 		}
 		rep.Problems = append(rep.Problems, BuildProblem{CPUArch: arch, Partitions: byArch[arch], What: what, Fix: fix})
 	}
+	judgeAgentSources(rep, dir, host)
 	return rep
 }
 

@@ -50,8 +50,10 @@ The jobs also need an allocation agent and `frpc`, built for the CPU architectur
 ```
 install -d -m 700 "$STATE" "$STATE/agent-builds"
 hack/fetch-frp.sh --agent-builds "$STATE/agent-builds"
-hack/build-agents.sh "$STATE/agent-builds" x86_64
+hack/build-agents.sh --version <hpcburst-version> "$STATE/agent-builds" x86_64
 ```
+
+`<hpcburst-version>` is the second field of what bin/hpcburst version prints: the tag, or the pseudo-version of the commit you built. The agent carries it, and `hpcburst status` compares it with its own, so that an agent build left from another build shows as degraded ([The agent builds](operations.md#the-agent-builds)).
 
 The controller records the agent build's sha256 with every job it submits. The script pins the Go toolchain, the flags and the environment, so the same source gives the same digest on any machine. It prints each digest with the Go version beside it.
 
@@ -240,7 +242,7 @@ Helios is beta, to run when the GH200 nodes return. The steps are the same, with
 
 - Write a Helios ssh file, as in step 3, and apply `profiles/helios.yaml`, a copy of `provider-helios-gh200.yaml` and `modeldeployment-qwen25-instruct.yaml`.
 - In steps 5 and 7, wait for and delete the ModelDeployment by its name, `helios-qwen25-instruct`, where they name `athena-qwen25-instruct`. The model is the same, so step 6's request is unchanged.
-- Build the `aarch64` agent as well. Helios `plgrid-gpu-gh200` needs it, and the Helios profile also lists an `x86_64` CPU partition. `hack/build-agents.sh` with no architecture builds both; the release archive's `agent-builds/` already holds both.
+- Build the `aarch64` agent as well. Helios `plgrid-gpu-gh200` needs it, and the Helios profile also lists an `x86_64` CPU partition. The agent builds' command of step 2, with no architecture, builds both; the release archive's `agent-builds/` already holds both.
 - The Helios example asks for QOS `now` (`qos: now`). It limits each job to 12 hours and everything you run at once, your other jobs on that login included, to one GPU, 72 CPUs and 122400Mi of memory. Further jobs can queue behind a running one, but they wait while that GPU is in use, so no quick start is promised ([HBEP-4](../hbep/0004-provider-interface/README.md), QOS limits). Delete the line to use your association's default QOS.
 
 ## Sano (beta)

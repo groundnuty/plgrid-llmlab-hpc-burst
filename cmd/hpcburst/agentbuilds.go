@@ -32,6 +32,30 @@ func printAgentBuilds(w io.Writer, ab *launcher.AgentBuilds) {
 			fmt.Fprintf(w, "  %s: unknown cpuArch (partitions %s)\n", p.CPUArch, strings.Join(p.Partitions, ", "))
 		}
 	}
+	// Each agent build's source beside this hpcburst's, and the degraded line when one differs: neither is a
+	// problem, and the health and the exit code stay as they are.
+	if ab.Hpcburst != "" {
+		fmt.Fprintf(w, "  this hpcburst's source: %s\n", ab.Hpcburst)
+		for _, a := range ab.Archs {
+			if a.Agent.Source != "" {
+				fmt.Fprintf(w, "  %s source: %s, %s\n", a.Agent.Name, a.Agent.Source, sourceVerdict(a.Agent.SourceVerdict))
+			}
+		}
+	}
+	if ab.Degraded != "" {
+		fmt.Fprintf(w, "  degraded: %s\n", ab.Degraded)
+	}
+}
+
+// sourceVerdict is how an agent build's source compares with this hpcburst's, in words.
+func sourceVerdict(v string) string {
+	switch v {
+	case launcher.SourceSame:
+		return "the same as this hpcburst's"
+	case launcher.SourceDiffers:
+		return "NOT this hpcburst's"
+	}
+	return "not compared"
 }
 
 func hasArch(ab *launcher.AgentBuilds, cpuArch string) bool {

@@ -74,6 +74,7 @@ func fill(s string) string {
 		"<user>", "exampleuser",
 		"<llmlab-key>", strings.Repeat("k", 32),
 		"<llmlab-gateway>", "gateway.example",
+		"<hpcburst-version>", "v0.1.0-alpha.6",
 	).Replace(s)
 }
 
