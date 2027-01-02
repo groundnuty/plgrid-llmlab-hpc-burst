@@ -43,8 +43,8 @@ func pinnedGoLine(t *testing.T) string { return "go version go" + pinnedRelease(
 // prebuiltRow is the row most cases use: a stack row with no build of its own beyond the common ones.
 const prebuiltRow = "alpha-athena-handover"
 
-// newPrebuiltWorld is an alpha world in a clean checkout, as a set needs: the fixture's build scripts made executable and its hack/cpu-arch.sh
-// added (newAlphaWorldAt does both after the base commit) are committed, with hack/build-alpha-prebuilt.sh, and the pin a set is held to: the
+// newPrebuiltWorld is an alpha world in a clean checkout, as a set needs: the fixture's build scripts made executable and its hack/cpu-arch.sh and
+// hack/host-binaries.sh added (newAlphaWorldAt does both after the base commit) are committed, with hack/build-alpha-prebuilt.sh, and the pin a set is held to: the
 // repository's hack/fetch-go.sh and hack/go-pins.txt, and go.mod's go line the pinned release. Its go answers `go version` too, with the pinned
 // Go unless STUB_GO_VERSION says another, and writes that call down in go-argv as the stub go writes its builds, so that a run that calls go at
 // all shows.

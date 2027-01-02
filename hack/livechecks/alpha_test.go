@@ -82,9 +82,11 @@ var alphaShapes = []alphaShape{
 	{"alpha-athena-now-nooverlap", "TestAlphaAthenaNowNoOverlap", "athena", "partition plgrid-now, 1 GPU, 16 CPU, 125Gi, time limit 00:21:00, at most 2 jobs at once, each of this shape, no requeue, each job to start within 10 min", "plgrid-now", "SEEDACCT-a100", true},
 }
 
-// alphaStubGo stands in for go in an alpha row's prepare step: build into a directory, and test -c.
+// alphaStubGo stands in for go in an alpha row's prepare step: build into a directory, and test -c. Each call's build environment (the variables
+// the release's build sets, sorted, each followed by a space) and argv are written down in go-env, "<env>| <argv>", as go-argv holds no environment.
 const alphaStubGo = `#!/bin/bash
 printf '%s\n' "$*" >> "$STUB_STATE/go-argv"
+printf '%s| %s\n' "$(env | grep -E '^(CGO_ENABLED|GOOS|GOARCH|GOAMD64|GOWORK|GOFLAGS)=' | sort | tr '\n' ' ')" "$*" >> "$STUB_STATE/go-env"
 echo "go $1" >> "$STUB_STATE/events"
 out=""; prev=""
 for a in "$@"; do [ "$prev" = -o ] && out=$a; prev=$a; done
@@ -273,12 +275,15 @@ func newAlphaWorldAt(t *testing.T, clock func() time.Time) *world {
 			t.Fatal(err)
 		}
 	}
-	// The bulk row's shim build (build_test_shims) maps a cpuArch to its GOARCH through the one table, which the fixture takes as it is.
-	b, err := os.ReadFile(filepath.Join(repoRoot(t), "hack", "cpu-arch.sh"))
-	if err != nil {
-		t.Fatal(err)
+	// The bulk row's shim build (build_test_shims) maps a cpuArch to its GOARCH through the one table, and every row builds its host binaries
+	// with the release's build (alpha_build): the fixture takes both files as they are.
+	for _, f := range []string{"cpu-arch.sh", "host-binaries.sh"} {
+		b, err := os.ReadFile(filepath.Join(repoRoot(t), "hack", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(w.repo, "hack", f), string(b), 0o644)
 	}
-	write(t, filepath.Join(w.repo, "hack", "cpu-arch.sh"), string(b), 0o644)
 	return w
 }
 
